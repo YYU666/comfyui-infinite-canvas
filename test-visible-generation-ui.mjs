@@ -125,6 +125,10 @@ try {
 
   browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  await context.addInitScript(() => {
+    const schedule = window.setInterval.bind(window);
+    window.setInterval = (callback, delay, ...args) => schedule(callback, delay === 1500 ? 60000 : delay, ...args);
+  });
   let page, active;
   async function openPage() {
     page = await context.newPage();
@@ -191,6 +195,11 @@ try {
     assert.equal((await api('/api/queue')).jobs.length, 0);
     await route.continue();
   });
+  // Model the host delaying background timers past the server lease before submission.
+  await page.evaluate(() => Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' }));
+  const otherTab = await context.newPage();
+  await otherTab.bringToFront();
+  await sleep(16500);
   const accepted = await call('custom-fixture-run', (await api(projectPath)).revision);
   assert.equal(accepted.ok, true, JSON.stringify(accepted));
   assert.equal(accepted.execution, 'accepted');
@@ -290,7 +299,7 @@ try {
   assert.equal((await api('/api/queue')).jobs.filter((job) => job.canvasOwned !== false).length, 2,
     'simple mode shares the scheduler without claiming canvas ownership');
   await legacyContext.close();
-  console.log(JSON.stringify({ legacyManualIdentified: true, humanSameGate: true, directProxyRejected: true, retryAttempt: retry.attempt, customWorkflow: true, realExtensionCompile: true, staleRevisionRejected: true, saveFailureNoJob: true,
+  console.log(JSON.stringify({ backgroundSubmit: true, legacyManualIdentified: true, humanSameGate: true, directProxyRejected: true, retryAttempt: retry.attempt, customWorkflow: true, realExtensionCompile: true, staleRevisionRejected: true, saveFailureNoJob: true,
     noVisiblePageNoJob: true, persistedBeforeEnqueue: true, accepted: accepted.jobId, closedPageTerminal: terminal.status,
     reopenedReceipt: true, fakeCanvasComfySubmissions: 1, fakeLegacyComfySubmissions: prompts.size - 1 }));
 } finally {

@@ -5,6 +5,7 @@ import json
 import logging
 import queue
 import re
+import time
 import urllib.parse
 
 from project_store import StoreError
@@ -218,12 +219,14 @@ class QueueAPI:
             handler.send_header("Connection", "keep-alive")
             handler.end_headers()
             self._write_event(handler, "queue.snapshot", self.manager.snapshot())
+            next_pulse = time.monotonic() + 4
             while True:
+                if time.monotonic() >= next_pulse:
+                    self._write_event(handler, "canvas.pulse", {})
+                    next_pulse = time.monotonic() + 4
                 try:
-                    event = listener.get(timeout=15)
+                    event = listener.get(timeout=max(0, next_pulse - time.monotonic()))
                 except queue.Empty:
-                    handler.wfile.write(b": keepalive\n\n")
-                    handler.wfile.flush()
                     continue
                 self._write_event(handler, event["type"], event)
         except (BrokenPipeError, ConnectionResetError, OSError):

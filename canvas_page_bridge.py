@@ -57,9 +57,9 @@ class CanvasPageBridge:
                 page["projectId"] == project_id if project_id else page["projectId"] != "legacy"
             )]
             if not pages:
-                raise StoreError("NO_VISIBLE_CANVAS", "没有连接到当前可见画布，请在现有网页打开项目；不要另开后台画布。", 409)
+                raise StoreError("NO_VISIBLE_CANVAS", "没有连接到目标画布。请确认对应项目页已打开且可写；切换到其他窗口后可继续操作。", 409)
             if len(pages) != 1:
-                raise StoreError("AMBIGUOUS_CANVAS", "有多个可见画布，请只保留一个目标页面后重试。", 409)
+                raise StoreError("AMBIGUOUS_CANVAS", "多个画布匹配。不同项目请指定 projectId；同一项目请只保留一个可写页面。", 409)
             page = pages[0]
             return {"epoch": self.epoch, "sessionId": page["sessionId"], "projectId": page["projectId"]}
 

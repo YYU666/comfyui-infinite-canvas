@@ -1,3 +1,4 @@
+import { createQueueStream } from './src/queue-event-types.js';
 import assert from 'node:assert/strict';
 import { notificationToken, QueueNotificationTracker, summarizeOfflineNotifications } from './src/queue-notifications.js';
 
@@ -16,3 +17,45 @@ assert.equal(summarizeOfflineNotifications([]), null);
 const restored = new QueueNotificationTracker(tracker.snapshot());
 assert.equal(restored.observe(done), null, 'a reopened page does not repeat an already notified task');
 console.log('QUEUE_NOTIFICATIONS_OK dedupe=true retry=true offlineSummary=true');
+
+const previousEventSource = globalThis.EventSource;
+const connections = [];
+class FakeEventSource extends EventTarget {
+  readyState = 0;
+  constructor() { super(); connections.push(this); }
+  close() { this.readyState = 2; }
+  emit(type, data) { this.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) })); }
+}
+try {
+  globalThis.EventSource = FakeEventSource;
+  const stream = createQueueStream();
+  const packets = [];
+  const first = stream.subscribe(packet => packets.push(packet));
+  const second = stream.subscribe(() => {});
+  assert.equal(connections.length, 1);
+  stream.reconnect();
+  stream.reconnect();
+  assert.equal(connections.length, 2, 'explicit recovery replaces even a CONNECTING source exactly once in a burst');
+  assert.equal(connections[0].readyState, 2);
+  connections[0].emit('queue.snapshot', { jobs: ['obsolete'] });
+  assert.equal(packets.length, 0);
+  const live = connections[1];
+  live.readyState = 1;
+  live.emit('queue.snapshot', { jobs: [] });
+  live.emit('canvas.pulse', {});
+  const late = [];
+  const third = stream.subscribe(packet => late.push(packet));
+  assert.equal(late[0].type, 'queue.snapshot');
+  assert.equal(connections.length, 2);
+  live.emit('job.progress', { job: { id: 'running' } });
+  const afterChange = [];
+  const fourth = stream.subscribe(packet => afterChange.push(packet));
+  assert.deepEqual(afterChange, [], 'a late subscriber cannot see the pre-mutation snapshot');
+  assert.equal(connections.length, 3);
+  first(); second(); third(); fourth();
+  assert.equal(connections[2].readyState, 2);
+  console.log('QUEUE_STREAM_OK shared=true forcedRecovery=true staleStreamIgnored=true lateSnapshot=true closed=true');
+} finally {
+  if (previousEventSource === undefined) delete globalThis.EventSource;
+  else globalThis.EventSource = previousEventSource;
+}

@@ -49,10 +49,21 @@ try {
   } });
   browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+  // Apply Chromium-like background conditions deterministically even in headless CI.
+  await context.addInitScript(() => {
+    Object.defineProperty(document, 'visibilityState', { get: () => 'hidden' });
+    const schedule = window.setInterval.bind(window);
+    window.setInterval = (callback, delay, ...args) => schedule(callback, delay === 1500 ? 60000 : delay, ...args);
+  });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await page.goto(base);
+  const launcher = await until(async () => {
+    try { return await request('/api/agent/canvas/current?projectId=launcher'); } catch { return null; }
+  });
+  await request('/api/agent/canvas/commands', { ...launcher, opId: 'hidden_launcher', tool: 'canvas_get_state', args: {} });
+  await until(async () => (await request('/api/agent/canvas/commands/hidden_launcher')).result?.ok);
   await page.locator('.project-open').click();
   const active = await until(async () => {
     try { return await request(`/api/agent/canvas/current?projectId=${project.id}`); }
@@ -140,7 +151,45 @@ try {
   assert.equal(context.pages().length, 1, 'the same page handles all commands');
   assert.deepEqual((await request('/api/queue')).jobs, [], 'no real GPU work');
   assert.deepEqual(errors, []);
-  console.log('CURRENT_CANVAS_UI_OK samePage=true persisted=true dedup=true nativeWebMcpRequired=false');
+  // End the intentional failed-save fixture with a deliberate retry before reusing its page.
+  await page.unroute('**' + projectRoute);
+  await page.getByRole('button', { name: '重试保存', exact: true }).click();
+  await until(async () => (await request(projectRoute)).canvas.nodes.find(node => node.id === nodeId).data.text === 'Kept in the page');
+  const targets = [{ page, id: project.id }];
+  for (let index = 1; index < 4; index++) {
+    const created = await request('/api/projects', { name: 'Concurrent project ' + index, canvas: project.canvas });
+    const tab = await context.newPage();
+    await tab.addInitScript(id => sessionStorage.setItem('h3-current-project-v1',
+      JSON.stringify({ version: 1, id, readOnly: false })), created.id);
+    await tab.goto(base);
+    await until(async () => {
+      try { return await request('/api/agent/canvas/current?projectId=' + created.id); } catch { return null; }
+    });
+    targets.push({ page: tab, id: created.id });
+  }
+  await targets.at(-1).page.bringToFront();
+  await sleep(16500); // outlast the real server's 15-second session expiry
+  await assert.rejects(request('/api/agent/canvas/current'), error => error.code === 'AMBIGUOUS_CANVAS');
+  await Promise.all(targets.map(async ({ id }, index) => {
+    const target = await request('/api/agent/canvas/current?projectId=' + id);
+    const text = 'Background edit ' + index;
+    const opId = 'background_' + index;
+    await request('/api/agent/canvas/commands', { ...target, opId, tool: 'canvas_update_node', args: { nodeId: 'note', text } });
+    const receipt = await until(async () => {
+      const status = await request('/api/agent/canvas/commands/' + opId);
+      return status.status === 'done' ? status.result : null;
+    });
+    assert.ok(receipt.ok, JSON.stringify(receipt));
+    const saved = await request('/api/projects/' + id);
+    assert.equal(saved.canvas.nodes.find(node => node.id === 'note').data.text, text);
+  }));
+  await targets[0].page.close();
+  await until(async () => {
+    try { await request('/api/agent/canvas/current?projectId=' + targets[0].id); }
+    catch (error) { return error.code === 'NO_VISIBLE_CANVAS'; }
+  });
+  assert.equal((await request('/api/agent/canvas/current?projectId=' + targets[1].id)).projectId, targets[1].id);
+  console.log('CURRENT_CANVAS_UI_OK samePage=true persisted=true dedup=true backgroundProjects=4 throttled=true nativeWebMcpRequired=false');
 } finally {
   if (browser) await browser.close();
   if (base) spawnSync(python, ['stop.py'], { cwd: root, env, timeout: 15000 });

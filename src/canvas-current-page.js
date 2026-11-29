@@ -196,15 +196,17 @@ export function startCurrentCanvasPage({ tools, getPage, fetchImpl = fetch, inte
       }
     } catch (error) {
       // Old backend: keep the canvas usable without opening any substitute page.
-      if (error.status === 404) { stopped = true; clearInterval(timer); }
+      if (error.status === 404) stop();
     } finally { polling = false; }
   };
+  globalThis.addEventListener?.('refmuse-canvas-pulse', poll);
   const timer = setInterval(poll, intervalMs);
   void poll();
   const stop = () => {
     if (stopped) return;
     stopped = true;
     if (generationPage?.sessionId === sessionId) generationPage = null;
+    globalThis.removeEventListener?.('refmuse-canvas-pulse', poll);
     globalThis.removeEventListener?.('pagehide', onPageHide);
     clearInterval(timer);
     abort.abort();

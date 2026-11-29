@@ -2781,7 +2781,8 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           finally { switchingRef.current = false; setProjectBusy(false); }
         }} title="返回项目启动器"><FolderOpen size={15} /><span>项目</span></button>}
         <CanvasProjectMenu current={project} projects={projects} name={projectName} onNameChange={setProjectName}
-          saveState={saveState} error={[projectError, projectConnectionError].filter(Boolean).join('\n')} busy={projectBusy || project.readOnly} locked={hasActiveTask()}
+          saveState={saveState} saveFailed={Boolean(autoSaveRef.current?.failure)} error={projectError}
+          connectionError={projectConnectionError} onCheckConnection={() => restoreCurrentProjectAccess().catch(() => {})} busy={projectBusy || project.readOnly} locked={hasActiveTask()}
           onRetry={() => retryProjectSave().catch(() => {})} onSnapshot={downloadLocalSnapshot} onReload={reloadProject}
           conflicted={Boolean(autoSaveRef.current?.conflict)}
           onRefresh={refreshProjects} onOpen={(id) => changeProject(id)} onCreate={(name) => changeProject(null, name)} />

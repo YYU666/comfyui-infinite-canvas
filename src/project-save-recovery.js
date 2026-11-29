@@ -12,7 +12,7 @@ export function createProjectAccessRecovery({ restore, getCurrent, onError }) {
       onError('');
     } catch (error) {
       const timedOut = signal?.aborted && signal.reason?.name === 'TimeoutError';
-      if (ownsAttempt() && (timedOut || (!signal?.aborted && error.name !== 'AbortError'))) onError(`项目连接尚未恢复：${timedOut ? '连接检查超时，请重试。' : error.message} 本页修改已保留，请检查项目文件夹或锁定状态后重试保存。`);
+      if (ownsAttempt() && (timedOut || (!signal?.aborted && error.name !== 'AbortError'))) onError(`项目连接尚未恢复：${timedOut ? '连接检查超时，请重试。' : error.message} 本页修改已保留，请检查项目文件夹或锁定状态后重新检查连接。`);
       throw error;
     }
   };

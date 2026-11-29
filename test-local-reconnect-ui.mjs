@@ -25,6 +25,7 @@ let project = { schemaVersion: 3, id: 'prj_reconnect', name: '离线恢复测试
   canvas: { nodes: [{ id: 'note', type: 'note', position: { x: 70, y: 100 }, data: { title: '测试备注', text: '原始内容' } }], edges: [], viewport: { x: 0, y: 0, zoom: 1 } } };
 let available = true; let comfy = true; let holdMetrics = false; let holdStats = false; let comfyState = null; let comfyStarts = 0; const heldStats = []; const heldMetrics = []; let token = 'fixture-one'; let epoch = 'epoch-one';
 let externalMappingLost = false;
+let failAccessCheck = false;
 const externalPath = 'C:/synthetic/external-project';
 let bootstraps = 0; let opens = 0; let healthReads = 0; let denied = 0; let generationWrites = 0;
 const writes = []; const heartbeats = []; const errors = []; const documents = [];
@@ -35,6 +36,17 @@ try {
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) documents.push(frame.url()); });
   await page.addInitScript(() => {
+    // Hold only the next autosave debounce to reproduce the observed network/timer ordering.
+    const nativeTimeout = window.setTimeout.bind(window);
+    window.setTimeout = function (callback, ms, ...args) {
+      if (window.holdNextSave && ms === 400) {
+        window.holdNextSave = false;
+        const timer = nativeTimeout(callback, 60000, ...args);
+        window.releaseSaveDebounce = () => { clearTimeout(timer); callback(...args); };
+        return timer;
+      }
+      return nativeTimeout(callback, ms, ...args);
+    };
     window.fixturePageIdentity = Math.random(); window.fixtureLaunches = []; window.fixtureStreams = 0; window.fixtureSockets = 0;
     const click = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function () {
@@ -72,6 +84,7 @@ try {
     if (url.pathname === '/api/projects') return json({ projects: [project] });
     if (url.pathname === '/api/projects/trash') return json({ projects: [] });
     if (url.pathname === `/api/projects/${project.id}`) {
+      if (failAccessCheck && request.method() === 'GET') return json({ code: 'ACCESS_READ_FAILED', message: 'Fixture access read failed' }, 503);
       if (externalMappingLost) return json({ code: 'NOT_FOUND', message: '项目不存在或尚未打开' }, 404);
       if (request.method() === 'PUT') {
         const revision = Number(request.headers()['if-match']); writes.push(revision);
@@ -134,12 +147,34 @@ try {
   assert.equal(await page.locator('.local-connection-notice').count(), 0, 'dismissed diagnostic is not reopened by identical polling');
   comfy = true; comfyState = null; await check(); await connected();
   await page.waitForFunction(() => document.querySelector('.save-indicator')?.textContent === '已保存');
+  const cleanRevision = project.revision;
+  const cleanWrites = writes.length;
+  available = false; await check(); await offline();
+  failAccessCheck = true; available = true;
+  await check();
+  const checkAccess = page.getByRole('button', { name: '检查项目连接', exact: true });
+  const retrySave = page.getByRole('button', { name: '重试保存', exact: true });
+  await checkAccess.waitFor();
+  await page.evaluate(() => { window.holdNextSave = true; });
+  await note.fill('连接恢复后第一次正常保存');
+  await page.waitForFunction(() => typeof window.releaseSaveDebounce === 'function');
+  assert.equal(await retrySave.count(), 0, 'a failed access read must not offer to retry a write');
+  failAccessCheck = false;
+  await checkAccess.click();
+  await checkAccess.waitFor({ state: 'hidden' });
+  assert.equal(writes.length, cleanWrites, 'the access check does not write the pending edit');
+  await page.evaluate(() => window.releaseSaveDebounce());
+  await page.waitForFunction(() => document.querySelector('.save-indicator')?.textContent === '已保存');
+  assert.equal(project.canvas.nodes[0].data.text, '连接恢复后第一次正常保存');
+  assert.equal(project.revision, cleanRevision + 1);
+  assert.deepEqual(writes.slice(cleanWrites), [cleanRevision], 'one first save for the pending edit');
   const writesBeforeOffline = writes.length;
   const revisionBeforeOffline = project.revision;
 
   available = false; await check(); await offline();
   await note.fill('断线时的未保存修改');
-  await page.getByRole('button', { name: '重试保存', exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('.save-indicator')?.textContent === '保存失败');
+  await retrySave.waitFor();
   await status.click(); await status.click();
   assert.deepEqual(await page.evaluate(() => window.fixtureLaunches), [{ url: 'refmuse-canvas://start', activated: true, target: '' }]);
   assert.equal(await status.getAttribute('aria-busy'), 'true');
@@ -164,7 +199,8 @@ try {
   // A different saved revision must remain a conflict, even across another restart.
   available = false; await check(); await offline();
   await note.fill('冲突后也保留的本页修改');
-  await page.getByRole('button', { name: '重试保存', exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('.save-indicator')?.textContent === '保存失败');
+  await retrySave.waitFor();
   project = { ...project, revision: project.revision + 1 };
   externalMappingLost = true;
   available = true; token = 'fixture-three'; epoch = 'epoch-three';
@@ -207,7 +243,7 @@ try {
   assert.equal(documents.length, 1, 'no document reload/navigation');
   assert.equal(context.pages().length, 1, 'no second canvas tab');
   assert.equal(opens, 2); assert.equal(generationWrites, 0); assert.deepEqual(errors, []);
-  console.log('LOCAL_RECONNECT_UI_OK heldMetrics=true forcedFreshCheck=true ignoredLateFailure=true actionableErrorAndLogs=true protocolGesture=true dedupLaunch=true launchTimeout=true rotatedCookie=true currentPage=true bridgeSession=true externalPathRestored=true unsavedRetained=true CASConflict=true noGeneration=true');
+  console.log('LOCAL_RECONNECT_UI_OK readErrorDoesNotRetryWrite=true pendingEditSavedOnce=true heldMetrics=true forcedFreshCheck=true ignoredLateFailure=true actionableErrorAndLogs=true protocolGesture=true dedupLaunch=true launchTimeout=true rotatedCookie=true currentPage=true bridgeSession=true externalPathRestored=true unsavedRetained=true CASConflict=true noGeneration=true');
 } finally {
   await browser?.close();
   await new Promise((resolve) => server.close(resolve));

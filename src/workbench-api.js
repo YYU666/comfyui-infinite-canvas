@@ -1,3 +1,4 @@
+import { subscribeQueueEvents } from './queue-events.js';
 import { resolveCharacterSheetRecipe } from './character-sheet-recipe.js';
 import { CHARACTER_SHEET_DELIVERY_CROP, validateCharacterSheetSettings, characterSheetBodyInstructions } from './character-sheet-settings.js';
 import { buildH3ImageWorkflow } from './h3-image.js';
@@ -1376,24 +1377,8 @@ export async function cancelGeneration(node) {
   return { cancelled: 'local' };
 }
 
-const QUEUE_EVENTS = ['job.queued', 'job.started', 'job.submitted', 'job.progress', 'job.running', 'job.finishing', 'job.done', 'job.error', 'job.cancelled', 'job.retry', 'job.priority', 'queue.cleared'];
 export function openQueueEvents(handlers = {}) {
-  let source;
-  const connect = () => {
-    source?.close();
-    source = new EventSource('/api/queue/events');
-    source.addEventListener('queue.snapshot', (event) => handlers.onSnapshot?.(JSON.parse(event.data)));
-    for (const type of QUEUE_EVENTS) {
-      source.addEventListener(type, (event) => {
-        const payload = JSON.parse(event.data);
-        handlers.onJobEvent?.(payload.job, type);
-      });
-    }
-    source.onerror = () => handlers.onError?.(new Error('队列事件连接暂时中断，浏览器会自动重连。'));
-  };
-  connect();
-  window.addEventListener(LOCAL_RECONNECTED, connect);
-  return { close() { window.removeEventListener(LOCAL_RECONNECTED, connect); source.close(); } };
+  return subscribeQueueEvents(handlers, LOCAL_RECONNECTED);
 }
 
 export async function cancelPrompt(promptId) {
