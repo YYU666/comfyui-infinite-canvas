@@ -28,6 +28,9 @@ def assert_packages(directory):
         raise RuntimeError("更新包不得包含 dist。")
     if any(name.startswith("node_modules/") or "/credentials" in name or name.endswith("instance.json") for name in update_names + portable_names):
         raise RuntimeError("安装包包含依赖目录、凭据或实例文件。")
+    excluded_workers = {"native3d_meshanything.py", "native3d_mesh2sdf.py", "native3d_presets.py"}
+    if excluded_workers.intersection(update_names + portable_names):
+        raise RuntimeError("发行包包含已排除的 AI 减面组件。")
     if "dist/index.html" not in portable_names:
         raise RuntimeError("便携包缺少 dist/index.html。")
     if any("python_embeded/" in name or name.endswith("python.exe") or name.endswith("pythonw.exe") for name in portable_names):
