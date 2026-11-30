@@ -6,6 +6,9 @@ const schema = { type: 'object', properties: { nodeId: { type: 'string' }, wait:
 assert.throws(() => validateCanvasArgs({}, schema), /required/);
 assert.throws(() => validateCanvasArgs({ nodeId: 2 }, schema), /string/);
 assert.throws(() => validateCanvasArgs({ nodeId: 'a', script: 'x' }, schema), /unsupported/);
+const widgetValue = { type: ['string', 'number', 'boolean'] };
+for (const value of ['名称', 0, false]) validateCanvasArgs(value, widgetValue);
+for (const value of [null, [], {}, Infinity]) assert.throws(() => validateCanvasArgs(value, widgetValue), /expected/);
 const moveSchema={type:'object',properties:{nodes:{type:'array',minItems:1,maxItems:30,items:{type:'object',properties:{nodeId:{type:'string'},x:{type:'number'},y:{type:'number'}},required:['nodeId','x','y'],additionalProperties:false}}},required:['nodes'],additionalProperties:false};
 validateCanvasArgs({nodes:[{nodeId:'model-a',x:100,y:200},{nodeId:'model-b',x:-1,y:0}]},moveSchema);
 assert.throws(()=>validateCanvasArgs({nodes:{}},moveSchema),/expected array/);

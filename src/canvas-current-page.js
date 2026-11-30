@@ -1,11 +1,11 @@
 // Transport only: tools still execute in the mounted user page and use its save queue.
 export function validateCanvasArgs(value, schema, path = 'args') {
-  const type = schema.type;
-  const valid = type === 'object' ? value !== null && typeof value === 'object' && !Array.isArray(value)
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+  const type = types.find(type => type === 'object' ? value !== null && typeof value === 'object' && !Array.isArray(value)
     : type === 'array' ? Array.isArray(value)
     : type === 'integer' ? Number.isInteger(value)
-      : type === 'number' ? Number.isFinite(value) : typeof value === type;
-  if (type && !valid) throw new Error(`${path}: expected ${type}`);
+      : type === 'number' ? Number.isFinite(value) : type === 'null' ? value === null : typeof value === type);
+  if (schema.type && !type) throw new Error(`${path}: expected ${types.join(' or ')}`);
   if (schema.enum && !schema.enum.includes(value)) throw new Error(`${path}: unsupported value`);
   if (schema.minimum !== undefined && value < schema.minimum) throw new Error(`${path}: below minimum`);
   if (schema.maximum !== undefined && value > schema.maximum) throw new Error(`${path}: above maximum`);

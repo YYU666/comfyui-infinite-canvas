@@ -42,6 +42,14 @@ TOOLS = [
 ]
 
 
+def paint_resource():
+    path = Path(__file__).resolve().parent / "schema" / "paint-command.json"
+    return {"tool": "canvas_paint", "inputSchema": json.loads(path.read_text(encoding="utf-8")),
+            "usage": "用 canvas_call 调用。先 open，再 state/configure。stroke 使用画纸像素与逐点 pressure。controls/control 操作当前面板，sample 读取颜色。save 写入节点，close 保存并返回。",
+            "example": {"nodeId": "drawing", "action": "stroke", "points": [
+                {"x": 20, "y": 40, "pressure": 0.15}, {"x": 120, "y": 53, "pressure": 0.9}]}}
+
+
 def schema_resource():
     return {"protocolVersion": 2, "tools": TOOLS}
 
@@ -54,7 +62,7 @@ def protocol_resource():
         "handoffExample": {"opId": "handoff-1", "agent": "my-agent", "ops": [{"op": "handoff.update", "objective": "当前目标", "acceptance": "验收标准", "notes": "已验证结论与下一步", "status": "active"}]},
         "applyExample": {"opId": "op-1", "ops": [{"op": "shot.create", "character": "c1", "outfit": "o1", "prompt": "雨夜回头"}, {"op": "generate", "target": "s1"}]},
         "receipt": {"ok": True, "rev": 2, "changed": ["s1"], "warnings": []},
-        "resources": ["canvas://context", "canvas://protocol", "canvas://schema"],
+        "resources": ["canvas://context", "canvas://protocol", "canvas://schema", "canvas://paint"],
     }
 
 
@@ -156,12 +164,14 @@ def main():
                 value = client.call_tool(params.get("name"), params.get("arguments"))
                 result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, separators=(",", ":"))}], "isError": False}
             elif method == "resources/list":
-                result = {"resources": [{"uri": f"canvas://{name}", "name": name, "mimeType": "application/json"} for name in ("protocol", "schema") + (("context",) if default_project else ())]}
+                result = {"resources": [{"uri": f"canvas://{name}", "name": name, "mimeType": "application/json"} for name in ("protocol", "schema", "paint") + (("context",) if default_project else ())]}
             elif method == "resources/read":
                 uri = params.get("uri")
                 name = str(uri).removeprefix("canvas://")
                 if name == "protocol":
                     value = protocol_resource()
+                elif name == "paint":
+                    value = paint_resource()
                 elif name == "schema":
                     value = schema_resource()
                 elif name == "context" and default_project:

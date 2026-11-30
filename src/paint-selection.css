@@ -1,0 +1,60 @@
+/* Selection chrome only. The ants live in an overlay, never in the canvas bitmap. */
+.paint-selection-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 4;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.paint-selection-ants {
+  fill: none;
+  stroke-width: calc(var(--paint-selection-unit, 1) * 1px);
+  stroke-linecap: butt;
+  stroke-linejoin: round;
+  shape-rendering: geometricPrecision;
+}
+
+.paint-selection-ants-black {
+  stroke: #000;
+  stroke-dasharray: calc(var(--paint-selection-unit, 1) * 4px) calc(var(--paint-selection-unit, 1) * 4px);
+  animation: paint-selection-march 0.45s linear infinite;
+}
+
+.paint-selection-ants-white {
+  stroke: #fff;
+  stroke-dasharray: calc(var(--paint-selection-unit, 1) * 4px) calc(var(--paint-selection-unit, 1) * 4px);
+  stroke-dashoffset: calc(var(--paint-selection-unit, 1) * 4px);
+  animation: paint-selection-march-offset 0.45s linear infinite;
+}
+
+.paint-selection-anchor {
+  fill: none;
+  stroke: #fff;
+  stroke-width: calc(var(--paint-selection-unit, 1) * 1px);
+  filter: drop-shadow(0 0 0 #000);
+}
+
+@media (pointer: coarse), (max-width: 1100px) {
+  .paint-editor [data-testid="paint-clear-selection"] { min-height: 44px; }
+}
+
+@keyframes paint-selection-march {
+  from { stroke-dashoffset: 0; }
+  to { stroke-dashoffset: calc(var(--paint-selection-unit, 1) * -8px); }
+}
+
+@keyframes paint-selection-march-offset {
+  from { stroke-dashoffset: calc(var(--paint-selection-unit, 1) * 4px); }
+  to { stroke-dashoffset: calc(var(--paint-selection-unit, 1) * -4px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .paint-selection-ants-black,
+  .paint-selection-ants-white {
+    animation: none;
+  }
+}

@@ -1,0 +1,28 @@
+.paint-color-well { position: relative; }
+.paint-move-frame { position: absolute; z-index: 3; pointer-events: none; outline: 1px dashed #fff; box-shadow: 0 0 0 2px #222; }
+.paint-color-well .paint-drop-well {
+  width: 34px; height: 34px; padding: 0; border-radius: 50%;
+  border: 4px solid var(--paint-surface-panel); box-shadow: inset 0 0 0 1px #ffffff77, 0 0 0 1px #89958d;
+  cursor: grab; -webkit-touch-callout: none;
+}
+.paint-color-well input[type="color"] {
+  position: absolute; left: 0; top: 0; width: 1px; height: 1px; padding: 0; opacity: 0; pointer-events: none;
+}
+.paint-color-ghost {
+  position: fixed; z-index: 20; pointer-events: none; width: 24px; height: 24px;
+  border-radius: 50%; border: 2px solid white; box-shadow: 0 0 0 1px #222; transform: translate(-50%, -120%);
+}
+.paint-color-ghost b { position: absolute; bottom: 100%; left: 50%; transform: translateX(-50%); padding: 4px 8px; background: #161a18; white-space: nowrap; color: white; }
+.paint-fill-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; position: absolute; z-index: 4;
+  left: 50%; top: 8px; transform: translateX(-50%); width: max-content; max-width: calc(100% - 12px);
+  padding: 4px 8px; background: var(--paint-surface-panel); color: var(--paint-text-primary); font-size: 12px;
+}
+.paint-fill-actions label { display: flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; }
+.paint-fill-actions select { max-width: 12em; }
+.paint-fill-actions input[type="range"] { width: 64px; }
+.paint-fill-actions button, .paint-fill-actions select { padding: 4px 8px; min-height: 30px; }
+@media (pointer: coarse), (max-width: 900px) {
+  .paint-fill-actions label, .paint-fill-actions button, .paint-fill-actions select { min-height: 44px; }
+  .paint-color-well .paint-drop-well { width: 44px; height: 44px; }
+}

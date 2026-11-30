@@ -9,14 +9,14 @@ import {createProjectAccessRecovery, retryCurrentProjectSave} from './project-sa
 import {moveSpecifiedNodes} from './canvas-move.js';
 import { nativeDeliveryError } from './native3d-delivery.js';
 import { recoverNative3DFragment } from './native3d-recovery.js';
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ReactFlow, ReactFlowProvider, Background, BackgroundVariant, MiniMap, NodeToolbar,
   Handle, Position, BaseEdge, EdgeLabelRenderer, getBezierPath, ConnectionLineType, SelectionMode, addEdge, useNodesState, useEdgesState, useReactFlow, useUpdateNodeInternals, useStoreApi,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
-  ArrowDownToLine, ArrowUp, AudioLines, Check, ChevronDown, CircleHelp, Clock3,
+  ArrowDownToLine, ArrowUp, AudioLines, Brush, Check, ChevronDown, CircleHelp, Clock3,
   Cpu, Crosshair, Film, FolderOpen, Grid2X2, History, Image as ImageIcon, Layers3,
   Library, Link2, LoaderCircle, Magnet, Map as MapIcon, Maximize2, MemoryStick, Minus, MoreHorizontal, MousePointer2,
   Music2, Pin, Plus, Redo2, RefreshCw, Search, Settings2, Sparkles, Square, Trash2,
@@ -40,6 +40,11 @@ import PromptEditor from './PromptEditor';
 import QwenReferenceEditor from './QwenReferenceEditor';
 import { qwenCanvasReferences, bindQwenPrompt, validateQwenReferences, compileQwenPrompt } from './qwen-references';
 import MaskEditor from './MaskEditor';
+import PaintNode from './PaintNode';
+import PaintEditor from './PaintEditor';
+import { createPaintData, paintFlatAssetUrl, paintReferenceData, paintSignature } from './paint-document.js';
+import { commitPaintNodePersistence, createPaintPersistenceGuard, paintProjectPersistPlan, paintSaveSuperseded } from './paint-save.js';
+import { paintMaskGraph } from './paint-qwen-export.js';
 import { isMaskNode, maskSourceKey, canvasMaskGuide, qwenCanvasMask, validateCanvasMask } from './canvas-mask';
 import { planCanvasConnection } from './canvas-connections';
 import ImageLightbox from './ImageLightbox';
@@ -168,7 +173,7 @@ const edgeTypes = { default: CanvasEdge };
 
 function NodeTitle({ id, data, kind }) {
   const { updateNode, togglePin } = useContext(NodeContext);
-  const Icon = kind === 'generator' ? WandSparkles : kind === 'prompt' ? Sparkles : kind === 'note' ? Type : KIND_ICON[data.kind] || Film;
+  const Icon = kind === 'paint' ? Brush : kind === 'generator' ? WandSparkles : kind === 'prompt' ? Sparkles : kind === 'note' ? Type : KIND_ICON[data.kind] || Film;
   return <div className="neo-node-title">
     <Icon size={14} />
     <input className="nodrag" value={data.title || ''} aria-label="节点名称" onChange={(e) => updateNode(id, { title: e.target.value })} />
@@ -556,6 +561,10 @@ function BuiltinGeneratorNode({ id, data, selected }) {
   </div>;
 }
 
+function PaintCanvasNode(props) {
+  const actions = useContext(NodeContext);
+  return <PaintNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="paint" />} toolbar={<NodeActions id={props.id} data={props.data} selected={props.selected} />} />;
+}
 function ImageProcessCanvasNode(props) {
   const actions = useContext(NodeContext);
   return <ImageProcessNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} toolbar={<NodeActions id={props.id} data={props.data} selected={props.selected} />} />;
@@ -576,7 +585,7 @@ function SpriteAtlasCanvasNode(props) {
   const actions = useContext(NodeContext);
   return <SpriteAtlasNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} toolbar={<NodeActions id={props.id} data={props.data} selected={props.selected} />} />;
 }
-const nodeTypes = { native3d: React.memo(Native3DNode), videoWhitePlate: React.memo(VideoPlateCanvasNode), videoLocalRepair: React.memo(VideoRepairCanvasNode), videoChromaKey: React.memo(VideoChromaCanvasNode), videoSpeed: React.memo(VideoRhythmCanvasNode), videoTimeRemap: React.memo(VideoRhythmCanvasNode), spriteAtlas: React.memo(SpriteAtlasCanvasNode), artDirector: React.memo(ArtDirectorCanvasNode), note: React.memo(NoteNode), media: React.memo(MediaNode), generator: React.memo(GeneratorNode), prompt: React.memo(PromptOptimizerNode), imageProcess: React.memo(ImageProcessCanvasNode), videoEdit: React.memo(VideoEditCanvasNode) };
+const nodeTypes = { native3d: React.memo(Native3DNode), videoWhitePlate: React.memo(VideoPlateCanvasNode), videoLocalRepair: React.memo(VideoRepairCanvasNode), videoChromaKey: React.memo(VideoChromaCanvasNode), videoSpeed: React.memo(VideoRhythmCanvasNode), videoTimeRemap: React.memo(VideoRhythmCanvasNode), spriteAtlas: React.memo(SpriteAtlasCanvasNode), artDirector: React.memo(ArtDirectorCanvasNode), note: React.memo(NoteNode), media: React.memo(MediaNode), generator: React.memo(GeneratorNode), prompt: React.memo(PromptOptimizerNode), imageProcess: React.memo(ImageProcessCanvasNode), videoEdit: React.memo(VideoEditCanvasNode), paint: React.memo(PaintCanvasNode) };
 
 function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onReload }) {
   const saved = useMemo(() => {
@@ -665,6 +674,18 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     } catch (error) { setPixalReadiness('Pixal3D · ' + error.message); }
   };
   const [nodeMenu, setNodeMenu] = useState(null);
+  const paintCommandRef = useRef(null);
+  const paintCommandPending = useRef(false);
+  const [paintEditorId, setPaintEditorId] = useState(null);
+  const [paintLan, setPaintLan] = useState(false);
+  const paintPersistGuardRef = useRef(null);
+  if (!paintPersistGuardRef.current) paintPersistGuardRef.current = createPaintPersistenceGuard();
+  const paintEditorSession = useMemo(() => ({ projectId: project.id, nodeId: paintEditorId }), [project.id, paintEditorId]);
+  useLayoutEffect(() => {
+    const guard = paintPersistGuardRef.current;
+    guard.activate(paintEditorSession);
+    return () => guard.activate(null);
+  }, [paintEditorSession]);
   const [imagePreview, setImagePreview] = useState(null);
   const previewCloseRef = useRef(null);
   const completedJobsRef = useRef(new Set());
@@ -746,11 +767,34 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       },
     });
   }, [project.readOnly]);
+  const persistPaintProject = useCallback(async () => {
+    let retry = false;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        await persistProject(retry);
+        return;
+      } catch (error) {
+        const plan = paintProjectPersistPlan(attempt, error);
+        if (!plan.again) throw error;
+        retry = plan.retry || retry;
+        if (plan.wait) await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+  }, [persistProject]);
   const retryProjectSave = useCallback(() => retryCurrentProjectSave({
     getContext: () => ({ projectId: projectRef.current.id, readOnly: projectRef.current.readOnly,
       switching: switchingRef.current, controller: autoSaveRef.current, revision: revisionRef.current }),
     restore: restoreCurrentProjectAccess, persist: persistProject,
   }), [restoreCurrentProjectAccess, persistProject]);
+  const recoverLatchedPaintProjectSave = useCallback(async () => {
+    const controller = autoSaveRef.current;
+    if (!controller?.failure) return;
+    // A revision conflict stays latched until the user resolves it.
+    if (controller.conflict || controller.failure.code === 'REVISION_CONFLICT' || controller.failure.status === 409) {
+      throw controller.conflict || controller.failure;
+    }
+    await retryProjectSave();
+  }, [retryProjectSave]);
   const saveHandoff = useCallback(async (data) => {
     await persistProject();
     const current = { ...projectRef.current, revision: revisionRef.current };
@@ -762,7 +806,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   useEffect(() => {
     const flush = () => { if (document.visibilityState === 'hidden') persistProject().catch(() => {}); };
     const beforeUnload = (event) => {
-      if (autoSaveRef.current?.hasUnsaved() || mediaWritesRef.current.size) { event.preventDefault(); event.returnValue = ''; }
+      if (paintCommandRef.current?.hasUnsaved() || autoSaveRef.current?.hasUnsaved() || mediaWritesRef.current.size) { event.preventDefault(); event.returnValue = ''; }
     };
     document.addEventListener('visibilitychange', flush);
     window.addEventListener('beforeunload', beforeUnload);
@@ -791,13 +835,14 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   const reloadProject = async () => {
-    if (hasActiveTask() || mediaWritesRef.current.size) return;
+    if (paintEditorId || hasActiveTask() || mediaWritesRef.current.size) return;
     downloadLocalSnapshot();
     if (!window.confirm('已请求下载当前画布 JSON 快照（不含素材）。请确认已保存该文件，再载入服务器最新版本；未同步修改只保留在此快照中。')) return;
     try { onReload(await openProject(project.id)); }
     catch (error) { setProjectError(error.message); }
   };
   const prepareProjectSwitch = async (id, name, { allowReadOnly = false } = {}) => {
+    if (paintEditorId) throw new Error('请保存并关闭画板后再切换项目。');
     if (referenceLibrary) throw new Error('请关闭参考库后再切换项目。');
     if (libraryModalOpen || catalogBusyRef.current) throw new Error('请完成节点导入并关闭当前窗口后再切换项目。');
     if (project.readOnly && !allowReadOnly) throw new Error('当前画布为只读，不能通过 Agent 切换项目。');
@@ -915,6 +960,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
 
   const removeNode = useCallback((id) => {
     if (switchingRef.current || project.readOnly) return;
+    if (id === paintEditorId) throw new Error('请关闭画板后再删除节点。');
     if (edgesRef.current.some((edge) => edge.source === id && lockedQwenInput(edge))) { setProjectError('此图片正在被生成使用或设有单格裁切，请先完成生成或清除裁切再删除。'); return; }
     const node = nodesRef.current.find((item) => item.id === id);
     if (node?.type === 'generator' && ['image', 'qwenEdit'].includes(node.data?.mode)) {
@@ -943,7 +989,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     mediaAttemptsRef.current.delete(id);
     // Keep immutable media records: this deletion may fail its project revision
     // check, and another committed canvas can still reference the same record.
-  }, [setNodes, setEdges, project.readOnly, lockedQwenInput, updateNode]);
+  }, [setNodes, setEdges, project.readOnly, lockedQwenInput, updateNode, paintEditorId]);
 
   const togglePin = useCallback((id) => {
     const node = nodesRef.current.find((item) => item.id === id);
@@ -1013,9 +1059,11 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   const getReferences = useCallback((id) => {
     const node = nodesRef.current.find((item) => item.id === id);
     const mode = node?.data.mode || 'reference';
+    const projectId = projectRef.current.id;
     if (mode === 'qwenEdit') return qwenCanvasReferences(node, nodesRef.current, edgesRef.current);
     return edgesRef.current.filter((edge) => edge.target === id).map((edge) => {
       const source = nodesRef.current.find((item) => item.id === edge.source);
+      if (source?.type === 'paint') return { ...source, data: paintReferenceData(source, edge.targetHandle, projectId) };
       return source?.type === 'media' ? { ...source, data: { ...source.data, slot: edge.targetHandle } } : null;
     }).filter(Boolean).filter((source) => mode === 'customWorkflow' ? source.data.kind === 'image' && Boolean(customInput(node.data, source.data.slot)) : mode === 'mossPose' ? source.data.kind === 'image' && ['guide', 'identity'].includes(source.data.slot) : mode === 'reference' ? source.data.slot === 'references' : mode === 'frames' ? ['first', 'last'].includes(source.data.slot) && source.data.kind === 'image' : ['imageUpscale', 'identityEdit', 'qwenEdit', 'characterSheet', 'outfitEdit', 'localRealism'].includes(mode) ? source.data.kind === 'image' && (source.data.slot === 'guide' || (mode === 'characterSheet' && ['body_reference', 'back_reference'].includes(source.data.slot)) || (['qwenEdit', 'outfitEdit', 'localRealism'].includes(mode) && source.data.slot === 'identity')) : mode === 'videoSuperResolution' ? source.data.slot === 'guide' && source.data.kind === 'video' : ['swap', 'upscale'].includes(mode) ? (source.data.slot === 'guide' && source.data.kind === 'video') || (source.data.slot === 'identity' && source.data.kind === 'image') : false);
   }, []);
@@ -1761,7 +1809,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
 
   useEffect(() => {
     const onCanvasShortcut = (event) => {
-      if (imagePreview || workflowInspection || libraryModalOpen || switchingRef.current || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+      if (paintEditorId || imagePreview || workflowInspection || libraryModalOpen || switchingRef.current || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return;
       if (event.target instanceof Element && event.target.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])')) return;
       const key = event.key.toLowerCase();
       if (!['c', 'd', 'z', 'y'].includes(key)) return;
@@ -1772,7 +1820,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     };
     window.addEventListener('keydown', onCanvasShortcut);
     return () => window.removeEventListener('keydown', onCanvasShortcut);
-  }, [applyHistory, copySelectedNodes, pasteClipboard, imagePreview, workflowInspection, libraryModalOpen]);
+  }, [applyHistory, copySelectedNodes, pasteClipboard, imagePreview, workflowInspection, libraryModalOpen, paintEditorId]);
 
   const addNode = useCallback((type, extra = {}, atPosition = null, shouldFocus = true) => {
     if (project.readOnly) throw new Error('当前画布为只读，不能添加节点。');
@@ -1785,6 +1833,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     else if (type === 'spriteAtlas') data = { title: '3D 角色转多方向图集', status: 'idle', spriteInputPath: '', spriteOptions: { ...DEFAULT_SPRITE_OPTIONS }, ...extra };
     else if (type === 'artDirector') data = { title: '电子主美 · 图解分析', status: 'idle', brief: '', preserve: '', referencePurposes: {}, ...extra };
     else if (type === 'imageProcess') data = { ...DEFAULT_ADJUSTMENTS, adjustmentType: 'basic', mode: 'colorAdjust', title: '颜色调整', status: 'idle', blendMode: 'normal', opacity: 100, fit: 'cover', maskChannel: 'luminance', maskInvert: false, ...extra };
+    else if (type === 'paint') data = createPaintData(extra);
     else if (type === 'videoSpeed') data = { title: '恒定速度', status: 'idle', ...defaultSpeedSettings(), ...extra };
     else if (type === 'videoTimeRemap') data = { title: '时间重映射', status: 'idle', remapKeyframes: defaultRemapKeyframes(), ...extra };
     else if (type === 'videoChromaKey') data = { title: '绿幕扣像合成', status: 'idle', ...defaultChromaSettings(), ...extra };
@@ -2305,7 +2354,151 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   const spriteAtlas = useSpriteAtlas({ project, projectRef, revisionRef, switchingRef, nodes, nodesRef, updateNode, persistProject, localImageJobsRef, setLocalImageJobsVersion });
   spriteRunRef.current = spriteAtlas;
   artRunRef.current = (id) => { const state = artDirector.getArtDirectorState(id); return state.node?.data.analysis?.sourceVersion === state.signature ? artDirector.exportArtBoard(id) : artDirector.runArtAnalysis(id); };
-  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly]);
+  const savePaintDocument = useCallback(async (nodeId, payload) => {
+    if (projectRef.current.readOnly || switchingRef.current) throw new Error('当前画布不可编辑。');
+    const node = nodesRef.current.find((item) => item.id === nodeId);
+    if (!node || node.type !== 'paint') throw new Error('找不到绘画节点。');
+    const revision = Number.isInteger(payload?.revision) && payload.revision >= 0 ? payload.revision : 0;
+    let nextData = null;
+    await commitPaintNodePersistence({
+      nodeId,
+      revision,
+      guard: paintPersistGuardRef.current,
+      session: paintEditorSession,
+      recover: async (ticket) => {
+        if (ticket.superseded()) throw paintSaveSuperseded();
+        await recoverLatchedPaintProjectSave();
+      },
+      beforeApply: async (ticket) => {
+        const layerAssets = {};
+        // Do not key these uploads by the paint node id. saveCanvasMedia stores one
+        // mediaAttemptsRef entry per nodeId, so a later layer would invalidate the earlier onSaved.
+        for (const layer of payload.layers) {
+          if (ticket.superseded()) throw paintSaveSuperseded();
+          const file = new File([layer.blob], `${layer.id}.png`, { type: 'image/png' });
+          const saved = await saveCanvasAsset(file, (result) => ({ ok: true, assetPath: result.asset.path, url: assetUrl(projectRef.current.id, result.asset.path) }), null);
+          if (!saved?.ok) throw new Error(saved?.error?.message || '图层保存失败。');
+          layerAssets[layer.id] = saved;
+        }
+        if (ticket.superseded()) throw paintSaveSuperseded();
+        const flat = new File([payload.flattened], `${payload.data.title || 'paint'}.png`, { type: 'image/png' });
+        const savedFlat = await saveCanvasAsset(flat, (result) => ({ ok: true, assetPath: result.asset.path, url: assetUrl(projectRef.current.id, result.asset.path) }), null);
+        if (!savedFlat?.ok) throw new Error(savedFlat?.error?.message || '绘画输出保存失败。');
+        if (ticket.superseded()) throw paintSaveSuperseded();
+        const data = {
+          ...payload.data,
+          layers: payload.data.layers.map((layer) => ({ ...layer, assetPath: layerAssets[layer.id]?.assetPath || '', url: layerAssets[layer.id]?.url || '' })),
+          assetPath: savedFlat.assetPath,
+          url: paintFlatAssetUrl(projectRef.current.id, savedFlat.assetPath) || '',
+          touched: true,
+        };
+        data.paintSignature = paintSignature(data);
+        nextData = data;
+      },
+      readPrevious: () => {
+        const current = nodesRef.current.find((item) => item.id === nodeId);
+        if (!current || current.type !== 'paint') throw new Error('找不到绘画节点。');
+        return current.data;
+      },
+      nextData: () => nextData,
+      apply: (data) => {
+        if (projectRef.current.readOnly || switchingRef.current) throw new Error('当前画布不可编辑。');
+        // Replace the paint payload. updateNode merges, so a failed optimistic
+        // write would otherwise leave new fields in place for the next open.
+        const nextNodes = nodesRef.current.map((node) => (
+          node.id === nodeId ? { ...node, data: { ...data } } : node
+        ));
+        nodesRef.current = nextNodes;
+        flushSync(() => setNodes(nextNodes));
+      },
+      persist: () => persistPaintProject(),
+    });
+    return nextData;
+  }, [paintEditorSession, persistPaintProject, recoverLatchedPaintProjectSave, saveCanvasAsset, setNodes]);
+  const paintMaskWrites = useRef(new Map());
+  const exportPaintMask = useCallback(async ({ blob, sourceBlob, isCurrent }) => {
+    const editor = paintCommandRef.current;
+    const projectId = project.id;
+    function requireTarget() {
+      const target = nodesRef.current.find(n => n.id === editor?.nodeId && n.type === 'paint');
+      if (!target || editor.projectId !== projectId || editor.session !== paintCommandRef.current?.session ||
+          projectId !== projectRef.current.id || projectRef.current.readOnly || switchingRef.current || isCurrent?.() === false) {
+        throw new Error('画板已切换，未创建局部重绘节点。');
+      }
+      return target;
+    }
+    async function store(blob, name) {
+      const result = await saveCanvasAsset(new File([blob], name, { type: 'image/png' }), r => ({ assetPath: r.asset.path }));
+      if (!result?.assetPath) throw new Error(result?.error?.message || '保存遮罩素材失败。');
+      return { ...result, name, kind: 'image', localFile: true, url: assetUrl(projectId, result.assetPath) };
+    }
+    const activeSource = requireTarget();
+    async function digest(png) {
+      if (!(png instanceof Blob) || !png.size) throw new Error('导出需要完整的选区底图和遮罩。');
+      const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', await png.arrayBuffer()));
+      return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+    }
+    const hashes = await Promise.all([digest(sourceBlob), digest(blob)]);
+    const signature = [activeSource.id, ...hashes].join('|');
+    const alreadyConnected = () => nodesRef.current.some(n => {
+      if (n.data.smartMaskSignature !== signature || n.data.mode !== 'qwenEdit') return false;
+      try {
+        const mask = validateCanvasMask(n, nodesRef.current, edgesRef.current);
+        const guide = qwenCanvasReferences(n, nodesRef.current, edgesRef.current)[0];
+        return mask?.data.assetPath?.endsWith('/' + hashes[1] + '.png') &&
+          guide?.data.assetPath?.endsWith('/' + hashes[0] + '.png');
+      } catch { return false; }
+    });
+    requireTarget();
+    const jobKey = [projectId, editor.session, signature].join('|');
+    const pending = paintMaskWrites.current.get(jobKey);
+    if (pending) return pending;
+    async function writeGraph() {
+      if (alreadyConnected()) { await persistPaintProject(); return; }
+      const guide = await store(sourceBlob, '选区底图.png');
+      requireTarget();
+      const mask = await store(blob, '手绘遮罩.png');
+      const source = requireTarget();
+      if (!alreadyConnected()) {
+        const graph = paintMaskGraph(nodesRef.current, source, guide, mask, uid, signature);
+        flushSync(() => {
+          nodesRef.current = nodesRef.current.concat(graph.nodes);
+          edgesRef.current = edgesRef.current.concat(graph.edges);
+          setNodes(nodesRef.current);
+          setEdges(edgesRef.current);
+        });
+      }
+      await persistPaintProject();
+    }
+    const job = writeGraph().finally(() => paintMaskWrites.current.delete(jobKey));
+    paintMaskWrites.current.set(jobKey, job);
+    return job;
+  }, [project.id, saveCanvasAsset, persistPaintProject, setNodes, setEdges]);
+
+  const extractPaintLayer = useCallback(async (nodeId, { blob, mode, title }) => {
+    if (projectRef.current.readOnly || switchingRef.current) throw new Error('当前画布不可编辑。');
+    const editor = paintCommandRef.current;
+    const findSource = () => nodesRef.current.find((node) => node.id === nodeId && node.type === 'paint');
+    if (!findSource() || editor?.nodeId !== nodeId) throw new Error('找不到当前绘画节点。');
+    const file = new File([blob], `${title || '图层'}.png`, { type: 'image/png' });
+    const saved = await saveCanvasAsset(file, (result) => result);
+    if (!saved?.asset?.path) throw new Error(saved?.error?.message || '拆出图层失败。');
+    const source = findSource();
+    if (!source || editor.session !== paintCommandRef.current?.session || projectRef.current.id !== editor.projectId ||
+        projectRef.current.readOnly || switchingRef.current) throw new Error('画板已切换，未拆出图层。');
+    const assetPath = saved.asset.path;
+    let id;
+    flushSync(() => {
+      id = addNode('image', {
+        title: `${title || '图层'} · ${mode === 'mask' ? '遮罩' : '透明图'}`,
+        name: file.name, assetPath, url: assetUrl(editor.projectId, assetPath), localFile: true,
+        ...(mode === 'mask' ? { mediaRole: 'mask' } : {}),
+      }, { x: source.position.x + 420, y: source.position.y }, false);
+    });
+    await persistPaintProject();
+    return id;
+  }, [addNode, persistPaintProject, saveCanvasAsset]);
+  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
   const inspectNode = useCallback((nodeId, stage) => new Promise((resolve, reject) => {
     const node = nodesRef.current.find((item) => item.id === nodeId);
     if (!node) { reject(new Error('找不到要查看的节点。')); return; }
@@ -2321,9 +2514,32 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     nodesRef.current=next;setNodes(next);historyRef.current.observe(next,edgesRef.current);
     return moves.map(({nodeId})=>next.find(n=>n.id===nodeId));
   };
+  async function paintCommand(request) {
+    if (projectRef.current.readOnly) throw new Error('当前画布为只读。');
+    if (paintCommandPending.current) throw new Error('上一个画板操作仍在进行。');
+    paintCommandPending.current = true;
+    try {
+      const target = nodesRef.current.find(n => n.id === request.nodeId && n.type === 'paint');
+      if (!target || projectRef.current.id !== project.id || switchingRef.current) throw new Error('当前项目找不到该绘画节点。');
+      if (request.action === 'open') {
+        if (Object.keys(request).some(k => k !== 'action' && k !== 'nodeId')) throw new Error('open 仅接受节点 ID。');
+        if (paintEditorId && paintEditorId !== target.id) throw new Error('另一张画板仍在编辑，请先保存并返回。');
+        if (!paintEditorId) flushSync(() => { setPaintLan(false); setPaintEditorId(target.id); });
+      }
+      const editor = paintCommandRef.current;
+      if (editor?.nodeId !== target.id || editor.projectId !== project.id) throw new Error('请先对该节点执行 open。');
+      await editor.ready();
+      const live = paintCommandRef.current;
+      if (live?.session !== editor.session || live.projectId !== project.id || switchingRef.current) throw new Error('画板会话已切换。');
+      return await live.execute(request);
+    } finally {
+      paintCommandPending.current = false;
+    }
+  }
+
   useCanvasMcp({
     nodesRef, edgesRef, projectName, projectId: project.id, readOnly: project.readOnly, server,
-    actions: { native3dSyncTask: id=>native3d.syncTask(id), native3dRetryLOD: id=>native3d.retryLOD(id), native3dRepairLOD: (id,settings)=>native3d.repairLOD(id,settings), native3dCreateResolution: (id,percent)=>native3d.createResolution(id,percent), native3dNextStep: (id,action)=>native3d.nextStep(id,action), native3dRetryStage: id => native3d.rerunResult(id), native3dStage: request => native3d.createStage(request), native3dUVPreview: id => native3d.refreshUVPreview(id), native3dDiagnosticPreview:id=>native3d.refreshDiagnosticPreview(id), native3dPlanReview:id=>native3d.openPlan(id), native3dViewerClose:()=>{native3d.closeViewer();return {closed:true};}, native3dPlanConfirm:(id,hash)=>native3d.confirmPlan(id,hash),
+    actions: { paintCommand, native3dSyncTask: id=>native3d.syncTask(id), native3dRetryLOD: id=>native3d.retryLOD(id), native3dRepairLOD: (id,settings)=>native3d.repairLOD(id,settings), native3dCreateResolution: (id,percent)=>native3d.createResolution(id,percent), native3dNextStep: (id,action)=>native3d.nextStep(id,action), native3dRetryStage: id => native3d.rerunResult(id), native3dStage: request => native3d.createStage(request), native3dUVPreview: id => native3d.refreshUVPreview(id), native3dDiagnosticPreview:id=>native3d.refreshDiagnosticPreview(id), native3dPlanReview:id=>native3d.openPlan(id), native3dViewerClose:()=>{native3d.closeViewer();return {closed:true};}, native3dPlanConfirm:(id,hash)=>native3d.confirmPlan(id,hash),
       linkNativeDiagnostic: request => {
         if (project.readOnly || switchingRef.current) throw new Error('当前画布不可编辑。');
         const result=linkNativeDiagnostic(nodesRef.current,edgesRef.current,request);
@@ -2410,8 +2626,8 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   return <CanvasPreviewTier.Provider value={viewTier}><NodeContext.Provider value={context}><Native3DContext.Provider value={native3d}>
     {native3d.viewer && <Native3DViewer onRepair={native3d.repairLOD} onResolve={native3d.createResolution} readOnly={native3d.readOnly} asset={native3d.viewer} projectId={project.id} close={native3d.closeViewer} onLoaded={native3d.planLoaded} onConfirm={native3d.confirmPlan} onPreviews={native3d.planPreviews} />}
     <div className="neo-app">
-      <header className="neo-header" inert={libraryModalOpen ? true : undefined}>
-        {onLauncher && <button className="launcher-return" disabled={projectBusy || hasActiveTask()} onClick={async () => {
+      <header className="neo-header" inert={libraryModalOpen || paintEditorId ? true : undefined}>
+        {onLauncher && <button className="launcher-return" disabled={projectBusy || paintEditorId || hasActiveTask()} onClick={async () => {
           if (switchingRef.current) return;
           switchingRef.current = true; setProjectBusy(true);
           try { await persistProject(); await closeProject(project.id); onLauncher(); }
@@ -2445,7 +2661,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       }}>下载诊断日志</button></>}<button onClick={dismissNotice} aria-label="关闭连接提示"><X size={14} /></button></div>}
       {projectBusy && <div className="project-switching" role="status"><LoaderCircle className="spin" size={18} />正在保存并打开画布…</div>}
       {project.readOnly && <div className="project-switching readonly" role="status">此项目正在另一个窗口中编辑，当前以只读方式打开。</div>}
-      <main className={`neo-canvas-wrap canvas-view-${viewTier}${connecting ? ' canvas-connecting' : ''}`} style={{ '--canvas-handle-size': `${Math.min(72, Math.max(24, 24 / (zoom / 100)))}px` }} inert={projectBusy || libraryModalOpen ? true : undefined}
+      <main className={`neo-canvas-wrap canvas-view-${viewTier}${connecting ? ' canvas-connecting' : ''}`} style={{ '--canvas-handle-size': `${Math.min(72, Math.max(24, 24 / (zoom / 100)))}px` }} inert={projectBusy || libraryModalOpen || paintEditorId ? true : undefined}
         onDragOver={(e) => e.preventDefault()}
         onPointerDownCapture={(event) => { if (event.button === 0 && !event.target.closest('.add-node-menu,.node-context-menu')) { setAddMenu(null); setNodeMenu(null); } }}
         onContextMenuCapture={openContextMenu}
@@ -2465,7 +2681,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           onClickConnectStart={(_event, handle) => { setConnecting(true); clickConnection.current = handle; setConnectionNotice('请选择目标端口，或按 Escape 取消连接。'); }} onClickConnectEnd={onClickConnectEnd}
           connectionRadius={24 / Math.max(0.12, zoom / 100)} connectOnClick nodeDragThreshold={5} nodeClickDistance={5} connectionDragThreshold={3}
           onEdgeClick={(event, edge) => { if (event.altKey) { event.preventDefault(); event.stopPropagation(); disconnectEdge(edge.id); } }}
-          deleteKeyCode={project.readOnly || workflowInspection || libraryModalOpen ? null : ['Backspace', 'Delete']}
+          deleteKeyCode={project.readOnly || workflowInspection || libraryModalOpen || paintEditorId ? null : ['Backspace', 'Delete']}
           defaultViewport={saved.viewport} fitView={!saved.viewport}
           fitViewOptions={{ padding: 0.16, maxZoom: 0.85 }}
           minZoom={0.12} maxZoom={1.8} zoomOnScroll zoomOnPinch zoomOnDoubleClick={false}
@@ -2556,6 +2772,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           <div className="add-menu-title">本地图片工具与素材</div>
           <button onClick={() => addNode(...NODE_PRESETS.local_mask, addMenu.flow)}><i><Crosshair size={17} /></i><span>局部遮罩修改<small>绘制修改范围 · 连接图生图遮罩输入</small></span><Plus size={13} /></button>
           <button disabled={project.readOnly} onClick={() => pureRefFileRef.current?.click()}><i><Upload size={17} /></i><span>导入 PureRef 图片<small>.pur 内嵌图片 → 普通图片节点 · 网格排列</small></span><Plus size={13} /></button>
+          <button onClick={() => addNode('paint', { title: '绘画节点' }, addMenu.flow)}><i><Brush size={17} /></i><span>绘画节点<small>纸张 · 12 层 · 透明层 / 成图 / 遮罩</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('imageProcess', { mode: 'colorAdjust', title: '颜色调整' }, addMenu.flow)}><i><Settings2 size={17} /></i><span>图片调色<small>曲线 · 波峰色阶 · 曝光 · HSL · 色彩平衡等</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('imageProcess', { mode: 'imageBlend', title: '图像混合' }, addMenu.flow)}><i><Layers3 size={17} /></i><span>图像混合<small>底图 + 叠加图 · 14 种混合模式 · 可选遮罩</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('imageProcess', { mode: 'channelPack', title: 'RGBA 通道合并', packPreview: 'rgb' }, addMenu.flow)}><i><Layers3 size={17} /></i><span>RGBA 通道合并<small>四张灰度贴图 → RGBA · 32 位 TGA 导出</small></span><Plus size={13} /></button>
@@ -2650,6 +2867,15 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       }} />}
       {nodeShare && <WorkflowShare {...nodeShare} onClose={() => setNodeShare(null)} onSend={async (packet) => { setReferenceLibrary(null); setNodeLibraryMounted(true); setNodeLibraryOpen(true); setSharePacket(packet); setNodeShare(null); }} />}
       {referenceLibraryTab && <ReferenceLibrary library={referenceLibraryTab} open={Boolean(referenceLibrary)} onLibraryChange={openReferenceLibrary} readOnly={project.readOnly} onImport={importReference} onClose={() => setReferenceLibrary(null)} />}
+      {paintEditorId && nodes.some((item) => item.id === paintEditorId) && <PaintEditor commandRef={paintCommandRef} projectId={project.id} key={JSON.stringify([project.id, paintEditorId])} node={nodes.find((item) => item.id === paintEditorId)} swatches={nodes.filter((item) => item.type === 'paint' && item.id !== paintEditorId).flatMap((item) => item.data.swatches || [])} baseImage={(() => {
+        const edge = edges.find((item) => item.target === paintEditorId && item.targetHandle === 'base');
+        const source = nodes.find((item) => item.id === edge?.source);
+        if (!source) return null;
+        if (source.type === 'paint' && source.data.url) return { url: source.data.url, width: source.data.paper?.width, height: source.data.paper?.height };
+        if (source.type === 'imageProcess' && source.data.processedUrl) return { url: source.data.processedUrl };
+        if (source.type === 'media' && source.data.kind === 'image' && source.data.url) return { url: source.data.url };
+        return null;
+      })()} readOnly={project.readOnly} lanRequest={paintLan} onMaskExport={exportPaintMask} onClose={() => { setPaintEditorId(null); setPaintLan(false); }} onSave={(payload) => context.savePaintDocument(paintEditorId, payload)} onExtract={(payload) => context.extractPaintLayer(paintEditorId, payload)} />}
     </div>
   </Native3DContext.Provider></NodeContext.Provider></CanvasPreviewTier.Provider>;
 }

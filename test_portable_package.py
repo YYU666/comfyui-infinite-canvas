@@ -47,6 +47,7 @@ class PortablePackageTests(unittest.TestCase):
             dist = output / "dist"
             (dist / "assets").mkdir(parents=True)
             (dist / "index.html").write_text("<!doctype html><title>fixture</title>", encoding="utf-8")
+            (dist / "companion.html").write_text('<script src="/assets/app.js"></script>', encoding="utf-8")
             (dist / "assets" / "app.js").write_text("console.log('fixture')", encoding="utf-8")
             (dist / "node_modules").mkdir()
             (dist / "node_modules" / "hidden.js").write_text("nope", encoding="utf-8")

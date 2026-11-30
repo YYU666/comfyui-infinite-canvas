@@ -10,7 +10,7 @@ import uuid
 
 from project_store import StoreError
 
-TOOLS = frozenset({"canvas_native3d_sync_task", "canvas_native3d_retry_lod", "canvas_native3d_repair_lod", "canvas_native3d_create_resolution", "canvas_native3d_next_step", "canvas_native3d_retry_stage", "canvas_native3d_diagnostic_preview", "canvas_link_native3d_process", "canvas_link_native3d_diagnostic", "canvas_native3d_uv_preview", "canvas_recover_native3d", "canvas_native3d_capabilities", "canvas_native3d_stage", "canvas_move_nodes", "canvas_retry_save", "canvas_get_state", "canvas_create_node", "canvas_update_node", "canvas_connect_nodes",
+TOOLS = frozenset({"canvas_paint", "canvas_native3d_sync_task", "canvas_native3d_retry_lod", "canvas_native3d_repair_lod", "canvas_native3d_create_resolution", "canvas_native3d_next_step", "canvas_native3d_retry_stage", "canvas_native3d_diagnostic_preview", "canvas_link_native3d_process", "canvas_link_native3d_diagnostic", "canvas_native3d_uv_preview", "canvas_recover_native3d", "canvas_native3d_capabilities", "canvas_native3d_stage", "canvas_move_nodes", "canvas_retry_save", "canvas_get_state", "canvas_create_node", "canvas_update_node", "canvas_connect_nodes",
                    "canvas_generate_node", "canvas_delete_node", "canvas_focus_node", "canvas_tidy", "canvas_import_asset", "canvas_download_video",
                    "canvas_create_project", "canvas_open_project", "canvas_inspect_node", "canvas_open_reference_library",
                    "canvas_create_extension", "canvas_wait_for_node", "canvas_cancel_node",
@@ -134,7 +134,11 @@ class CanvasPageBridge:
             has_presentation = tool == "canvas_set_video_presentation" or (
                 tool == "canvas_update_node" and isinstance(edit_document, dict) and "presentation" in edit_document
             )
-            if len(encoded) > (128 * 1024 if has_presentation else 32 * 1024):
+            limit = 128 * 1024 if has_presentation else 32 * 1024
+            if tool == "canvas_paint" and args.get("action") == "stroke":
+                # The paint schema allows 2,048 points at full coordinate and pressure precision.
+                limit = 256 * 1024
+            if len(encoded) > limit:
                 raise StoreError("BAD_REQUEST", "画布命令过大。")
             fingerprint = hashlib.sha256(encoded).hexdigest()
             existing = self.commands.get(op_id)

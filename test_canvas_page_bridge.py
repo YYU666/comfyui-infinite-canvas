@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from agent_mcp import paint_resource, protocol_resource
 from canvas_page_bridge import CanvasPageBridge
 from project_store import StoreError
 
@@ -53,6 +54,37 @@ class CanvasPageBridgeTests(unittest.TestCase):
         self.assertEqual(self.bridge.complete(result)["result"]["node"]["queueJobId"], "job_one")
         self.assertEqual(self.bridge.complete(result)["status"], "done")
         self.assert_code("CANVAS_OP_CONFLICT", lambda: self.bridge.complete({**result, "result": {"ok": False}}))
+
+    def test_paint_save_uses_the_existing_page_command_protocol(self):
+        self.assertIn("canvas://paint", protocol_resource()["resources"])
+        tool = paint_resource()["tool"]
+        args = {"nodeId": "drawing", "action": "save"}
+        self.bridge.heartbeat(self.page)
+        self.assertEqual(self.submit("save_paint", tool=tool, args=args)["status"], "queued")
+        dispatched = self.bridge.heartbeat(self.page)["command"]
+        self.assertEqual(dispatched["tool"], "canvas_paint")
+        self.assertEqual(dispatched["args"], args)
+        self.assertIsNone(self.bridge.heartbeat(self.page)["command"])
+        result = {"ok": True, "nodeId": "drawing"}
+        self.assertEqual(self.bridge.complete({**dispatched, "result": result})["result"], result)
+
+    def test_only_paint_strokes_can_use_the_larger_paint_payload_limit(self):
+        self.bridge.heartbeat(self.page)
+        schema = paint_resource()["inputSchema"]
+        points = [
+            {"x": index / 7 + 0.1234567890123456, "y": index / 11 + 0.9876543210987654,
+             "pressure": (index + 1) / 2051}
+            for index in range(schema["properties"]["points"]["maxItems"])
+        ]
+        args = {"nodeId": "drawing", "action": "stroke", "points": points}
+        self.assertGreater(len(json.dumps(args).encode("utf-8")), 32 * 1024)
+        self.assertEqual(self.submit("long_stroke", tool="canvas_paint", args=args)["status"], "queued")
+        self.assertEqual(self.bridge.heartbeat(self.page)["command"]["args"]["points"], points)
+        self.assert_code("BAD_REQUEST", lambda: self.submit("oversize_stroke", tool="canvas_paint",
+                         args={**args, "points": points * 3}))
+        self.assert_code("BAD_REQUEST", lambda: self.submit("oversize_control", tool="canvas_paint",
+                         args={**args, "action": "control"}))
+        self.assert_code("BAD_REQUEST", lambda: self.submit("other_tool", tool="canvas_update_node", args=args))
 
     def test_expiry_epoch_bounds_and_tools(self):
         self.bridge.heartbeat(self.page)
