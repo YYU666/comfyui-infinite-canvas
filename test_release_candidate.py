@@ -78,7 +78,7 @@ class ReleaseCandidateTests(unittest.TestCase):
         runtime_manifest = json.dumps({"identity": identity, "requirementsLockSha256": lock_sha256()})
         packages = (
             (f"refmuse-update-{TAG}.zip", {"release-files.json": release_manifest}, False),
-            (f"refmuse-portable-{TAG}.zip", {"release-files.json": release_manifest, "dist/index.html": ""}, True),
+            (f"refmuse-portable-{TAG}.zip", {"release-files.json": release_manifest, "dist/index.html": "", "dist/companion.html": '<script src="/assets/app.js"></script>', "dist/assets/app.js": ""}, True),
             (runtime_asset_name(), {f"{identity}/runtime-manifest.json": runtime_manifest,
                                     f"{identity}/python_embeded/pythonw.exe": "",
                                     f"{identity}/LICENSES/PSF-LICENSE.txt": ""}, True),

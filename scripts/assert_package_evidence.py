@@ -1,6 +1,7 @@
 """Check unsigned CI zips: update excludes dist, portable includes dist/index.html."""
 from __future__ import annotations
 
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -33,6 +34,13 @@ def assert_packages(directory):
         raise RuntimeError("发行包包含已排除的 AI 减面组件。")
     if "dist/index.html" not in portable_names:
         raise RuntimeError("便携包缺少 dist/index.html。")
+    if "dist/companion.html" not in portable_names:
+        raise RuntimeError("便携包缺少平板伴侣页面。")
+    with zipfile.ZipFile(portables[0]) as archive:
+        companion = archive.read("dist/companion.html").decode("utf-8")
+        assets = re.findall(r'(?:src|href)="/(assets/[^"]+)"', companion)
+        if not any(asset.endswith(".js") for asset in assets) or any("dist/" + asset not in portable_names for asset in assets):
+            raise RuntimeError("便携包缺少平板伴侣页面引用的构建资源。")
     if any("python_embeded/" in name or name.endswith("python.exe") or name.endswith("pythonw.exe") for name in portable_names):
         raise RuntimeError("便携包不得包含 Python 运行时。")
     verify_checksum(updates[0], with_bytes=False)

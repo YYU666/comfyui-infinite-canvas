@@ -1,3 +1,4 @@
+import { paintFlatAssetUrl } from './paint-document.js';
 // Node previews derive from original identities. Never store a thumbnail URL in
 // node.data: preview, masks, generation references and exports need the original.
 const ORIGIN = 'http://canvas.local';
@@ -32,6 +33,9 @@ function safePath(value, nested = false) {
 
 export function hydrateProjectMedia(nodes, projectId) {
   return (nodes || []).map((node) => {
+    if (node.type === 'paint' && node.data?.assetPath) {
+      return { ...node, data: { ...node.data, url: paintFlatAssetUrl(projectId, node.data.assetPath) } };
+    }
     if (node.type !== 'media' || !node.data?.assetPath) return node;
     const parts = node.data.assetPath.split('/');
     if (parts.length !== 2 || parts[0] !== 'assets' || !safePath(parts[1])) return { ...node, data: { ...node.data, url: null } };

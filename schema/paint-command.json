@@ -1,0 +1,109 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "nodeId",
+    "action"
+  ],
+  "properties": {
+    "nodeId": {
+      "type": "string"
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "open",
+        "state",
+        "configure",
+        "stroke",
+        "gesture",
+        "controls",
+        "control",
+        "sample",
+        "undo",
+        "redo",
+        "save",
+        "close"
+      ]
+    },
+    "tool": {
+      "type": "string",
+      "enum": [
+        "brush",
+        "eraser",
+        "smudge",
+        "geometry",
+        "bucket",
+        "picker",
+        "select-rect",
+        "select-ellipse",
+        "select-lasso",
+        "select-wand",
+        "move"
+      ]
+    },
+    "brushId": {
+      "type": "string"
+    },
+    "layerId": {
+      "type": "string"
+    },
+    "color": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "size": {
+      "type": "number",
+      "minimum": 1,
+      "maximum": 500
+    },
+    "opacity": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "pressureSize": {
+      "type": "boolean"
+    },
+    "pressureOpacity": {
+      "type": "boolean"
+    },
+    "points": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2048,
+      "items": {
+        "type": "object",
+        "required": [
+          "x",
+          "y"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "pressure": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          }
+        }
+      },
+      "description": "画纸像素坐标，逐点 pressure 为 0 到 1，省略为 1。"
+    },
+    "controlId": {
+      "type": "string"
+    },
+    "value": {
+      "type": [
+        "string",
+        "number",
+        "boolean"
+      ]
+    }
+  }
+}

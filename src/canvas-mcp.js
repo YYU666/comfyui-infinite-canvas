@@ -15,6 +15,8 @@ import { startCurrentCanvasPage, createProjectPageTools } from './canvas-current
 import { validateCharacterSheetAngleSeed, validateQwenCacheDevice, validateQwenSourceCrop } from './workbench-api.js';
 import { DEFAULT_ADJUSTMENTS, BLEND_MODES, HSL_CHANNELS, LEVEL_CHANNELS } from './image-compositing.js';
 import { isImageProcess, imageProcessSettings } from './image-process-graph.js';
+import { paintCommandSchema } from './paint-command.js';
+import { createPaintData, planPaintGeneratorConnection } from './paint-document.js';
 import { PHOTO_ADJUSTMENTS, DEFAULT_PHOTO_SETTINGS, normalizePhotoAdjustment } from './photo-adjustments.js';
 import { CHANNEL_KEYS, normalizeChannelPackSettings } from './channel-packing.js';
 import { qwenCanvasReferences, bindQwenPrompt, displayQwenPrompt } from './qwen-references.js';
@@ -39,6 +41,7 @@ export const NODE_PRESETS = {
   color_curves: ['imageProcess', { mode: 'colorAdjust', adjustmentType: 'curves', title: '曲线 Curves' }],
   image_blend: ['imageProcess', { mode: 'imageBlend', title: '图像混合', blendMode: 'normal', opacity: 100, fit: 'cover' }],
   rgba_pack: ['imageProcess', { mode: 'channelPack', title: 'RGBA 通道合并', packPreview: 'rgb' }],
+  paint: ['paint', createPaintData()],
   image_asset: ['image', {}],
   local_mask: ['image', { mediaRole: 'mask', title: '局部遮罩修改' }],
   video_asset: ['video', {}],
@@ -294,6 +297,7 @@ export function nodeSummary(node, includeContent = true, graph = {}) {
     type: node.type,
     title: node.data.title || '',
     kind: node.data.kind,
+    ...(node.type === 'paint' ? { paper: node.data.paper, outputMode: node.data.outputMode, layerCount: node.data.layers?.length } : {}),
     ...(node.type === 'spriteAtlas' ? { spriteInputPath: node.data.spriteInputPath, spriteOptions: node.data.spriteOptions, spriteJobId: node.data.spriteJobId, spriteFiles: node.data.spriteFiles } : {}),
     ...(node.data.mediaRole === 'mask' ? { mediaRole: 'mask', maskSourceId: node.data.maskSourceId } : {}),
     mode: node.data.mode,
@@ -347,7 +351,8 @@ function edgeSummary(edge) {
 
 const isNativePlanSource = (source) => source?.type === 'native3d' && (Boolean(source.data.nativeUVPlan) || source.data.operation === 'uv_plan');
 function defaultTargetHandle(target, source, edges = []) {
-  if (target?.type === 'native3d') return isNativePlanSource(source) ? 'plan' : 'model';
+  if (target?.type === 'native3d') return target.data.operation === 'image_to_3d' && source.type === 'paint' ? 'image' : isNativePlanSource(source) ? 'plan' : 'model';
+  if (target?.type === 'paint') return 'base';
   if (isVideoChroma(target)) return defaultChromaHandle(target, source, edges);
   if (isVideoRepair(target)) return 'video';
   if (isVideoPlate(target)) return PLATE_PORT;
@@ -771,6 +776,11 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         execute:respond(async ({nodes})=>({nodes:(await latest.current.actions.moveNodes(nodes)).map(nodeSummary)})),
       },
       {
+        name: 'canvas_paint', description: '控制当前绘画节点。open 后用 state 查看画纸与笔刷；configure 选择工具、颜色及图层，stroke 以纸面像素坐标和逐点 pressure 绘制，gesture 操作选区、填色和几何。controls 列出当前画板控件，control 使用其 id。save 或 close 将画稿与缩略图写回节点。',
+        inputSchema: paintCommandSchema,
+        execute: respond(request => latest.current.actions.paintCommand(request)),
+      },
+      {
         name: 'canvas_get_state',
         description: '读取当前 H3 画布的真实节点 ID、连线和生成状态。默认省略长提示词以避免大画布占用过多上下文；需要提示词时设 includePrompt 为 true，也可用 nodeId 只读取一个节点。',
         inputSchema: schema({
@@ -1084,8 +1094,30 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         execute: respond(async ({ sourceId, targetId, targetHandle }) => {
           const source = getNode(sourceId);
           const target = getNode(targetId);
-          const handle = target.data.mode === 'qwenEdit' && source.type !== 'prompt' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle) ? 'references' : targetHandle || (isVideoEdit(target) ? nextVideoEditPort(target, source, latest.current.edgesRef.current) : defaultTargetHandle(target, source, latest.current.edgesRef.current));
-          const connected = latest.current.actions.onConnect({ source: sourceId, target: targetId, sourceHandle: (source.type === 'native3d' || (source.type === 'media' && source.data.kind === 'model')) ? (isNativePlanSource(source) ? 'plan' : 'model') : source.type === 'prompt' ? 'prompt' : source.data.mediaRole === 'mask' ? 'mask' : 'ref', targetHandle: handle });
+          const edges = latest.current.edgesRef.current;
+          let handle;
+          let connectSourceHandle;
+          if (source.type === 'paint' && target.type === 'generator') {
+            let plannedHandle = target.data.mode === 'qwenEdit' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle)
+              ? 'references'
+              : targetHandle;
+            if (plannedHandle == null) {
+              try {
+                plannedHandle = isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges);
+              } catch { plannedHandle = undefined; }
+            }
+            const plan = planPaintGeneratorConnection(
+              { source: sourceId, target: targetId, sourceHandle: 'ref', targetHandle: plannedHandle },
+              source, target, latest.current.nodesRef.current, edges,
+            );
+            // A rejected plan still goes through onConnect so busy and other canvas checks stay first.
+            handle = plan.error ? plannedHandle : plan.connection.targetHandle;
+            connectSourceHandle = plan.error ? 'ref' : plan.connection.sourceHandle;
+          } else {
+            handle = target.data.mode === 'qwenEdit' && source.type !== 'prompt' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle) ? 'references' : targetHandle || (isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges));
+            connectSourceHandle = (source.type === 'native3d' || (source.type === 'media' && source.data.kind === 'model')) ? (isNativePlanSource(source) ? 'plan' : 'model') : source.type === 'prompt' ? 'prompt' : source.data.mediaRole === 'mask' ? 'mask' : 'ref';
+          }
+          const connected = latest.current.actions.onConnect({ source: sourceId, target: targetId, sourceHandle: connectSourceHandle, targetHandle: handle });
           if (connected?.error) throw new Error(connected.error);
           const edge = await waitFor(() => {
             return latest.current.edgesRef.current.find((item) => connected?.edgeId ? item.id === connected.edgeId : item.source === sourceId && item.target === targetId && item.targetHandle === handle) || null;
@@ -1233,7 +1265,7 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         const mutation = !nativePreview && !compactPreview && !['canvas_get_extension_publish_status', 'canvas_get_state', 'canvas_native3d_viewer_close', 'canvas_native3d_capabilities', 'canvas_get_video_analysis', 'canvas_wait_for_node', 'canvas_focus_node', 'canvas_inspect_node', 'canvas_open_reference_library'].includes(tool.name);
         if (mutation && latest.current.readOnly) return JSON.stringify({ ok: false, error: '当前画布为只读。' });
         const result = JSON.parse(await original(args, executionOptions));
-        if (mutation && result.ok && !['canvas_download_video', 'canvas_publish_extension', 'canvas_create_project', 'canvas_open_project', 'canvas_retry_save'].includes(tool.name)) {
+        if (mutation && result.ok && !['canvas_paint', 'canvas_download_video', 'canvas_publish_extension', 'canvas_create_project', 'canvas_open_project', 'canvas_retry_save'].includes(tool.name)) {
           try { await latest.current.actions.persistProject?.(); }
           catch (error) { return JSON.stringify({ ...result, ok: false, error: error.message, localChangesRetained: true }); }
         }

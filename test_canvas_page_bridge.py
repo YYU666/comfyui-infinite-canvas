@@ -1,6 +1,7 @@
 import json
 import unittest
 
+from agent_mcp import paint_resource, protocol_resource
 from canvas_page_bridge import CanvasPageBridge
 from project_store import StoreError
 
@@ -53,6 +54,19 @@ class CanvasPageBridgeTests(unittest.TestCase):
         self.assertEqual(self.bridge.complete(result)["result"]["node"]["queueJobId"], "job_one")
         self.assertEqual(self.bridge.complete(result)["status"], "done")
         self.assert_code("CANVAS_OP_CONFLICT", lambda: self.bridge.complete({**result, "result": {"ok": False}}))
+
+    def test_paint_save_uses_the_existing_page_command_protocol(self):
+        self.assertIn("canvas://paint", protocol_resource()["resources"])
+        tool = paint_resource()["tool"]
+        args = {"nodeId": "drawing", "action": "save"}
+        self.bridge.heartbeat(self.page)
+        self.assertEqual(self.submit("save_paint", tool=tool, args=args)["status"], "queued")
+        dispatched = self.bridge.heartbeat(self.page)["command"]
+        self.assertEqual(dispatched["tool"], "canvas_paint")
+        self.assertEqual(dispatched["args"], args)
+        self.assertIsNone(self.bridge.heartbeat(self.page)["command"])
+        result = {"ok": True, "nodeId": "drawing"}
+        self.assertEqual(self.bridge.complete({**dispatched, "result": result})["result"], result)
 
     def test_expiry_epoch_bounds_and_tools(self):
         self.bridge.heartbeat(self.page)
