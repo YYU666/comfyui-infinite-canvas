@@ -102,6 +102,7 @@ class PaintBrushApiTest(unittest.TestCase):
                 handler.headers["X-H3-Token"] = server.token
             handler.server = server
             handler.path = path
+            handler.command = method
             getattr(WorkbenchHandler, f"do_{method}")(handler)
             return handler
 

@@ -134,7 +134,11 @@ class CanvasPageBridge:
             has_presentation = tool == "canvas_set_video_presentation" or (
                 tool == "canvas_update_node" and isinstance(edit_document, dict) and "presentation" in edit_document
             )
-            if len(encoded) > (128 * 1024 if has_presentation else 32 * 1024):
+            limit = 128 * 1024 if has_presentation else 32 * 1024
+            if tool == "canvas_paint" and args.get("action") == "stroke":
+                # The paint schema allows 2,048 points at full coordinate and pressure precision.
+                limit = 256 * 1024
+            if len(encoded) > limit:
                 raise StoreError("BAD_REQUEST", "画布命令过大。")
             fingerprint = hashlib.sha256(encoded).hexdigest()
             existing = self.commands.get(op_id)

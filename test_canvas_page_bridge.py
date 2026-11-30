@@ -68,6 +68,24 @@ class CanvasPageBridgeTests(unittest.TestCase):
         result = {"ok": True, "nodeId": "drawing"}
         self.assertEqual(self.bridge.complete({**dispatched, "result": result})["result"], result)
 
+    def test_only_paint_strokes_can_use_the_larger_paint_payload_limit(self):
+        self.bridge.heartbeat(self.page)
+        schema = paint_resource()["inputSchema"]
+        points = [
+            {"x": index / 7 + 0.1234567890123456, "y": index / 11 + 0.9876543210987654,
+             "pressure": (index + 1) / 2051}
+            for index in range(schema["properties"]["points"]["maxItems"])
+        ]
+        args = {"nodeId": "drawing", "action": "stroke", "points": points}
+        self.assertGreater(len(json.dumps(args).encode("utf-8")), 32 * 1024)
+        self.assertEqual(self.submit("long_stroke", tool="canvas_paint", args=args)["status"], "queued")
+        self.assertEqual(self.bridge.heartbeat(self.page)["command"]["args"]["points"], points)
+        self.assert_code("BAD_REQUEST", lambda: self.submit("oversize_stroke", tool="canvas_paint",
+                         args={**args, "points": points * 3}))
+        self.assert_code("BAD_REQUEST", lambda: self.submit("oversize_control", tool="canvas_paint",
+                         args={**args, "action": "control"}))
+        self.assert_code("BAD_REQUEST", lambda: self.submit("other_tool", tool="canvas_update_node", args=args))
+
     def test_expiry_epoch_bounds_and_tools(self):
         self.bridge.heartbeat(self.page)
         self.submit()

@@ -121,7 +121,6 @@ import { NATIVE3D_PRESETS, isGeneratedGLB, nativeRequest } from './native3d.js';
 import { nativeStageEdgeLabel } from './native3d-stage.js';
 import { linkNativeDiagnostic, linkNativeProcess } from './native3d-diagnostic.js';
 const SNAP_KEY = 'h3-canvas-snap-v1';
-const paintDocumentFields = new Set(['title', 'paper', 'outputMode', 'maskOverlayColor', 'baseOverlay', 'activeLayerId', 'layers', 'layerGroups', 'assetPath', 'url', 'paintSignature', 'touched', 'swatches', 'extensions']);
 const NodeContext = createContext(null);
 const uid = (prefix) => `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 const KIND_LABEL = { image: '图片', video: '视频', audio: '音频', model: 'GLB 模型' };
@@ -807,12 +806,12 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   useEffect(() => {
     const flush = () => { if (document.visibilityState === 'hidden') persistProject().catch(() => {}); };
     const beforeUnload = (event) => {
-      if (paintEditorId || autoSaveRef.current?.hasUnsaved() || mediaWritesRef.current.size) { event.preventDefault(); event.returnValue = ''; }
+      if (paintCommandRef.current?.hasUnsaved() || autoSaveRef.current?.hasUnsaved() || mediaWritesRef.current.size) { event.preventDefault(); event.returnValue = ''; }
     };
     document.addEventListener('visibilitychange', flush);
     window.addEventListener('beforeunload', beforeUnload);
     return () => { document.removeEventListener('visibilitychange', flush); window.removeEventListener('beforeunload', beforeUnload); };
-  }, [persistProject, paintEditorId]);
+  }, [persistProject]);
   const refreshProjects = useCallback(async () => {
     try { setProjects(await listProjects()); }
     catch (error) { setProjectError(error.message || '项目列表读取失败。'); }
@@ -2401,14 +2400,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
         if (!current || current.type !== 'paint') throw new Error('找不到绘画节点。');
         return current.data;
       },
-      nextData: () => {
-        const current = nodesRef.current.find((item) => item.id === nodeId)?.data || {};
-        const preserved = {};
-        for (const [key, value] of Object.entries(current)) {
-          if (!paintDocumentFields.has(key)) preserved[key] = value;
-        }
-        return { ...preserved, ...nextData };
-      },
+      nextData: () => nextData,
       apply: (data) => {
         if (projectRef.current.readOnly || switchingRef.current) throw new Error('当前画布不可编辑。');
         // Replace the paint payload. updateNode merges, so a failed optimistic
@@ -2485,24 +2477,27 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
 
   const extractPaintLayer = useCallback(async (nodeId, { blob, mode, title }) => {
     if (projectRef.current.readOnly || switchingRef.current) throw new Error('当前画布不可编辑。');
-    const source = nodesRef.current.find((item) => item.id === nodeId);
-    if (!source) throw new Error('找不到绘画节点。');
+    const editor = paintCommandRef.current;
+    const findSource = () => nodesRef.current.find((node) => node.id === nodeId && node.type === 'paint');
+    if (!findSource() || editor?.nodeId !== nodeId) throw new Error('找不到当前绘画节点。');
     const file = new File([blob], `${title || '图层'}.png`, { type: 'image/png' });
+    const saved = await saveCanvasAsset(file, (result) => result);
+    if (!saved?.asset?.path) throw new Error(saved?.error?.message || '拆出图层失败。');
+    const source = findSource();
+    if (!source || editor.session !== paintCommandRef.current?.session || projectRef.current.id !== editor.projectId ||
+        projectRef.current.readOnly || switchingRef.current) throw new Error('画板已切换，未拆出图层。');
+    const assetPath = saved.asset.path;
     let id;
     flushSync(() => {
-      id = addNode('image', { title: mode === 'mask' ? `${title || '图层'} · 遮罩` : `${title || '图层'} · 透明图`, ...(mode === 'mask' ? { mediaRole: 'mask' } : {}) }, { x: source.position.x + 420, y: source.position.y });
+      id = addNode('image', {
+        title: `${title || '图层'} · ${mode === 'mask' ? '遮罩' : '透明图'}`,
+        name: file.name, assetPath, url: assetUrl(editor.projectId, assetPath), localFile: true,
+        ...(mode === 'mask' ? { mediaRole: 'mask' } : {}),
+      }, { x: source.position.x + 420, y: source.position.y }, false);
     });
-    const saved = await saveCanvasAsset(file, (result) => {
-      const patch = { name: file.name, assetPath: result.asset.path, url: assetUrl(projectRef.current.id, result.asset.path), localFile: true, kind: 'image', ...(mode === 'mask' ? { mediaRole: 'mask' } : {}) };
-      const nextNodes = nodesRef.current.map((item) => item.id === id ? { ...item, data: { ...item.data, ...patch } } : item);
-      nodesRef.current = nextNodes;
-      setNodes(nextNodes);
-      return { ok: true, assetPath: result.asset.path };
-    }, id);
-    if (!saved?.ok) throw new Error(saved?.error?.message || '拆出图层失败。');
     await persistPaintProject();
     return id;
-  }, [addNode, persistPaintProject, saveCanvasAsset, setNodes]);
+  }, [addNode, persistPaintProject, saveCanvasAsset]);
   const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
   const inspectNode = useCallback((nodeId, stage) => new Promise((resolve, reject) => {
     const node = nodesRef.current.find((item) => item.id === nodeId);

@@ -16,7 +16,7 @@ import { validateCharacterSheetAngleSeed, validateQwenCacheDevice, validateQwenS
 import { DEFAULT_ADJUSTMENTS, BLEND_MODES, HSL_CHANNELS, LEVEL_CHANNELS } from './image-compositing.js';
 import { isImageProcess, imageProcessSettings } from './image-process-graph.js';
 import { paintCommandSchema } from './paint-command.js';
-import { createPaintData, planPaintGeneratorConnection } from './paint-document.js';
+import { createPaintData } from './paint-document.js';
 import { PHOTO_ADJUSTMENTS, DEFAULT_PHOTO_SETTINGS, normalizePhotoAdjustment } from './photo-adjustments.js';
 import { CHANNEL_KEYS, normalizeChannelPackSettings } from './channel-packing.js';
 import { qwenCanvasReferences, bindQwenPrompt, displayQwenPrompt } from './qwen-references.js';
@@ -363,11 +363,13 @@ function defaultTargetHandle(target, source, edges = []) {
   if (target?.data.mediaRole === 'mask') return 'guide';
   if (source?.data.mediaRole === 'mask' && target?.data.mode === 'qwenEdit') return 'mask';
   const mode = target?.data.mode || 'reference';
+  if (source.type === 'paint' && target.type === 'generator' && mode === 'image') return 'guide';
   if (['reference', 'qwenEdit'].includes(mode)) return 'references';
   if (mode === 'frames') return source?.data.slot === 'last' ? 'last' : 'first';
   if (mode === 'videoSuperResolution') return 'guide';
   if (['swap', 'upscale'].includes(mode)) return source?.data.kind === 'video' || isVideoPlate(source) ? 'guide' : 'identity';
   if (['imageUpscale', 'identityEdit', 'qwenEdit', 'characterSheet', 'outfitEdit', 'localRealism', 'mossPose'].includes(mode)) return 'guide';
+  if (source.type === 'paint' && target.type === 'generator') return undefined;
   throw new Error('这个生成模式不接受素材连线。');
 }
 
@@ -1095,29 +1097,9 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
           const source = getNode(sourceId);
           const target = getNode(targetId);
           const edges = latest.current.edgesRef.current;
-          let handle;
-          let connectSourceHandle;
-          if (source.type === 'paint' && target.type === 'generator') {
-            let plannedHandle = target.data.mode === 'qwenEdit' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle)
-              ? 'references'
-              : targetHandle;
-            if (plannedHandle == null) {
-              try {
-                plannedHandle = isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges);
-              } catch { plannedHandle = undefined; }
-            }
-            const plan = planPaintGeneratorConnection(
-              { source: sourceId, target: targetId, sourceHandle: 'ref', targetHandle: plannedHandle },
-              source, target, latest.current.nodesRef.current, edges,
-            );
-            // A rejected plan still goes through onConnect so busy and other canvas checks stay first.
-            handle = plan.error ? plannedHandle : plan.connection.targetHandle;
-            connectSourceHandle = plan.error ? 'ref' : plan.connection.sourceHandle;
-          } else {
-            handle = target.data.mode === 'qwenEdit' && source.type !== 'prompt' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle) ? 'references' : targetHandle || (isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges));
-            connectSourceHandle = (source.type === 'native3d' || (source.type === 'media' && source.data.kind === 'model')) ? (isNativePlanSource(source) ? 'plan' : 'model') : source.type === 'prompt' ? 'prompt' : source.data.mediaRole === 'mask' ? 'mask' : 'ref';
-          }
-          const connected = latest.current.actions.onConnect({ source: sourceId, target: targetId, sourceHandle: connectSourceHandle, targetHandle: handle });
+          const handle = target.data.mode === 'qwenEdit' && source.type !== 'prompt' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle) ? 'references' : targetHandle || (isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges));
+          const sourceHandle = (source.type === 'native3d' || (source.type === 'media' && source.data.kind === 'model')) ? (isNativePlanSource(source) ? 'plan' : 'model') : source.type === 'prompt' ? 'prompt' : source.data.mediaRole === 'mask' ? 'mask' : 'ref';
+          const connected = latest.current.actions.onConnect({ source: sourceId, target: targetId, sourceHandle, targetHandle: handle });
           if (connected?.error) throw new Error(connected.error);
           const edge = await waitFor(() => {
             return latest.current.edgesRef.current.find((item) => connected?.edgeId ? item.id === connected.edgeId : item.source === sourceId && item.target === targetId && item.targetHandle === handle) || null;
