@@ -1,3 +1,4 @@
+import { videoExportPreviewPatch } from './video-export-preview.js';
 // Page-side runtime for the video edit node: talks to /api/video-edit, uploads
 // non-project inputs through the page's normal asset channel, and writes the
 // result back onto the same node. The backend never edits project.json.
@@ -95,12 +96,12 @@ export function createVideoEditRunner(deps) {
         await sleep(700, controller.signal);
         const job = await getVideoEditJob(jobId, { signal: controller.signal });
         if (!currentProject(projectId) || node(id)?.data.videoEditJobId !== jobId) return; // superseded or deleted
-        if (ACTIVE.includes(job.status)) { deps.updateNode(id, { status: 'running', stage: job.stage, progress: job.progress }); continue; }
+        if (ACTIVE.includes(job.status)) { deps.updateNode(id, { status: 'running', stage: job.stage, progress: job.progress, ...videoExportPreviewPatch(job) }); continue; }
         if (job.status !== 'completed') {
           deps.updateNode(id, { status: job.status === 'cancelled' ? 'cancelled' : 'error', stage: job.stage, error: job.status === 'cancelled' ? null : job.error || '导出失败。' });
           return;
         }
-        deps.updateNode(id, { status: 'running', stage: '正在保存到项目素材', progress: 0.99 });
+        deps.updateNode(id, { status: 'running', stage: '正在保存到项目素材', progress: 0.99, previewFrame: null });
         const saved = await deps.saveCanvasMedia((revision) => commitVideoEditJob(jobId, projectId, revision), (result) => ({ ok: true, assetPath: result.asset.path }));
         if (!saved?.ok) throw new Error(saved?.error?.message || '成片保存失败。');
         if (controller.signal.aborted || !currentProject(projectId) || node(id)?.data.videoEditJobId !== jobId) return;
@@ -183,7 +184,7 @@ export function createVideoEditRunner(deps) {
       register(id, preparing);
       let submittedJobId = null;
       try {
-        deps.updateNode(id, { status: 'running', stage: '正在准备素材', progress: 0, error: null });
+        deps.updateNode(id, { status: 'running', stage: '正在准备素材', progress: 0, error: null, previewFrame: null });
         const inputs = await resolveInputs(id, usedVideoEditSlots(document), preparing.signal);
         preparing.signal.throwIfAborted();
         if (!currentProject(projectId) || !node(id)) throw new Error('当前画布已改变。');

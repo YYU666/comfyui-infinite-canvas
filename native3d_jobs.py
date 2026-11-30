@@ -15,23 +15,14 @@ try:
     import psutil
 except ImportError:
     psutil = None
-from native3d_presets import AI_LOWPOLY_DEFAULTS, AI_LOWPOLY_PRESET
 from project_store import StoreError
 from native3d_fbx import capabilities as fbx_capabilities
 
 TERMINAL = {'succeeded', 'failed', 'cancelled'}
-OPERATIONS = ('analyze', 'ai_lowpoly', 'repair_lod', 'source_lod', 'uv_plan', 'uv', 'bake')
+OPERATIONS = ('analyze', 'repair_lod', 'source_lod', 'uv_plan', 'uv', 'bake')
 MAX_SOURCE = 512 * 1024**2
-ADAPTER_ID = 'meshanything-v2-local'
 SCHEMAS = {
     'analyze': {},
-    'ai_lowpoly': {
-        'conditioningProfile': {'type':'string', 'enum':['canonical_safe','legacy_world_fp16'], 'default':AI_LOWPOLY_DEFAULTS['conditioningProfile']},
-        'inputSeed': {'type':'integer', 'minimum':0, 'maximum':4294967295, 'default':AI_LOWPOLY_DEFAULTS['inputSeed']},
-        'seed': {'type':'integer', 'minimum':0, 'maximum':4294967295, 'default':AI_LOWPOLY_DEFAULTS['seed']},
-        'sampling': {'type':'boolean', 'default':AI_LOWPOLY_DEFAULTS['sampling']},
-        'targetFaces': {'type':'integer', 'minimum':4, 'maximum':100000, 'description':'Optional postprocessing target; not native model exact-face control'},
-    },
     'repair_lod': {
         **{'lod'+str(i): {'type':'integer','minimum':4,'maximum':100000,'default':n} for i,n in enumerate((1200,800,500,300),1)},
         'selectedLod': {'type':'integer','minimum':4,'maximum':100000,'default':800},
@@ -123,6 +114,8 @@ for _operation in ('uv_plan','uv','bake'):
 SCHEMAS['bake']['reviewedBoundaryBakeHighSha256']={'type':'string','pattern':'^[a-f0-9]{64}$'}
 
 def validate_parameters(operation, values):
+    if operation not in SCHEMAS:
+        fail('Unsupported operation')
     if not isinstance(values, dict) or set(values) - set(SCHEMAS[operation]):
         fail('Unknown parameters for ' + operation)
     result = {}
@@ -239,7 +232,7 @@ class Native3DJobs:
             if self.config_path.is_file() and self.config_path.stat().st_size > 65536:
                 raise ValueError('Oversized configuration')
             config = json.loads(self.config_path.read_text(encoding='utf-8')) if self.config_path.is_file() else {}
-            if not isinstance(config, dict) or not isinstance(config.get('adapterConfig', {}), dict):
+            if not isinstance(config, dict):
                 raise ValueError('Invalid configuration object')
             python = os.environ.get('H3_NATIVE3D_PYTHON') or config.get('pythonExecutable', '')
             if not isinstance(python, str):
@@ -291,31 +284,14 @@ class Native3DJobs:
             missing.append('ComfyUI Python is not an independent native3D environment')
         if not self.engine_path.is_file():
             missing.append('native3d_engine.py is missing')
-        adapter = config.get('adapterConfig') or {}
-        ai_missing = list(missing)
-        for key in ('meshanythingRuntime', 'checkpoint', 'pythonExecutable', 'mesh2sdfPythonExecutable', 'mesh2sdfCorePath'):
-            value = adapter.get(key)
-            if not isinstance(value, str) or not Path(value).is_absolute() or not (Path(value).is_dir() if key == 'meshanythingRuntime' else Path(value).is_file()):
-                ai_missing.append('MeshAnything adapterConfig.' + key + ' is missing')
-        runtime = adapter.get('meshanythingRuntime')
-        if isinstance(runtime, str) and not (Path(runtime) / 'load_cpu.py').is_file():
-            ai_missing.append('MeshAnything runtime load_cpu.py is missing')
-        if not re.fullmatch(r'[a-fA-F0-9]{64}', str(adapter.get('checkpointSha256', ''))):
-            ai_missing.append('MeshAnything checkpointSha256 must identify trusted weights')
-        if not re.fullmatch(r'[a-fA-F0-9]{64}', str(adapter.get('mesh2sdfCoreSha256', ''))):
-            ai_missing.append('MeshAnything mesh2sdfCoreSha256 must identify the trusted official MC256 extension')
         dependency_missing = {}
         for op in OPERATIONS:
             modules = ['numpy','trimesh','PIL','fast_simplification','psutil']
-            if op == 'ai_lowpoly': modules += ['skimage','open3d']
             if op == 'uv': modules += ['xatlas','open3d','scipy','igl']
             if op in ('bake','repair_lod','source_lod','uv_plan'): modules += ['open3d','scipy']
-            dependency_missing[op] = list(ai_missing if op == 'ai_lowpoly' else missing)
+            dependency_missing[op] = list(missing)
             if not missing:
                 dependency_missing[op] += self._probe(python, modules)
-            if op == 'ai_lowpoly' and not ai_missing:
-                dependency_missing[op] += self._probe(adapter['pythonExecutable'], ['torch','numpy','trimesh'])
-                dependency_missing[op] += self._probe(adapter['mesh2sdfPythonExecutable'], ['numpy'])
         try:
             from native3d_partfield import readiness as partfield_readiness
             partfield = partfield_readiness(config.get('partfieldConfig', {}))
@@ -323,7 +299,6 @@ class Native3DJobs:
             partfield = {'ready':False, 'reason':str(exc)}
         if not partfield['ready']:
             dependency_missing['uv_plan'].append(partfield['reason'])
-        ai_missing = dependency_missing['ai_lowpoly']
         operations = {op: {'ready': not dependency_missing[op],
                            'reason': '; '.join(dependency_missing[op]),
                            'parameters': {'type':'object','properties':SCHEMAS[op],'required':[], 'additionalProperties':False}}
@@ -333,10 +308,7 @@ class Native3DJobs:
         except (ValueError, OSError) as exc:
             fbx = {'available': False, 'reason': str(exc)}
         return {'ready': operations['analyze']['ready'], 'missing': dependency_missing['analyze'], 'operations': operations,
-                'adapters': [{'id': ADAPTER_ID, 'label':'MeshAnything V2 (local)', 'preset':copy.deepcopy(AI_LOWPOLY_PRESET), 'operation':'ai_lowpoly',
-                              'ready':not ai_missing, 'reason':'; '.join(ai_missing), 'missing':ai_missing,
-                              'parameters':operations['ai_lowpoly']['parameters']}],
-                'partfield':partfield, 'recoveryWarnings': list(self.recovery_warnings), 'evidence': 'declared',
+                'adapters': [], 'partfield':partfield, 'recoveryWarnings': list(self.recovery_warnings), 'evidence': 'declared',
                 'sourceFormats': ['.glb', '.obj'] + (['.fbx'] if fbx.get('available') else []),
                 'formatCapabilities': {'fbx': fbx}, 'maxSourceBytes': MAX_SOURCE}
 
@@ -457,7 +429,7 @@ class Native3DJobs:
                 fail('Invalid ' + key)
         if payload.get('operation') not in OPERATIONS:
             fail('Unsupported operation')
-        if payload.get('adapterId', ADAPTER_ID) != ADAPTER_ID:
+        if payload.get('adapterId') is not None:
             fail('Unsupported adapterId')
         source = payload.get('source')
         if not isinstance(source, dict) or set(source) - {'assetPath', 'sha256', 'highAssetPath', 'highSha256'} or not isinstance(source.get('assetPath'), str) or len(source['assetPath']) > 512:
@@ -521,7 +493,8 @@ class Native3DJobs:
                        'fingerprint': fingerprint, 'status':'queued', 'stage':'queued', 'progress':0,
                        'source':{**source, 'sha256':sha}, 'createdAt':time.time()}
                 config = self.config()
-                request = {**copy.deepcopy(job), 'sourcePath':str(snapshot), 'adapterConfig':config.get('adapterConfig', {})}
+                config.pop('adapterConfig', None)
+                request = {**copy.deepcopy(job), 'sourcePath':str(snapshot)}
                 if parameters.get('reviewedBoundaryJobId') and not source.get('highAssetPath'):
                     fail('Reviewed geometry requires exact original high asset')
                 high = source.get('highAssetPath')

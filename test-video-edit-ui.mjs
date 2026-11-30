@@ -116,12 +116,24 @@ async function fixture(readOnly = false, active = false) {
       queued.push(request.postDataJSON());
       return json({ id: `ved_${String(queued.length).repeat(32)}`, status: 'queued', stage: '排队中', progress: 0 }, 201);
     }
+    if (url.pathname.endsWith('/preview') && url.pathname.startsWith('/api/video-edit/jobs/')) {
+      assert.equal(url.searchParams.get('frame'), '12');
+      return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>' });
+    }
     if (/\/api\/video-edit\/jobs\/ved_[a-f0-9]{32}\/cancel$/.test(url.pathname)) { cancels.push(request.postDataJSON()); hold = false; return json({ status: 'cancelled' }); }
+    if (url.pathname.endsWith('/preview') && url.pathname.startsWith('/api/video-edit/jobs/')) {
+      assert.equal(url.searchParams.get('frame'), '12');
+      return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>' });
+    }
     if (/\/api\/video-edit\/jobs\/ved_[a-f0-9]{32}\/commit$/.test(url.pathname)) {
       commits.push(request.postDataJSON()); project.revision++;
       return json({ asset: { path: resultAsset }, revision: project.revision }, 201);
     }
-    if (/\/api\/video-edit\/jobs\/ved_[a-f0-9]{32}$/.test(url.pathname)) return json({ id: url.pathname.split('/').at(-1), status: hold ? 'running' : 'completed', stage: hold ? '模拟导出' : '已导出', progress: hold ? 0.4 : 1, result: { frames: 24, width: 128, height: 72, audio: 'clips' } });
+    if (url.pathname.endsWith('/preview') && url.pathname.startsWith('/api/video-edit/jobs/')) {
+      assert.equal(url.searchParams.get('frame'), '12');
+      return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>' });
+    }
+    if (/\/api\/video-edit\/jobs\/ved_[a-f0-9]{32}$/.test(url.pathname)) return json({ id: url.pathname.split('/').at(-1), status: hold ? 'running' : 'completed', stage: hold ? '模拟导出' : '已导出', progress: hold ? 0.4 : 1, previewFrame: hold ? 12 : null, result: { frames: 24, width: 128, height: 72, audio: 'clips' } });
     if (url.pathname.startsWith('/api/projects/') && url.pathname.includes('/assets/')) return route.fulfill({ contentType: 'video/mp4', body: Buffer.from('synthetic encoded video') });
     if (url.pathname.startsWith('/api/agent/canvas/')) return json({ message: 'native mocks only' }, 503);
     if (url.pathname.startsWith('/api/')) return json({});
@@ -194,8 +206,15 @@ try {
   f.hold(true);
   await editor.getByRole('button', { name: '导出', exact: true }).click();
   await f.until(s => s.nodes.find(n => n.id === 'edit')?.videoEditJobId === `ved_${'2'.repeat(32)}`);
-  await editor.getByRole('button', { name: '取消', exact: true }).click();
+  const nodePreview = editor.getByRole('img', { name: '正在导出的当前帧' });
+  await nodePreview.waitFor();
+  await page.waitForFunction(() => document.querySelector('.video-edit-node .video-job-preview')?.naturalWidth > 0);
+  await editor.getByRole('button', { name: '编辑视频', exact: true }).click();
+  await panel.getByRole('img', { name: '正在导出的当前帧' }).waitFor();
+  await panel.getByRole('button', { name: '取消导出', exact: true }).click();
   await f.until(s => s.nodes.find(n => n.id === 'edit')?.status === 'cancelled');
+  await panel.getByRole('img', { name: '正在导出的当前帧' }).waitFor({ state: 'hidden' });
+  await panel.getByLabel('关闭', { exact: true }).click();
   assert.deepEqual(f.cancels, [{ projectId: 'prj_editor_fixture' }]);
   assert.equal((await f.state()).nodes.find(n => n.id === 'edit').editResultAssetPath, resultAsset, 'cancel preserves prior output');
   await editor.getByRole('button', { name: '编辑视频', exact: true }).click();

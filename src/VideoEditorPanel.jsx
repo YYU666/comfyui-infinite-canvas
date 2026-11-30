@@ -1,3 +1,5 @@
+import { videoExportPreviewSrc } from './video-export-preview.js';
+import './video-job-status.css';
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Plus, Trash2, ArrowUp, ArrowDown, Scissors, Undo2, Redo2, ArrowDownToLine, Square } from 'lucide-react';
@@ -35,6 +37,7 @@ export default function VideoEditorPanel({ id, data, state, actions, onClose }) 
   const localCommit = useRef(null);
   const history = useRef({ past: [], future: [] });
   const running = ['running', 'queued'].includes(data.status) || state.busy;
+  const previewSrc = running ? videoExportPreviewSrc('edit', data.videoEditJobId, data.previewFrame) : null;
   const locked = running || analyzing || actions.readOnly;
 
   useEffect(() => () => analysis.current?.abort(), []);
@@ -317,7 +320,10 @@ export default function VideoEditorPanel({ id, data, state, actions, onClose }) 
       </div>}
       {(error || data.error) && <p className="video-edit-error" role="alert">{error || data.error}</p>}
       {view !== 'openmotion' && <footer>
+        <span className="video-job-status">
+          {previewSrc && <img className="video-job-preview" src={previewSrc} alt="正在导出的当前帧" />}
         <span>{running ? `${data.stage || '导出中'} ${Math.round((data.progress || 0) * 100)}%` : data.editResultAssetPath ? '已有导出结果；再次导出会替换节点内结果（旧文件保留在项目素材中）' : '尚未导出'}</span>
+        </span>
         {running ? <button disabled={actions.readOnly} onClick={() => { if (!actions.readOnly) actions.cancelVideoEdit(id); }}><Square size={12} />取消导出</button>
           : view !== 'motion-canvas' && <button className="video-edit-export" disabled={locked || Boolean(error)} onClick={() => actions.generateNode(id)}><ArrowDownToLine size={14} />导出 MP4</button>}
       </footer>}

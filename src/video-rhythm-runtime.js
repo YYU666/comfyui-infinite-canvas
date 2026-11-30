@@ -1,3 +1,4 @@
+import { videoExportPreviewPatch } from './video-export-preview.js';
 // Page-side runtime for constant-speed and time-remap nodes.
 // Jobs stay on /api/video-rhythm inside the workbench process. The page commits
 // the file through the normal versioned asset channel; the backend does not edit project.json.
@@ -82,12 +83,12 @@ export function createVideoRhythmRunner(deps) {
         await sleep(700, controller.signal);
         const job = await getVideoRhythmJob(jobId, { signal: controller.signal });
         if (controller.signal.aborted || !currentProject(projectId) || node(id)?.data.rhythmJobId !== jobId) return;
-        if (ACTIVE.includes(job.status)) { deps.updateNode(id, { status: 'running', stage: job.stage, progress: job.progress }); continue; }
+        if (ACTIVE.includes(job.status)) { deps.updateNode(id, { status: 'running', stage: job.stage, progress: job.progress, ...videoExportPreviewPatch(job) }); continue; }
         if (job.status !== 'completed') {
           deps.updateNode(id, { status: job.status === 'cancelled' ? 'cancelled' : 'error', stage: job.stage, error: job.status === 'cancelled' ? null : job.error || '导出失败。' });
           return;
         }
-        deps.updateNode(id, { status: 'running', stage: '正在保存到项目素材', progress: 0.99 });
+        deps.updateNode(id, { status: 'running', stage: '正在保存到项目素材', progress: 0.99, previewFrame: null });
         const saved = await deps.saveCanvasMedia((revision) => commitVideoRhythmJob(jobId, projectId, revision), (result) => ({ ok: true, assetPath: result.asset.path }));
         if (!saved?.ok) throw new Error(saved?.error?.message || '成片保存失败。');
         if (controller.signal.aborted || !currentProject(projectId) || node(id)?.data.rhythmJobId !== jobId) return;
@@ -131,7 +132,7 @@ export function createVideoRhythmRunner(deps) {
       register(id, preparing);
       let submittedJobId = null;
       try {
-        deps.updateNode(id, { status: 'running', stage: '正在准备素材', progress: 0, error: null });
+        deps.updateNode(id, { status: 'running', stage: '正在准备素材', progress: 0, error: null, previewFrame: null });
         const input = await resolveInput(id, preparing.signal);
         preparing.signal.throwIfAborted();
         const settings = document.operation === 'speed'

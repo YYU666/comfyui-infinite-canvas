@@ -1,20 +1,8 @@
 import {nativeOutputNode,nativeLogicalNodeId,nativeOutputBinding} from './native3d-output.js';
-export const AI_LOWPOLY_PRESET = Object.freeze({
-  id: 'meshanything-v2-demo-v1', label: '标准减面 v1', version: 1,
-  sourceJobId: 'n3d_c5585a492d454bf0a87ed641f64e7b9d',
-  checkpointSha256: 'c7cb232f2dcede0e03921f373e659a1415bb2fb852faf1ad271803450d878ad0',
-  parameters: Object.freeze({ conditioningProfile: 'legacy_world_fp16', inputSeed: 0, seed: 0, sampling: false }),
-});
-export function nativeLowpolyPresetLabel(data) {
-  if (data.operation !== 'ai_lowpoly') return null;
-  return Object.entries(AI_LOWPOLY_PRESET.parameters).every(([key,value]) => data.nativeParameters?.[key] === value)
-    ? AI_LOWPOLY_PRESET.label : '自定义 / 已有配方';
-}
 export const NATIVE3D_PRESETS = {
   model_asset: ['native3d', { title: '3D模型', operation: 'analyze' }],
-  model_lowpoly: ['native3d', { title: 'AI低模', operation: 'ai_lowpoly', nativePresetId: AI_LOWPOLY_PRESET.id, get nativeParameters() { return { ...AI_LOWPOLY_PRESET.parameters }; } }],
   model_lod: ['native3d', { title: '原高模 · 百分比LOD', operation: 'source_lod' }],
-  model_lod_legacy: ['native3d', { title: 'AI低模 · 修复减面（兼容）', operation: 'repair_lod' }],
+  model_lod_legacy: ['native3d', { title: '修复减面（兼容）', operation: 'repair_lod' }],
   model_uv_plan: ['native3d', { title: 'UV切缝方案', operation: 'uv_plan' }],
   model_uv: ['native3d', { title: 'UV展开', operation: 'uv' }],
   model_bake: ['native3d', { title: '材质烘焙', operation: 'bake' }],
@@ -30,8 +18,7 @@ export function isGeneratedGLB(node) {
 export const nativeAssetUrl = (projectId, path) => /^assets\/[a-zA-Z0-9_.-]+$/.test(path || '') ? `/api/projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(path.slice(7))}` : null;
 export function nativeAdapterSchema(adapter) { return adapter?.parameters || adapter?.parameterSchema || adapter?.schema || { properties: {} }; }
 export function nativeParameterValue(adapter, draft, key, rule) {
-  const oldDefault = adapter?.operation === 'ai_lowpoly' ? ({ conditioningProfile: 'canonical_safe', inputSeed: 42 })[key] : undefined;
-  return draft?.[key] ?? oldDefault ?? rule.default;
+  return draft?.[key] ?? rule.default;
 }
 export function nativeParameters(adapter, draft = {}) {
   const schema = nativeAdapterSchema(adapter); const result = {};

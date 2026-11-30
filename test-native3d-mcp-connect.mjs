@@ -22,6 +22,11 @@ const latest={current:{projectId:'prj_synthetic',nodesRef:{current:nodes},edgesR
 const dispose=registerCanvasMcp(latest,{context:{registerTool:tool=>tools.set(tool.name,tool)},startPage:()=>()=>{stopped=true;}});
 const execute=async(name,args)=>JSON.parse(await tools.get(name).execute(args));
 try{
+ const presetNames=tools.get('canvas_create_node').inputSchema.properties.preset.enum;
+ assert.ok(presetNames.includes('model_lod'));
+ assert.ok(!presetNames.includes('model_lowpoly'));
+ const retired=await execute('canvas_create_node',{preset:'model_lowpoly'});
+ assert.equal(retired.ok,false);assert.match(retired.error,/未知节点预设/);
  const inferred=await execute('canvas_connect_nodes',{sourceId:'saved',targetId:'ai'});
  assert.equal(inferred.ok,true);assert.equal(inferred.edge.sourceHandle,'model');assert.equal(inferred.edge.targetHandle,'model');
  assert.deepEqual(requests[0],{source:'saved',target:'ai',sourceHandle:'model',targetHandle:'model'});

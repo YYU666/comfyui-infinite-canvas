@@ -140,6 +140,7 @@ export function useNative3D(options) {
     let node = o.nodesRef.current.find(n => n.id === id);
     if (!node) throw new Error('3D节点已不存在。');
     if (node.data.nativeJobId && node.data.nativeDeliveryErrorJobId === node.data.nativeJobId) return retryDelivery(id);
+    if (node.data.operation === 'ai_lowpoly') throw new Error('旧版 AI 减面节点仅供查看，请使用算法 LOD 节点处理原高模。');
     if(node.data.nativeSubmissionUncertain)throw Error('提交结果待核实，请先同步任务状态；不会更换种子或重复提交。');
     if(node.data.nativeLocalRepair&&(node.data.nativeRun||node.data.nativeJobId))throw Error('此候选已有局部修复尝试，请查看已有进度或结果。');
 

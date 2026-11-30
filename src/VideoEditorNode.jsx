@@ -1,3 +1,5 @@
+import { videoExportPreviewSrc } from './video-export-preview.js';
+import './video-job-status.css';
 import React, { useEffect, useState } from 'react';
 import { Handle, Position } from '@xyflow/react';
 import { Clapperboard, ArrowDownToLine, LoaderCircle, Square, SlidersHorizontal } from 'lucide-react';
@@ -11,6 +13,7 @@ export default function VideoEditorNode({ id, data, actions, title, toolbar }) {
   const [open, setOpen] = useState(false);
   const state = actions.getVideoEditState(id);
   const running = ['running', 'queued'].includes(data.status) || state.busy;
+  const previewSrc = running ? videoExportPreviewSrc('edit', data.videoEditJobId, data.previewFrame) : null;
   const disabled = running || actions.readOnly;
   useEffect(() => { actions.resumeVideoEdit?.(id); }, [id]);
   const document = data.editDocument;
@@ -40,7 +43,10 @@ export default function VideoEditorNode({ id, data, actions, title, toolbar }) {
     </div>
     <footer className="video-edit-footer nodrag">
       <button disabled={actions.readOnly} onClick={() => setOpen(true)}><SlidersHorizontal size={13} />编辑视频</button>
+      <span className="video-job-status">
+        {previewSrc && <img className="video-job-preview" src={previewSrc} alt="正在导出的当前帧" />}
       <span>{running ? `${data.stage || '导出中'} ${Math.round((data.progress || 0) * 100)}%` : stale ? '参数已更新 · 待导出' : data.editResultAssetPath ? '结果已导出' : '未导出'}</span>
+      </span>
       {running
         ? <button className="video-edit-cancel" disabled={actions.readOnly} onClick={() => { if (!actions.readOnly) actions.cancelVideoEdit(id); }}><Square size={12} />取消</button>
         : <button className="video-edit-export" disabled={disabled} onClick={() => actions.generateNode(id)}><ArrowDownToLine size={14} />导出</button>}
