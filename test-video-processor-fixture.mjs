@@ -40,9 +40,13 @@ export async function runVideoProcessorFixture(config) {
       if (url.pathname === '/api/queue') return json({ jobs: [] });
       if (url.pathname === `/api/${config.api}/jobs`) { submitted.push(request.postDataJSON()); return json({ id: `${config.prefix}_${String(submitted.length).repeat(32)}`, status: 'queued', progress: 0 }, 201); }
       if (url.pathname.startsWith(`/api/${config.api}/jobs/`)) {
+        if (config.api === 'video-rhythm' && url.pathname.endsWith('/preview')) {
+          assert.equal(url.searchParams.get('frame'), '12');
+          return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2"/></svg>' });
+        }
         if (url.pathname.endsWith('/cancel')) { cancelled.push(request.postDataJSON()); return json({ status: 'cancelled' }); }
         if (url.pathname.endsWith('/commit')) { committed.push(request.postDataJSON()); return json({ asset: { path: output }, revision: ++project.revision }, 201); }
-        return json({ id: url.pathname.split('/').at(-1), status: hold ? 'running' : 'completed', progress: hold ? 0.4 : 1, result: { frames: 24, width: 128, height: 72, audio: 'preserve', ...config.result } });
+        return json({ id: url.pathname.split('/').at(-1), status: hold ? 'running' : 'completed', progress: hold ? 0.4 : 1, previewFrame: config.api === 'video-rhythm' && hold ? 12 : null, result: { frames: 24, width: 128, height: 72, audio: 'preserve', ...config.result } });
       }
       if (url.pathname.includes('/assets/') && url.pathname.startsWith('/api/projects/')) return route.fulfill({ contentType: 'video/mp4', body: Buffer.from('synthetic encoded video') });
       if (url.pathname.startsWith('/api/agent/canvas/')) return json({}, 503);
@@ -79,9 +83,15 @@ export async function runVideoProcessorFixture(config) {
     assert.equal((await state()).nodes.find(n => n.id === 'processor')[config.resultKey], output);
     hold = true;
     const again = await call('canvas_generate_node', { nodeId: 'processor', wait: false }); assert.equal(again.ok, true, again.error);
+    const preview = page.getByTestId('rf__node-processor').getByRole('img', { name: '正在导出的当前帧' });
+    if (config.api === 'video-rhythm') {
+      await preview.waitFor();
+      await page.waitForFunction(() => document.querySelector('.video-rhythm-node .video-job-preview')?.naturalWidth > 0);
+    }
     const cancel = await call('canvas_cancel_node', { nodeId: 'processor' }); assert.equal(cancel.ok, true, cancel.error);
     await until(s => s.nodes.find(n => n.id === 'processor')?.status === 'cancelled');
     assert.equal((await state()).nodes.find(n => n.id === 'processor')[config.resultKey], output);
+    await preview.waitFor({ state: 'hidden' });
     assert.equal(cancelled.length, 1); assert.ok(snapshots.length > 0); assert.deepEqual(errors, []);
     console.log(`${config.api.toUpperCase()}_UI_MOCK_OK settings submit commit reload cancel-retention immutable-source; no live services`);
   } finally { await browser.close(); }

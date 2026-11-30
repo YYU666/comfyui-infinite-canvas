@@ -22,6 +22,7 @@ from project_store import StoreError
 from video_auto_cut import MAX_SOURCE_SECONDS, suggest_cuts
 from video_edit_document import EditDocumentError, INPUT_SLOTS, VIDEO_SLOTS, normalize_document, plan, used_slots
 from video_edit_ffmpeg import Cancelled, FFmpegError, Runner, probe, public_probe, render
+from video_frame_export import cleanup_workdir, load_export_record, write_job_record
 from video_transcript import TranscriptError, transcribe_video
 
 JOB_ID = re.compile(r"ved_[a-f0-9]{32}")
@@ -47,6 +48,7 @@ class VideoEditJobs:
         self.wake = threading.Condition(self.lock)
         self.worker = None
         self.closed = False
+        self._recover()
 
     def replace_store(self, store):
         with self.lock:
@@ -67,6 +69,7 @@ class VideoEditJobs:
             for job in self.jobs.values():
                 if job["status"] == "queued":
                     job.update(status="cancelled", stage="已取消")
+                    cleanup_workdir(self.root / job["id"], "cancelled")
             for runner in self.runners.values():
                 runner.cancel()
             self.wake.notify_all()
@@ -124,8 +127,10 @@ class VideoEditJobs:
             self.root.mkdir(parents=True, exist_ok=True)
             if shutil.disk_usage(self.root).free < MIN_FREE_BYTES:
                 raise StoreError("DISK_FULL", "作业目录可用空间不足 1 GB，未开始导出。", 507)
-            return self._submit(project_id, node_id, inputs={slot: inputs[slot] for slot in files},
-                                signature=signature, _document=document, _files=files)
+            resolved_inputs = {slot: inputs[slot] for slot in files}
+            submission = {"document": document, "inputs": resolved_inputs, "signature": signature}
+            return self._submit(project_id, node_id, inputs=resolved_inputs, signature=signature,
+                                _submission=submission, _document=document, _files=files)
 
     def submit_auto_cut(self, payload):
         if not isinstance(payload, dict) or set(payload) != {"projectId", "nodeId", "slot", "assetPath", "mode"}:
@@ -186,6 +191,7 @@ class VideoEditJobs:
                 raise StoreError("FORBIDDEN", "作业不属于此项目。", 403)
             if job["status"] == "queued":
                 job.update(status="cancelled", stage="已取消")
+                cleanup_workdir(self.root / job["id"], "cancelled")
             elif job["status"] == "running":
                 job["stage"] = "正在取消"
                 runner = self.runners.get(job_id)
@@ -223,6 +229,20 @@ class VideoEditJobs:
                 raise StoreError("VIDEO_EDIT_NOT_READY", "导出尚未完成。", 409)
             return self.root / job_id / "output.mp4"
 
+    def preview_jpeg(self, job_id):
+        with self.lock:
+            job = self._job(job_id)
+            if job["status"] not in {"queued", "running"}:
+                raise StoreError("NOT_FOUND", "导出完成后不再提供逐帧预览。", 404)
+            path = self.root / job_id / "preview.jpg"
+        try:
+            data = path.read_bytes() if path.is_file() else b""
+        except OSError:
+            data = b""
+        if not data.startswith(b"\xff\xd8") or len(data) > 1_500_000:
+            raise StoreError("NOT_FOUND", "当前还没有可显示的导出帧。", 404)
+        return data
+
     # ------------------------------------------------------------ worker
     def _next(self):
         with self.lock:
@@ -255,13 +275,65 @@ class VideoEditJobs:
             self._run(job, runner)
 
     def _progress(self, job):
-        def update(value, stage):
+        def update(value, stage, preview=None):
             with self.lock:
                 if job["status"] == "running":
                     job["progress"] = round(min(max(value, 0), 1), 4)
                     if job["stage"] != "正在取消":
                         job["stage"] = stage
+                    frame = preview.get("frame") if isinstance(preview, dict) else None
+                    if isinstance(frame, int):
+                        job["previewFrame"] = frame
+                        job["previewWidth"] = preview.get("width")
+                        job["previewHeight"] = preview.get("height")
         return update
+
+    def _record(self, job, status, result=None):
+        submission = job.get("_submission")
+        if not isinstance(submission, dict) or job.get("mode"):
+            return
+        write_job_record(self.root / job["id"], {
+            "version": 1, "id": job["id"], "status": status, "projectId": job["projectId"],
+            "nodeId": job["nodeId"], "createdAt": job["createdAt"], "submission": submission,
+            "result": result,
+        })
+
+    def _recover(self):
+        if not self.root.is_dir():
+            return
+        restored = False
+        records = []
+        for directory in self.root.glob("ved_*"):
+            if not directory.is_dir():
+                continue
+            record = load_export_record(directory, JOB_ID)
+            if record is not None:
+                records.append(record)
+        records.sort(key=lambda record: (record["status"] != "running", record.get("createdAt") or 0))
+        for record in records:
+            if record["id"] in self.jobs or len(self.jobs) >= self.max_jobs:
+                continue
+            try:
+                payload = record["submission"]
+                document = normalize_document(payload.get("document"))
+                files = {slot: self._asset(record["projectId"], payload["inputs"][slot]) for slot in used_slots(document)}
+            except (EditDocumentError, StoreError, OSError, KeyError, TypeError):
+                cleanup_workdir(self.root / record["id"], "failed")
+                continue
+            job = {"id": record["id"], "projectId": record["projectId"], "nodeId": record["nodeId"],
+                   "progress": 1.0 if record["status"] == "completed" else 0.0,
+                   "error": None, "createdAt": record.get("createdAt") or time.time(),
+                   "inputs": payload["inputs"], "signature": payload.get("signature"),
+                   "_submission": payload, "_document": document, "_files": files}
+            if record["status"] == "completed":
+                job.update(status="completed", stage="已导出", result=record.get("result"))
+            else:
+                job.update(status="queued", stage="正在恢复导出", result=None)
+                restored = True
+            self.jobs[record["id"]] = job
+        if restored and not self.closed:
+            self.worker = threading.Thread(target=self._loop, name="video-edit-jobs", daemon=True)
+            self.worker.start()
 
     def _run(self, job, runner):
         workdir = self.root / job["id"]
@@ -289,15 +361,17 @@ class VideoEditJobs:
                 probes[slot] = probe(runner, file)
             workdir.mkdir(parents=True, exist_ok=True)
             edit_plan = plan(job["_document"], probes)
+            self._record(job, "running")
             target = workdir / "output.part.mp4"
             result = render(runner, job["_document"], edit_plan, files, probes, target, workdir, self._progress(job))
             final = workdir / "output.mp4"
-            target.replace(final)
-            check = probe(runner, final)
+            check = probe(runner, target)
             if check["frameCount"] != edit_plan["totalFrames"]:
                 raise FFmpegError(f"成片校验失败：期望 {edit_plan['totalFrames']} 帧，实际 {check['frameCount']} 帧。")
-            result["bytes"] = final.stat().st_size
+            result["bytes"] = target.stat().st_size
             result["clips"] = [{"id": s["clip"]["id"], "timelineStartFrame": s["timelineStart"], "contentFrames": s["contentFrames"], "padFrames": s["padFrames"]} for s in edit_plan["segments"]]
+            self._record(job, "completed", result)
+            target.replace(final)
             with self.lock:
                 job.update(status="completed", progress=1.0, stage="已导出", result=result)
         except Cancelled:
@@ -313,9 +387,8 @@ class VideoEditJobs:
         finally:
             with self.lock:
                 self.runners.pop(job["id"], None)
-            for leftover in workdir.glob("*"):
-                if leftover.name != "output.mp4":
-                    leftover.unlink(missing_ok=True)
+                status = job["status"]
+            cleanup_workdir(workdir, status)
 
     def wait(self, job_id, timeout=120):
         deadline = time.time() + timeout
