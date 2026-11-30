@@ -260,8 +260,11 @@ export async function checkPaintTools(page, stroke, shots) {
   assert.equal(await id('color').inputValue(), hex);
   await tool('eraser');
   await stroke(stage, [[88, 98], [100, 98]], { pointerType: 'mouse' });
-  assert.ok((await pixel(92, 98))[0] > green[0], 'eraser must reveal the underlying paper');
+  assert.deepEqual(await pixel(92, 98), white, 'eraser must reveal the underlying paper along the stroke');
+  assert.deepEqual(await pixel(100, 98), white, 'eraser must reach the last point');
+  assert.deepEqual(await pixel(115, 98), green, 'eraser must preserve pigment outside the stroke');
   await undo();
+  assert.deepEqual(await pixel(92, 98), green, 'undo must restore erased pigment');
   await tool('smudge');
   const beforeSmudge = await pixel(186, 115);
   await stroke(stage, [[170, 115], [175, 115], [180, 115], [185, 115], [190, 115]], { pointerType: 'mouse' });

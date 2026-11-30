@@ -83,6 +83,8 @@ async function pointerStroke(locator, points, options = {}) {
     fire('pointerdown', points[0], 1);
     for (const point of points.slice(1)) fire('pointermove', point, 1);
     fire('pointerup', points[points.length - 1], 0);
+    // The editor composites the remaining dabs on the next animation frame.
+    return new Promise(resolve => requestAnimationFrame(() => resolve()));
   }, { testId, points, options });
 }
 
