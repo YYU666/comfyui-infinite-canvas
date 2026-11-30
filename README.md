@@ -1,5 +1,7 @@
 # Refmuse 本地工作台
 
+[官方网站](https://refmuse.cn/) · [下载本地画布](https://refmuse.cn/local)
+
 把本地 ComfyUI 包装为无限画布：素材引用、全能参考、首尾帧、角色替换、Krea2／MOSS／H3-Image 生图、Qwen 2.1／H3-Image 多图编辑、局部写实修复、无抠图换装、四视图、图片／视频高清和显存清理。用户要在画布上看到的图片或视频，在可见节点上创建、连接、提交并等待终态；标准步骤见 [`docs/AGENT_MANUAL.md`](docs/AGENT_MANUAL.md)。
 
 > **当前开发树面向 v1.1.0 正式版发布候选。** 本轮的 3D 连线、项目保存与任务续查已有回归覆盖。旧版真实 Agent 队列、干净环境在线安装、中文空格路径、模拟无 D 盘及逻辑非 C 盘启动记录见开源整改报告。新整合的图生 3D 到 Native3D LOD 全链冷启动 GPU 验收仍待完成。 [旧版开源整改记录](docs/OPEN_SOURCE_REMEDIATION.md)
