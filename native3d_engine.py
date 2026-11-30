@@ -6,11 +6,8 @@ import math
 import shutil
 from pathlib import Path
 import struct
-import subprocess
 import sys
 import time
-
-from native3d_presets import AI_LOWPOLY_DEFAULTS
 
 import numpy as np
 import trimesh
@@ -56,56 +53,6 @@ def uv_progress_callback():
         last[0]=max(last[0],value)
         progress(label,last[0])
     return emit
-
-
-def prepare_ai_points(points, normals):
-    """Normalize before FP16 conversion to preserve small translated assets."""
-    points = np.asarray(points, dtype=np.float64)
-    normals = np.asarray(normals, dtype=np.float64)
-    if not np.isfinite(points).all() or not np.isfinite(normals).all():
-        raise ValueError('Nonfinite AI conditioning values')
-    center = (points.min(0) + points.max(0)) / 2
-    radius = float(np.abs(points - center).max())
-    if radius <= 0:
-        raise ValueError('AI conditioning has zero spatial extent')
-    pc = np.concatenate([(points - center) / radius * .9995, normals], axis=1).astype(np.float16)
-    if not np.isfinite(pc).all():
-        raise ValueError('AI conditioning cannot be represented in FP16')
-    return pc, center, radius
-
-
-def run_owned_worker(executable, script, reqpath, out, timeout=600):
-    executable = Path(executable)
-    if not executable.is_absolute() or not executable.is_file():
-        raise ValueError('Configured absolute worker executable is required')
-    child = subprocess.Popen([str(executable), '-B', str(Path(__file__).with_name(script)), '--request', str(reqpath), '--output', str(out)])
-    try:
-        code = child.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if sys.platform == 'win32':
-            subprocess.run(['taskkill', '/PID', str(child.pid), '/T', '/F'], capture_output=True)
-        else:
-            child.kill()
-        child.wait()
-        raise RuntimeError(script + ' exceeded bounded deadline')
-    if code:
-        raise RuntimeError(script + ' failed with exit code ' + str(code))
-
-
-def official_mc_mesh(sdf, source_center=None, source_scale=None):
-    """MC256 shell; optional official float32 world mapping before Trimesh."""
-    from skimage.measure import marching_cubes
-    if sdf.shape != (256, 256, 256) or not np.isfinite(sdf).all():
-        raise ValueError('Invalid MC256 SDF')
-    vertices, faces, normals, _ = marching_cubes(np.abs(sdf), 2 / 256)
-    vertices = vertices / 256 * 2 - 1
-    if source_center is not None or source_scale is not None:
-        if source_center is None or source_scale is None or not np.isfinite(source_scale) or source_scale <= 0 or not np.isfinite(source_center).all():
-            raise ValueError('Invalid MC source coordinate transform')
-        # Upstream divides float32 marching vertices before adding float64 center.
-        # Trimesh would first cast to float64 and change conditioning bytes.
-        vertices = vertices / float(source_scale) + np.asarray(source_center, dtype=np.float64)
-    return trimesh.Trimesh(vertices, faces, normals=normals)
 
 
 def repair_winding(mesh, reference=None):
@@ -171,129 +118,6 @@ def export_glb(mesh, path):
                 if '_TANGENT' in attributes:
                     attributes['TANGENT'] = attributes.pop('_TANGENT')
     path.write_bytes(trimesh.exchange.gltf.export_glb(mesh, include_normals=True, tree_postprocessor=tangents))
-
-
-def official_surface_sample(mesh, count, seed):
-    """Pinned legacy trimesh4 area/barycentric sampling using numpy RandomState."""
-    random = np.random.RandomState(seed)
-    cumulative = np.cumsum(mesh.area_faces)
-    ids = np.searchsorted(cumulative, random.random(count) * cumulative[-1])
-    lengths = random.random((count, 2, 1))
-    lengths[lengths.sum(axis=1).reshape(-1) > 1] -= 1
-    lengths = np.abs(lengths)
-    triangles = mesh.triangles[ids]
-    points = triangles[:, 0] + ((triangles[:, 1:] - triangles[:, :1]) * lengths).sum(axis=1)
-    return points, ids
-
-
-def official_mc_conditioning(processed, center, scale, seed, profile='canonical_safe', *, source_world=False):
-    """Explicit FP16 coordinate-order profiles; never silently switch profiles."""
-    if profile not in ('canonical_safe', 'legacy_world_fp16'):
-        raise ValueError('Unsupported conditioningProfile')
-    if not np.isfinite(scale) or scale <= 0 or not np.isfinite(center).all():
-        raise ValueError('Invalid conditioning coordinate transform')
-    sampling_mesh = processed
-    if source_world and profile != 'legacy_world_fp16':
-        raise ValueError('Source-world MC requires legacy_world_fp16')
-    if profile == 'legacy_world_fp16' and not source_world:
-        sampling_mesh = trimesh.Trimesh(np.asarray(processed.vertices) / scale + center,
-                                        np.asarray(processed.faces), process=False)
-    points, ids = official_surface_sample(sampling_mesh, 8192, seed)
-    with np.errstate(over='ignore', invalid='ignore'):
-        raw = np.concatenate([points, sampling_mesh.face_normals[ids]], axis=1, dtype=np.float16)
-    if not np.isfinite(raw).all():
-        raise ValueError('FP16 conditioning overflow/nonfinite values')
-    extent = float(np.ptp(points, axis=0).max())
-    if extent <= 0:
-        raise ValueError('FP16 conditioning zero extent')
-    quantization_ratio = float(np.abs(raw[:, :3].astype(np.float64) - points).max() / extent)
-    unique_before = len(np.unique(points, axis=0))
-    unique_after = len(np.unique(raw[:, :3], axis=0))
-    if profile == 'legacy_world_fp16' and (quantization_ratio > .001 or unique_after < .99 * unique_before):
-        raise ValueError('legacy_world_fp16 excessive quantization or collapsed unique positions')
-    p = raw[:, :3]
-    with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
-        local_center = (p.min(0) + p.max(0)) / 2
-        centered = p - local_center
-        radius = np.abs(centered).max()
-        pc = np.concatenate([centered / radius * .9995, raw[:, 3:]], axis=1, dtype=np.float16)
-    if radius <= 0 or not np.isfinite(radius) or not np.isfinite(pc).all():
-        raise ValueError('Invalid official MC conditioning: FP16 normalization collapse/overflow')
-    source_center = local_center.astype(np.float64)
-    source_radius = float(radius)
-    if profile == 'canonical_safe':
-        source_center = source_center / scale + center
-        source_radius /= scale
-    return pc, source_center, source_radius, {'conditioningProfile': profile,
-        'fp16MaxQuantizationExtentRatio': quantization_ratio,
-        'sampleUniquePositionsBeforeFP16': unique_before, 'sampleUniquePositionsAfterFP16': unique_after}
-
-
-def prepare_official_mc(mesh, config, request_path, out, seed, params=None):
-    # Apply the official0.95 isotropic normalization before extension and FP16.
-    # Keep this canonical space through MC/sampling, avoiding large-offset FP16 collapse.
-    ram = memory_gate(1536 * 1024**2 + len(mesh.faces) * 400)
-    center = mesh.bounds.mean(axis=0)
-    scale = 1.9 / float(mesh.extents.max())
-    canonical = (np.asarray(mesh.vertices, dtype=np.float64) - center) * scale
-    np.savez_compressed(out / 'mc_input.npz', vertices=canonical, faces=np.asarray(mesh.faces))
-    progress('official_mc256', 12)
-    run_owned_worker(config.get('mesh2sdfPythonExecutable', ''), 'native3d_mesh2sdf.py', request_path, out)
-    profile = (params or {}).get('conditioningProfile', AI_LOWPOLY_DEFAULTS['conditioningProfile'])
-    if profile not in ('canonical_safe', 'legacy_world_fp16'):
-        raise ValueError('Unsupported conditioningProfile')
-    sdf = np.load(out / 'mc_sdf.npy', allow_pickle=False)
-    legacy = profile == 'legacy_world_fp16'
-    processed = official_mc_mesh(sdf, center, scale) if legacy else official_mc_mesh(sdf)
-    pc, source_center, source_radius, conditioning = official_mc_conditioning(processed, center, scale, seed, profile, source_world=legacy)
-    np.savez_compressed(out / 'ai_input.npz', pc=pc, center=source_center, radius=source_radius)
-    receipt = json.loads((out / 'mc_receipt.json').read_text(encoding='utf-8'))
-    receipt.update({'algorithm': 'official normalize0.95 -> mesh2sdf256 -> marching_cubes(abs(sdf),2/256)',
-                    'ramGate': ram,
-                    'coordinateSafety': ('MC and FP16 sampling in canonical coordinates; affine source inverse retained'
-                        if profile == 'canonical_safe' else 'Explicit legacy source-world FP16 sampling; quantization/collapse gates enforced'),
-                    'sampling': 'legacy trimesh4 area-weighted RandomState distribution', 'inputSeed': seed,
-                    'processedTriangles': len(processed.faces), 'sourceCenter': center.tolist(), 'sourceToCanonicalScale': scale,
-                    'sampleCenterSource': source_center.tolist(), 'sampleRadiusSource': source_radius,
-                    'conditioningSha256': hashlib.sha256(pc.tobytes()).hexdigest(), **conditioning})
-    (out / 'mc_receipt.json').write_text(json.dumps(receipt), encoding='utf-8')
-    return receipt
-
-
-def ai_shape_gate(source, output, cleanup):
-    """Reject gross neural collapse, independently of a successful subprocess exit."""
-    import open3d as o3d
-    diagnostic = quality(output)
-    points, _ = trimesh.sample.sample_surface(source, 2048, seed=719)
-    scene = o3d.t.geometry.RaycastingScene()
-    legacy = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(output.vertices), o3d.utility.Vector3iVector(output.faces))
-    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(legacy))
-    nearest = scene.compute_closest_points(o3d.core.Tensor(points.astype(np.float32)))['points'].numpy()
-    diagonal = float(np.linalg.norm(source.extents))
-    distances = np.linalg.norm(nearest - points, axis=1) / diagonal
-    source_scene = o3d.t.geometry.RaycastingScene()
-    high_legacy = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(source.vertices), o3d.utility.Vector3iVector(source.faces))
-    source_scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(high_legacy))
-    output_points, _ = trimesh.sample.sample_surface(output, 2048, seed=720)
-    source_nearest = source_scene.compute_closest_points(o3d.core.Tensor(output_points.astype(np.float32)))['points'].numpy()
-    reverse_distances = np.linalg.norm(source_nearest - output_points, axis=1) / diagonal
-    diagnostic.update({'sourceToOutputMeanDiagonalRatio': float(distances.mean()),
-                       'sourceToOutputP95DiagonalRatio': float(np.percentile(distances, 95)),
-                       'outputToSourceMeanDiagonalRatio': float(reverse_distances.mean()),
-                       'outputToSourceP95DiagonalRatio': float(np.percentile(reverse_distances, 95)),
-                       'independentSourceSamples': len(points), 'cleanup': cleanup})
-    failures = []
-    if cleanup['removedFraction'] > .20:
-        failures.append('more than20% decoder triangles removed as duplicates/degenerates')
-    if diagnostic['nonManifoldEdges'] > max(2, len(output.faces) * .01):
-        failures.append('excess non-manifold topology')
-    if distances.mean() > .03 or np.percentile(distances, 95) > .08:
-        failures.append('gross source-surface coverage deviation')
-    if reverse_distances.mean() > .03 or np.percentile(reverse_distances, 95) > .08:
-        failures.append('gross extra-geometry deviation from source surface')
-    diagnostic['rejectionReasons'] = failures
-    diagnostic['status'] = 'rejected' if failures else 'needs_review'
-    return diagnostic
 
 
 def read_mesh(path):
@@ -772,7 +596,7 @@ def run(request, output):
         raise ValueError('Refusing to overwrite an existing successful result')
     source = Path(request['sourcePath'])
     operation = request['operation']
-    if operation not in ('analyze', 'ai_lowpoly', 'repair_lod', 'source_lod', 'uv_plan', 'uv', 'bake'):
+    if operation not in ('analyze', 'repair_lod', 'source_lod', 'uv_plan', 'uv', 'bake'):
         raise ValueError('Unsupported operation')
     params = request.get('parameters') or {}
     if operation=='bake':
@@ -804,53 +628,7 @@ def run(request, output):
         apply_review_metadata(metadata,warnings,review)
     if operation in ('source_lod','uv_plan') and request.get('source',{}).get('sha256') not in (None,metadata['sourceSha256']):
         raise ValueError('Source snapshot SHA256 changed')
-    if operation == 'ai_lowpoly':
-        cfg = request.get('adapterConfig') or {}
-        if request.get('adapterId', 'meshanything-v2-local') != 'meshanything-v2-local':
-            raise ValueError('Unsupported AI adapter')
-        exe = Path(cfg.get('pythonExecutable', ''))
-        if not exe.is_absolute() or not exe.is_file():
-            raise ValueError('Configured absolute MeshAnything pythonExecutable is required')
-        seed = int(params.get('seed', AI_LOWPOLY_DEFAULTS['seed']))
-        if not 0 <= seed <= 2**32 - 1:
-            raise ValueError('seed outside uint32 range')
-        input_seed = int(params.get('inputSeed', AI_LOWPOLY_DEFAULTS['inputSeed']))
-        if not 0 <= input_seed <= 2**32 - 1:
-            raise ValueError('inputSeed outside uint32 range')
-        reqpath = out / 'ai_request.json'
-        reqpath.write_text(json.dumps(request), encoding='utf-8')
-        metadata['mc'] = prepare_official_mc(mesh, cfg, reqpath, out, input_seed, params)
-        source_mesh = mesh
-        run_owned_worker(exe, 'native3d_meshanything.py', reqpath, out)
-        data = np.load(out / 'ai_output.npz', allow_pickle=False)
-        raw_count = len(data['faces'])
-        mesh = trimesh.Trimesh(data['vertices'], data['faces'], process=True)
-        mesh.update_faces(mesh.unique_faces()); mesh.update_faces(mesh.nondegenerate_faces()); mesh.remove_unreferenced_vertices()
-        if not len(mesh.faces):
-            raise ValueError('AI cleanup left an empty mesh')
-        metadata['ai'] = json.loads((out / 'ai_receipt.json').read_text(encoding='utf-8'))
-        metadata['ai']['inputSeed'] = input_seed
-        mesh, metadata['windingRepair'] = repair_winding(mesh, reference=source_mesh)
-        cleanup = {'rawTriangles': raw_count, 'cleanTriangles': len(mesh.faces),
-                   'removedFraction': 1 - len(mesh.faces) / max(raw_count, 1)}
-        ai_quality = ai_shape_gate(source_mesh, mesh, cleanup)
-        (out / 'ai_quality.json').write_text(json.dumps(ai_quality, indent=2), encoding='utf-8')
-        if ai_quality['rejectionReasons']:
-            raise ValueError('AI geometry rejected: ' + '; '.join(ai_quality['rejectionReasons']))
-        metadata['aiQuality'] = ai_quality
-        if 'targetFaces' in params:
-            target = int(params['targetFaces'])
-            if not 4 <= target <= 100000:
-                raise ValueError('targetFaces outside4..100000')
-            before = len(mesh.faces); mesh = simplify(mesh, target)
-            metadata['postSimplification'] = {'backend': 'fast_simplification', 'before': before, 'actual': len(mesh.faces), 'requested': target}
-            final_gate = ai_shape_gate(source_mesh, mesh, {'rawTriangles': len(mesh.faces), 'cleanTriangles': len(mesh.faces), 'removedFraction': 0})
-            metadata['postSimplification']['quality'] = final_gate
-            if final_gate['rejectionReasons']:
-                (out / 'ai_quality.json').write_text(json.dumps(final_gate, indent=2), encoding='utf-8')
-                raise ValueError('Post-simplification geometry rejected: ' + '; '.join(final_gate['rejectionReasons']))
-        warnings += ['Official MC256 unsigned shell changes open-surface thickness. Canonical coordinates preserve FP16 offset safety; backend remains experimental. targetFaces is optional post-simplification, not AI topology control.']
-    elif operation == 'source_lod':
+    if operation == 'source_lod':
         from native3d_lod_source import run_source_lod
         if params.get('localRepairJobId'):
             from native3d_lod_repair import run_local_repair

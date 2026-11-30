@@ -7,4 +7,3 @@ open3d>=0.18,<0.21
 psutil>=5.9,<8
 scipy>=1.10,<2
 libigl==2.6.3
-scikit-image>=0.22,<0.26

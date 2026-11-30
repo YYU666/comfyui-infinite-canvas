@@ -139,9 +139,7 @@ class Native3DJobsTests(unittest.TestCase):
         self.assertEqual(job['source']['highSha256'],self.asset['sha256'])
         self.assertEqual(job['parameters']['selectedLod'],800)
 
-    def test_conditioning_and_lod_schema(self):
-        self.assertEqual(validate_parameters('ai_lowpoly',{})['conditioningProfile'],'legacy_world_fp16')
-        self.assertEqual(validate_parameters('ai_lowpoly',{'conditioningProfile':'legacy_world_fp16'})['conditioningProfile'],'legacy_world_fp16')
+    def test_lod_schema(self):
         for op,values in [('ai_lowpoly',{'conditioningProfile':'anything'}),('repair_lod',{'reviewedBoundaryMeshHash':'approve'}),('repair_lod',{'lod2':1400}),('repair_lod',{'selectedLod':777}),('repair_lod',{'lod1':True})]:
             with self.assertRaises(StoreError):validate_parameters(op,values)
         self.assertEqual(validate_parameters('repair_lod',{'reviewedBoundaryMeshHash':'a'*64})['reviewedBoundaryMeshHash'],'a'*64)
@@ -216,48 +214,27 @@ class Native3DJobsTests(unittest.TestCase):
         self.assertNotIn('C:/private',error)
         self.assertLessEqual(len(error),1000)
 
-    def test_mc256_preparation_required_without_direct_sampling_fallback(self):
-        runtime = self.root/'ai-runtime'
-        runtime.mkdir()
-        (runtime/'load_cpu.py').write_text('# fixture')
-        checkpoint = self.root/'checkpoint.pt'
-        checkpoint.write_bytes(b'fixture')
-        core = self.root/'core.cp39-win_amd64.pyd'
-        core.write_bytes(b'fixture')
-        adapter = {'meshanythingRuntime':str(runtime),'checkpoint':str(checkpoint),
-                   'checkpointSha256':'a'*64,'pythonExecutable':sys.executable}
-        config = {'pythonExecutable':sys.executable,'adapterConfig':adapter}
+    def test_release_exposes_algorithm_lod_only_even_with_legacy_adapter_config(self):
+        config = {'pythonExecutable':sys.executable,'adapterConfig':{
+            'meshanythingRuntime': str(self.root), 'pythonExecutable': sys.executable}}
         self.config.write_text(json.dumps(config))
         capability = self.jobs.capabilities()
         self.assertTrue(capability['operations']['analyze']['ready'])
-        self.assertFalse(capability['operations']['ai_lowpoly']['ready'])
-        self.assertIn('mesh2sdfPythonExecutable',capability['operations']['ai_lowpoly']['reason'])
-        self.assertIn('mesh2sdfCoreSha256',capability['operations']['ai_lowpoly']['reason'])
-        adapter.update(mesh2sdfPythonExecutable=sys.executable,mesh2sdfCorePath=str(core),mesh2sdfCoreSha256='b'*64)
-        self.config.write_text(json.dumps(config))
-        calls=[]
-        def probe(python,modules):
-            calls.append((python,list(modules)))
-            return []
-        self.jobs._probe=probe
-        self.assertTrue(self.jobs.capabilities()['operations']['ai_lowpoly']['ready'])
-        self.assertIn((sys.executable,['numpy']),calls)
-        self.assertTrue(any('skimage' in modules and 'open3d' in modules for _,modules in calls))
-        self.assertTrue(all('psutil' in modules for python,modules in calls if 'trimesh' in modules and 'torch' not in modules))
-        self.assertTrue(any('scipy' in modules for _,modules in calls))
-        self.jobs._probe=lambda python,modules: ['Missing dependency: open3d'] if 'open3d' in modules else []
-        capability=self.jobs.capabilities()
-        self.assertFalse(capability['operations']['ai_lowpoly']['ready'])
-        self.assertTrue(capability['operations']['analyze']['ready'])
-        self.jobs._probe=lambda python,modules: ['Missing dependency: psutil'] if 'psutil' in modules else []
-        self.assertFalse(self.jobs.capabilities()['operations']['analyze']['ready'])
-        self.jobs._probe=lambda python,modules: ['Missing dependency: skimage'] if 'skimage' in modules else []
-        capability=self.jobs.capabilities()
-        self.assertFalse(capability['operations']['ai_lowpoly']['ready'])
-        self.assertTrue(capability['operations']['analyze']['ready'])
-        adapter['mesh2sdfCoreSha256']='invalid'
-        self.config.write_text(json.dumps(config))
-        self.assertIn('mesh2sdfCoreSha256',self.jobs.capabilities()['operations']['ai_lowpoly']['reason'])
+        self.assertTrue(capability['operations']['source_lod']['ready'])
+        self.assertNotIn('ai_lowpoly', capability['operations'])
+        self.assertEqual([], capability['adapters'])
+
+        with self.assertRaisesRegex(StoreError, 'Unsupported operation'):
+            self.jobs.submit({**self.payload, 'operation':'ai_lowpoly'})
+        with self.assertRaisesRegex(StoreError, 'Unsupported adapterId'):
+            self.jobs.submit({**self.payload, 'adapterId':'meshanything-v2-local'})
+        self.assertEqual([], list((self.root/'jobs').glob('n3d_*')))
+
+        job = self.jobs.submit({**self.payload, 'operation':'source_lod'})
+        self.assertEqual('source_lod', job['operation'])
+        directory = self.root/'jobs'/job['id']
+        self.assertNotIn('adapterConfig', json.loads((directory/'request.json').read_text()))
+        self.assertNotIn('adapterConfig', json.loads((directory/'runtime.json').read_text()))
 
     def test_independent_venv_inside_comfy_portable_checkout_is_allowed(self):
         portable = self.root/'ComfyUI_windows_portable'
