@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, samePath } from '../test-browser.mjs';
 
-assert.ok(process.argv[2], 'Pass a candidate ZIP path');
+assert.ok(process.argv[2], 'Pass a candidate ZIP path, optionally followed by a local dist directory');
 const zip = path.resolve(process.argv[2]);
+const localDist = process.argv[3] ? path.resolve(process.argv[3]) : null;
 const python = process.env.H3_TEST_PYTHON || 'python';
 const work = await mkdtemp(path.join(tmpdir(), 'refmuse-preview-smoke-'));
 const app = path.join(work, 'app');
@@ -98,6 +99,13 @@ try {
   const extract = spawnSync(python, ['-m', 'zipfile', '-e', zip, app], { encoding: 'utf8', timeout: 20000 });
   assert.equal(extract.status, 0, extract.stderr || 'Could not extract package');
   const packageId = JSON.parse(await readFile(path.join(app, 'standalone-package.json'), 'utf8'));
+  // When supplied, use a local frontend in the temporary extraction only.
+  if (localDist) {
+    await readFile(path.join(localDist, 'standalone-preview.json'));
+    await cp(localDist, path.join(app, 'dist'), { recursive: true });
+  }
+  const frontend = JSON.parse(await readFile(path.join(app, 'dist', 'standalone-preview.json'), 'utf8'));
+  assert.equal(frontend.version, packageId.version);
   await launch('standalone_preview.py');
   const blocked = error => error.code === 'PREVIEW_UNAVAILABLE' && error.status === 409;
   for (const endpoint of ['/api/comfy/system_stats', '/api/updates/check', '/api/hardware-metrics',
@@ -140,10 +148,62 @@ try {
     }, tool);
   };
   const initial = await open();
-  await initial.page.locator('.launcher-new').click();
-  await initial.page.getByLabel('项目名称').fill('Standalone preview fixture');
-  await initial.page.locator('form').getByRole('button', { name: '确定' }).click();
-  const id = await until(async () => (await request('/api/projects')).projects.find(row => row.name === 'Standalone preview fixture')?.id, 'saved project');
+  const { page } = initial;
+  const submitProject = async (name) => {
+    await page.getByLabel('项目名称').fill(name);
+    await page.getByRole('dialog').getByRole('button', { name: '确定', exact: true }).click();
+    await page.locator('.neo-app').waitFor();
+    return until(async () => (await request('/api/projects')).projects.find(row => row.name === name)?.id, 'saved project');
+  };
+  const showProjects = async () => {
+    await page.locator('.launcher-return').click();
+    await page.locator('.launcher-shell').waitFor();
+  };
+
+  for (const [template, mode] of [['blank', null], ['text', 'reference'], ['swap', 'swap'],
+    ['outfit', 'outfitEdit'], ['upscale', 'imageUpscale']]) {
+    await page.locator('.launcher-new').click();
+    await page.locator('select[name="template"]').selectOption(template);
+    const control = await request('/api/projects/' + await submitProject('[DOT-TEST] ' + template));
+    assert.equal(control.settings.template, template);
+    assert.deepEqual(control.canvas.nodes.map(item => [item.type, item.data.mode]), mode ? [['generator', mode]] : []);
+    await showProjects();
+  }
+
+  const fixtureName = '[DOT-TEST] 图生图';
+  await page.getByRole('navigation', { name: '项目导航' }).getByRole('button', { name: '项目模板', exact: true }).click();
+  await page.locator('.template-grid button').filter({ has: page.getByText('图生图', { exact: true }) }).click();
+  assert.equal(await page.locator('select[name="template"]').inputValue(), 'image');
+  const id = await submitProject(fixtureName);
+  const qwenId = 'main-generator';
+  const generator = page.locator('[data-id="' + qwenId + '"]');
+  const templateSnapshot = async () => {
+    await generator.locator('.generator-placeholder').waitFor();
+    const document = await request('/api/projects/' + id);
+    const { type, data } = document.canvas.nodes.find(item => item.id === qwenId);
+    return {
+      template: document.settings.template, type, mode: data.mode, title: data.title,
+      referencePort: await generator.locator('[data-handleid="references"]').count() === 1,
+      renderedTitle: await generator.getByRole('textbox', { name: '节点名称' }).inputValue(),
+      renderedModel: await generator.locator('.generator-placeholder span').innerText(),
+    };
+  };
+  const createdTemplate = await templateSnapshot();
+  await showProjects();
+  await page.locator('.project-entry').filter({ hasText: fixtureName }).getByRole('button', { name: '打开', exact: true }).click();
+  const reopenedTemplate = await templateSnapshot();
+  console.log(JSON.stringify({ templateCreated: createdTemplate, templateReopened: reopenedTemplate }));
+  assert.deepEqual(reopenedTemplate, createdTemplate);
+  assert.equal(reopenedTemplate.template, 'image');
+  assert.equal(reopenedTemplate.type, 'generator');
+  assert.equal(reopenedTemplate.mode, 'qwenEdit');
+  assert.equal(reopenedTemplate.title, '图生图');
+  assert.equal(reopenedTemplate.renderedTitle, '图生图');
+  assert.equal(reopenedTemplate.referencePort, true);
+  assert.match(reopenedTemplate.renderedModel, /Qwen/);
+  await generator.getByRole('status').filter({ hasText: '独立 Qwen 尚未就绪' }).waitFor();
+  await generator.locator('.generator-placeholder').click();
+  assert.equal(await page.locator('.qwen-creator-toolbar:visible .node-generate').isDisabled(), true);
   assert.equal((await invoke(id, 'canvas_get_state', {})).ok, true);
   const native = await invoke(id, 'canvas_native3d_capabilities', {});
   assert.equal(native.capabilities.unifiedNative, true);
@@ -227,26 +287,35 @@ try {
   };
   await verifyLayerFiles();
 
-  const qwen = await invoke(id, 'canvas_create_node', { preset: 'qwen_edit', x: 120, y: 550 });
-  assert.equal(qwen.ok, true, JSON.stringify(qwen));
-  await assert.rejects(request('/api/queue', { projectId: id, nodeId: qwen.node.id, executor: 'native-h3-image',
+  await assert.rejects(request('/api/queue', { projectId: id, nodeId: qwenId, executor: 'native-h3-image',
     requestId: 'a'.repeat(32), workflow: { unavailable: true } }), error => /Qwen|缺少/.test(error.message));
-  assert.equal((await invoke(id, 'canvas_connect_nodes', { sourceId: media.node.id, targetId: qwen.node.id })).ok, true);
-  assert.equal((await invoke(id, 'canvas_update_node', { nodeId: qwen.node.id, prompt: 'Keep the color fixture sharp.' })).ok, true);
-  const attempt = await invoke(id, 'canvas_generate_node', { nodeId: qwen.node.id, wait: false });
+  assert.equal((await invoke(id, 'canvas_connect_nodes', { sourceId: media.node.id, targetId: qwenId })).ok, true);
+  const referencePath = (await persisted(media.node.id)).assetPath;
+  const referenceEdge = await until(async () => (await request('/api/projects/' + id)).canvas.edges.find(edge =>
+    edge.target === qwenId && edge.source === media.node.id && edge.targetHandle === 'references'), 'saved template reference edge');
+  assert.equal((await invoke(id, 'canvas_update_node', { nodeId: qwenId, prompt: 'Keep the color fixture sharp.' })).ok, true);
+  const attempt = await invoke(id, 'canvas_generate_node', { nodeId: qwenId, wait: false });
   assert.equal(attempt.ok, false);
   assert.match(JSON.stringify(attempt), /缺少配置|尚未就绪|执行器/);
   assert.deepEqual((await request('/api/queue')).jobs, []);
-  assert.ok((await invoke(id, 'canvas_get_state', {})).nodes.some(node => node.id === qwen.node.id));
+  assert.ok((await invoke(id, 'canvas_get_state', {})).nodes.some(node => node.id === qwenId));
   await initial.context.close();
   await stop();
 
   await launch('video_workbench_launcher.py');
   const restarted = await open();
-  await restarted.page.locator('.project-entry').filter({ hasText: 'Standalone preview fixture' })
+  await restarted.page.locator('.project-entry').filter({ hasText: fixtureName })
     .getByRole('button', { name: '打开' }).click();
   const reopened = await invoke(id, 'canvas_get_state', {});
-  assert.ok(reopened.nodes.some(node => node.id === qwen.node.id));
+  assert.ok(reopened.nodes.some(node => node.id === qwenId));
+  assert.equal((await persisted(qwenId)).mode, 'qwenEdit');
+  assert.equal((await persisted(qwenId)).qwenModel, 'standard');
+  assert.equal((await persisted(media.node.id)).assetPath, referencePath);
+  assert.deepEqual((await request('/api/projects/' + id)).canvas.edges.find(edge => edge.id === referenceEdge.id), referenceEdge);
+  await restarted.page.locator('[data-id="' + qwenId + '"] [data-handleid="references"]').waitFor({ state: 'attached' });
+  const savedImage = await fetch(base + '/api/projects/' + id + '/' + referencePath, { headers: { 'X-H3-Token': token } });
+  assert.equal(savedImage.status, 200);
+  assert.deepEqual(Buffer.from(await savedImage.arrayBuffer()), Buffer.from(png, 'base64'));
   assert.equal((await persisted(adjust.node.id))?.processedAssetPath, processed);
   assert.deepEqual((await persisted(paintNodeId))?.layers.map(layer => layer.assetPath), layerAssets);
   assert.deepEqual((await paintCommand('open')).layers.map(layer => layer.id), paintData.layers.map(layer => layer.id));
@@ -257,9 +326,10 @@ try {
   await assert.rejects(readFile(audit), { code: 'ENOENT' });
   await restarted.context.close();
   await stop();
-  console.log(JSON.stringify({ version: packageId.version, commit: packageId.commit, coldStartup: true,
+  console.log(JSON.stringify({ version: packageId.version, commit: packageId.commit, frontendCommit: frontend.commit, coldStartup: true,
     directLauncherConstrained: true, actualPage: true, agentMissingFilesRejected: true, h3MissingWeights: 5,
     projectReopen: true, imageProcessPixel: pixel, paintLayers: layerAssets.length, paintBrushes: brushes.length,
+    imageTemplateReferenceReopen: true, templateControls: 5, localFrontend: Boolean(localDist),
     pixalMissingRuntimeDeclined: true, emptyQueue: true, noUnexpectedRuntimeCalls: true }));
 } catch (error) {
   console.error(logs);
