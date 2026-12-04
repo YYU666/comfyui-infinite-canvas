@@ -1,3 +1,5 @@
+import { standalonePreview } from './standalone-preview.js';
+import { prepareNativeQwen, isNativeQwenNode } from './native-qwen.js';
 import { inlineImageView, compactInlineImages, imageCompactArgs } from './image-inline-output.js';
 import CharacterSheetControls from './CharacterSheetControls.jsx';
 import { CHARACTER_SHEET_STAGES } from './character-sheet-settings.js';
@@ -24,7 +26,7 @@ import {
 } from 'lucide-react';
 import {
   COMFY_ORIGIN, buildWorkflow, buildReferenceWorkflow, buildCharacterSwapWorkflow, buildHdRefineWorkflow,
-  buildImageWorkflow, buildImageHdWorkflow, buildIdentityEditWorkflow, buildQwen21EditWorkflow, buildCharacterSheetQueuePlan, buildLocalRealismWorkflow, buildOutfitQueuePlan, resolveOutfitPanels, OUTFIT_PRESETS, cancelGeneration, createClientId, enqueueGeneration, extractImages, extractVideos,
+  buildImageWorkflow, buildImageHdWorkflow, buildIdentityEditWorkflow, buildQwen21EditWorkflow, buildCharacterSheetQueuePlan, buildLocalRealismWorkflow, buildOutfitQueuePlan, resolveOutfitPanels, OUTFIT_PRESETS, cancelGeneration, createClientId, enqueueGeneration, getQueueSnapshot, extractImages, extractVideos,
   comfyFetch, freeComfyMemory, getHistory, getMossDependencyStatus, importVideoFromUrl, openProgressSocket, openQueueEvents,
   openFileLocation as requestFileLocation, optimizePrompt as requestPromptOptimization,
   resolveDimensions, resolveImageDimensions, uploadMedia,
@@ -112,6 +114,7 @@ import VideoEditorNode from './VideoEditorNode';
 import { defaultVideoEditDocument, videoEditInputView } from './video-edit-document';
 import { createVideoEditRunner } from './video-edit-runtime';
 import { assetUrl } from './project-store-http';
+import { nativeVideoUnavailableReason, supportsNativeVideo, submitNativeVideo } from './native-h3-video.js';
 import { useLocalConnection } from './use-local-connection';
 import { localConnectionPresentation } from './local-connection';
 import { downloadDoctorLogs } from './doctor-client';
@@ -383,7 +386,7 @@ function BuiltinGeneratorNode({ id, data, selected }) {
   const presentation = useResultPresentation(data, data.resultUrl, false, data.mode === 'qwenEdit' && selected);
   const [sheetAdvanced, setSheetAdvanced] = useState(false);
   const {
-    updateNode, generateNode, cancelNode, reviewImageNode, serverOnline, getReferences,
+    updateNode, generateNode, cancelNode, reviewImageNode, serverOnline, nativeVideoReady, nativeVideoReason, nativeQwen, getReferences,
     getMentionItems, attachFilesToGenerator, openImagePreview, viewTier, openNodeShare, changeQwenReferences, addQwenMask, getQwenMask, readOnly,
   } = useContext(NodeContext);
   const promptEditorRef = useRef(null);
@@ -445,6 +448,7 @@ function BuiltinGeneratorNode({ id, data, selected }) {
       {running && <div className="generation-overlay"><div><i style={{ width: `${data.progress || 3}%` }} /></div><span>{data.stage} · {data.progress || 0}%</span></div>}
     </div>
     <div className="generator-subline"><span>{mode === 'characterSheet' ? `${(data.characterSheetStage || 'all') === 'all' ? '单格 1152 × 2048 · 整图 2304 × 4096' : `${CHARACTER_SHEET_STAGES[data.characterSheetStage]} · 1152 × 2048`} · ${data.qwenSteps || 40} 步` : mode === 'localRealism' ? `原图尺寸 · 局部 ${data.localRealismSize || 768} · 保护未选区域` : mode === 'outfitEdit' ? `${data.outfitPanel ? '单视图' : '四张单图'} · ${models.outfitHdLabel} · ${(data.outfitLayout || 'legacy') === 'legacy' ? '旧版拼接' : '原版面合成'}` : mode === 'qwenEdit' ? h3Image ? `保持图1比例 · ${data.h3ImageResolution || '4MP'} · 6 步` : isFlux3 ? `保持图1比例 · ${data.flux3Resolution || '1MP'} · 16 步` : `继承原图比例 · 参考精度 ${data.qwenRefResolution || 1024} · ${models.qwenSteps} 步` : ['image', 'identityEdit'].includes(mode) ? `${data.ratio} · ${outputWidth} × ${outputHeight} · ${imageSteps} 步` : mode === 'imageUpscale' ? `${data.imageScale || 1.5} 倍 · 独立图片高清` : `${data.ratio} · ${resolution}${mode === 'upscale' ? ' · 独立二采' : ` · ${data.duration} 秒`}`}</span><b>{data.status === 'done' ? '已完成' : mode === 'characterSheet' ? 'Qwen 2.1 · 无高清' : mode === 'outfitEdit' ? models.outfitModelLabel : mode === 'qwenEdit' ? models.qwenModelLabel : mode === 'identityEdit' ? 'Identity V2' : mode === 'image' ? `${imageModelLabel} 生图` : mode === 'imageUpscale' ? 'SeedVR2 高清' : mode === 'swap' ? 'H3 换人 v1.5' : mode === 'upscale' ? 'H3 高清二采' : 'H3 INT8'}</b></div>
+    {mode === 'text' && nativeVideoReason && !data.error && <div className="generator-error" role="status">{nativeVideoReason}</div>}
     <ModelLicenseNotice data={data} />
     {mode === 'qwenEdit' && !h3Image && <div className="qwen-mask-row nodrag">
       <span title="白色区域修改，黑色区域保留；遮罩不占参考图编号">局部遮罩：{mask ? (mask.data.url ? '已连接' : '待绘制') : '未连接'}</span>
@@ -477,7 +481,7 @@ function BuiltinGeneratorNode({ id, data, selected }) {
       className={mode === 'qwenEdit' ? 'creator-toolbar qwen-creator-toolbar nodrag' : `creator-toolbar nodrag ${mode === 'characterSheet' ? `character-sheet-basic ${sheetAdvanced ? 'advanced-open' : ''}` : ''}`}>
       {mode === 'characterSheet' && <p className="character-sheet-basic-note">{(data.characterSheetStage || 'all') === 'all' ? '内部完成全部步骤，默认只输出最终四视图。' : `当前为单格：${CHARACTER_SHEET_STAGES[data.characterSheetStage]}（保留现有设置）`}</p>}
       <div className="creator-modes">
-        {imageFamily ? <button className="active">{mode === 'characterSheet' ? '角色四视图生成' : mode === 'outfitEdit' ? '无抠图换装' : mode === 'qwenEdit' ? '图生图' : mode === 'identityEdit' ? '母图编辑 V2' : mode === 'image' ? '文生图' : '图片高清'}</button> : (mode === 'swap' ? [['swap', '角色替换']] : mode === 'upscale' ? [['upscale', '视频高清二采']] : [['reference', '全能参考'], ['frames', '首尾帧'], ...(mode === 'text' ? [['text', '文生视频']] : [])]).map(([value, label]) => <button key={value} className={mode === value ? 'active' : ''} disabled={running} onClick={() => switchMode(value)}>{label}</button>)}
+        {imageFamily ? <button className="active">{mode === 'characterSheet' ? '角色四视图生成' : mode === 'outfitEdit' ? '无抠图换装' : mode === 'qwenEdit' ? '图生图' : mode === 'identityEdit' ? '母图编辑 V2' : mode === 'image' ? '文生图' : '图片高清'}</button> : (mode === 'swap' ? [['swap', '角色替换']] : mode === 'upscale' ? [['upscale', '视频高清二采']] : [['reference', '全能参考'], ['frames', '首尾帧'], ...(mode === 'text' || nativeVideoReady ? [['text', '文生视频']] : [])]).map(([value, label]) => <button key={value} className={mode === value ? 'active' : ''} disabled={running} onClick={() => switchMode(value)}>{label}</button>)}
         <span className="local-model"><i />{mode === 'characterSheet' ? 'Qwen 2.1 标准版 · 无高清' : mode === 'outfitEdit' ? `${models.outfitModelLabel} · ${models.outfitHdLabel}` : mode === 'qwenEdit' ? models.qwenModelLabel : mode === 'identityEdit' ? 'Identity Edit V2' : mode === 'image' ? (h3Image ? 'H3-Image · 6 步' : isFlux3 ? 'FLUX 3 Klein · 16 步' : isMoss ? 'MOSS · Spectrum 加速' : 'Krea2 Turbo') : mode === 'imageUpscale' ? models.upscaleModelLabel : mode === 'upscale' ? '高清二采' : 'MiniMax H3'}</span>
       </div>
       {['swap', 'upscale'].includes(mode) && <div className="reference-strip swap-strip">
@@ -546,7 +550,7 @@ function BuiltinGeneratorNode({ id, data, selected }) {
           {mode === 'swap' && <span className="param-pill active" title="SAM3.1 遮罩直接作用于源视频 latent，而非生成后回填"><Crosshair size={12} />潜空间保护</span>}
         </div>
         <button className="node-share-button nodrag" disabled={running} aria-label="上传此节点" title="上传此节点到节点库" onClick={() => openNodeShare(id)}><Upload size={14} /></button>
-        {running ? <button className="send-button cancel" onClick={() => cancelNode(id)} title="取消生成"><Square size={15} fill="currentColor" /></button> : <button className="send-button node-generate" onClick={() => generateNode(id)} disabled={!serverOnline} title={mode === 'imageUpscale' ? '本地高清放大' : '本地生成'} aria-label={mode === 'characterSheet' ? ((data.characterSheetStage || 'all') === 'all' ? '生成四视图' : '生成当前单格') : '本地生成'}>{mode === 'characterSheet' ? ((data.characterSheetStage || 'all') === 'all' ? '生成四视图' : '生成当前单格') : <ArrowUp size={17} />}</button>}
+        {running ? <button className="send-button cancel" onClick={() => cancelNode(id)} title="取消生成"><Square size={15} fill="currentColor" /></button> : <button className="send-button node-generate" onClick={() => generateNode(id)} disabled={!serverOnline && !(nativeVideoReady && mode === 'text') && !(nativeQwen?.ready && isNativeQwenNode(data))} title={mode === 'text' && nativeVideoReason ? nativeVideoReason : nativeQwen && isNativeQwenNode(data) && !nativeQwen.ready ? '独立 Qwen 尚未就绪：' + nativeQwen.missing.join('、') : mode === 'imageUpscale' ? '本地高清放大' : '本地生成'} aria-label={mode === 'characterSheet' ? ((data.characterSheetStage || 'all') === 'all' ? '生成四视图' : '生成当前单格') : '本地生成'}>{mode === 'characterSheet' ? ((data.characterSheetStage || 'all') === 'all' ? '生成四视图' : '生成当前单格') : <ArrowUp size={17} />}</button>}
       </div>
       {['image', 'qwenEdit'].includes(mode) && (data.modelPickNote || (data.resultUrl && data.status === 'done')) && <div className="image-model-foot nodrag">
         {data.modelPickNote ? <p className="model-pick-note">{data.modelPickNote}</p> : null}
@@ -1135,7 +1139,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       const resultPosition = findFreePosition(nodesRef.current, { x: (source?.position.x || 0) + 540, y: (source?.position.y || 0) + resultIndex * 340 }, 'media');
       const mediaNode = {
         id: uid(resultKind), type: 'media', position: resultPosition,
-        data: { ...result, kind: resultKind, output: true, title: `${source?.data.title || title}${['outfitEdit', 'qwenEdit', 'imageUpscale'].includes(source?.data.mode) ? ` · ${source.data.mode === 'outfitEdit' ? `${resultModels.outfitModelLabel} · ${resultModels.outfitHdLabel}` : source.data.mode === 'qwenEdit' ? resultModels.qwenModelLabel : resultModels.upscaleModelLabel}` : ''} · 成品 ${resultIndex + 1}`, name: result.filename, prompt: source?.data.prompt, sourcePromptId: promptId, sourceQueueJobId: source?.data.queueJobId || null, sourceGeneratorId: id },
+        data: { ...result, kind: resultKind, output: true, title: `${source?.data.title || title}${['outfitEdit', 'qwenEdit', 'imageUpscale'].includes(source?.data.mode) ? ` · ${source.data.mode === 'outfitEdit' ? `${resultModels.outfitModelLabel} · ${resultModels.outfitHdLabel}` : source.data.mode === 'qwenEdit' ? resultModels.qwenModelLabel : resultModels.upscaleModelLabel}` : ''} · 成品 ${resultIndex + 1}`, name: result.filename, prompt: result.videoReceipt?.recipe?.prompt ?? result.prompt ?? source?.data.prompt, sourcePromptId: promptId, sourceQueueJobId: result.sourceQueueJobId || result.videoReceipt?.owner?.jobId || source?.data.queueJobId || null, sourceGeneratorId: id },
       };
       const registerTake = async () => {
           const current = { ...projectRef.current, revision: revisionRef.current };
@@ -1144,7 +1148,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           const existing = shot?.takes?.find((take) => take.recipe?.outputIdentity === outputIdentity);
           if (!existing) {
             const takeResult = await createTake(current, source.data.shotId, {
-              asset: comfyExternalAsset(result),
+              asset: result.videoReceipt ? result.assetPath : comfyExternalAsset(result),
               recipe: { output: result, outputIdentity, promptId, jobId: source.data.queueJobId, attempt, mode: source.data.mode, seed: source.data.seed, prompt: source.data.prompt,
                 ratio: source.data.ratio, resolution: source.data.resolution, duration: source.data.duration, turbo: source.data.turbo },
             });
@@ -1163,6 +1167,8 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
         ...node,
         data: {
           ...node.data, ...patch, promptId,
+          ...(result.videoReceipt ? { queueJobId: result.videoReceipt.owner.jobId } : {}),
+          ...(result.nativeReceiptId ? { queueJobId: result.sourceQueueJobId, nativeQwenUnconfirmed: false } : {}),
           runs: [{ promptId, status: 'done', stage: patch.takePending ? patch.stage : `${title}已输出`, time: new Date().toLocaleString('zh-CN') }, ...(node.data.runs || [])].slice(0, 12),
         },
       } : node).concat(pinMedia ? [mediaNode] : []));
@@ -1239,6 +1245,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   }, [syncQueueJob, setNodes]);
 
   useEffect(() => {
+    if (!server.backendOnline || server.unifiedNative) return undefined;
     const pending = nodesRef.current.filter((node) => node.type === 'generator' && isActiveTaskStatus(node.data?.status) && node.data?.promptId && !node.data?.queueJobId);
     if (!pending.length) return undefined;
     const pendingIds = new Map(pending.map((node) => [node.id, node.data.promptId]));
@@ -1255,7 +1262,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       if (!stopped && patches.length) setNodes((items) => patchNodes(items, patches.filter((item) => items.find((node) => node.id === item.id)?.data?.promptId === pendingIds.get(item.id))));
     })();
     return () => { stopped = true; };
-  }, [project.id, setNodes]);
+  }, [project.id, setNodes, server.backendOnline, server.unifiedNative]);
 
   useEffect(() => {
     const watch = new Map();
@@ -1301,6 +1308,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   }, [project.id, setNodes]);
 
   useEffect(() => {
+    if (!server.backendOnline || server.unifiedNative) return undefined;
     const socket = openProgressSocket(clientId, {
       onProgress(data) {
         const patch = promptProgressPatch(data);
@@ -1328,9 +1336,10 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       },
     });
     return () => socket.close();
-  }, [clientId, completeGeneration, updateNode, connectionEpoch]);
+  }, [clientId, completeGeneration, updateNode, connectionEpoch, server.backendOnline, server.unifiedNative]);
 
   useEffect(() => {
+    if (!server.backendOnline || server.unifiedNative) return undefined;
     let checking = false;
     const reconcileFinishedJobs = async () => {
       if (checking) return;
@@ -1352,7 +1361,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     reconcileFinishedJobs();
     const interval = setInterval(reconcileFinishedJobs, 2000);
     return () => clearInterval(interval);
-  }, [completeGeneration, updateNode]);
+  }, [completeGeneration, updateNode, server.backendOnline, server.unifiedNative]);
 
   const clearMemory = useCallback(async () => {
     if (memoryCleanup === 'busy') return;
@@ -1370,13 +1379,18 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   }, [checkServer, memoryCleanup]);
 
   const refreshLibrary = useCallback(async () => {
+    if (server.unifiedNative) {
+      setHistoryItems(nodesRef.current.filter(n => n.type === 'media' && n.data.videoReceipt)
+        .map(n => ({ ...n.data, promptId: n.data.sourcePromptId })).reverse());
+      return;
+    }
     try {
       const history = await getHistory(100);
       const items = [];
       for (const [promptId, entry] of Object.entries(history || {})) for (const file of extractVideos(entry)) if (file.filename?.includes('H3_Workbench')) items.push({ ...file, promptId, title: file.filename });
       setHistoryItems(items.reverse());
     } catch { setHistoryItems([]); }
-  }, []);
+  }, [server.unifiedNative]);
   useEffect(() => { if (libraryOpen) refreshLibrary(); }, [libraryOpen, refreshLibrary]);
 
   const artRunRef = useRef(null);
@@ -1612,6 +1626,81 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       }
       node = nodesRef.current.find((item) => item.id === id);
     }
+    if (!server.backendOnline || (!server.online && !server.unifiedNative)) {
+      updateNode(id, { status: 'error', stage: '未提交', error: server.label || '等待生成执行器连接。' });
+      return;
+    }
+    if (server.unifiedNative && node.data.mode === 'qwenEdit') {
+      const refs = getReferences(id);
+      const previous = node.data;
+      let intent = null;
+      let sent = false;
+      try {
+        if (!server.nativeQwen) throw new Error('当前生成执行器未连接，请检查本机状态。');
+        const prepared = prepareNativeQwen({
+          data: previous, refs, mask: getQwenMask(id), projectId: project.id,
+          requestId: crypto.randomUUID().replaceAll('-', ''),
+        });
+        if (!server.nativeQwen.ready) throw new Error('独立 Qwen 缺少配置或文件大小不符：' + server.nativeQwen.missing.join('、'));
+        intent = prepared.marker;
+        flushSync(() => updateNode(id, { nativeQwenRun: intent, nativeQwenUnconfirmed: true,
+          status: 'uploading', stage: '正在保存独立 Qwen 配方', error: null }));
+        await persistProject();
+        assertCurrent();
+        sent = true;
+        const job = await enqueueGeneration({ workflow: prepared.workflow, projectId: project.id, nodeId: id,
+          clientId, executor: 'native-h3-image', requestId: intent.id });
+        if (!generationAttemptsRef.current.isCurrent(id, attempt)) {
+          await cancelGeneration({ queueJobId: job.id });
+          return { ok: false, error: '提交已取消。' };
+        }
+        const current = nodesRef.current.find(item => item.id === id);
+        if (current?.data.queueJobId !== job.id) {
+          flushSync(() => updateNode(id, { queueJobId: job.id, promptId: job.executionId || null,
+            nativeQwenUnconfirmed: false, status: 'queued', stage: job.stage, progress: 0,
+            runs: [{ jobId: job.id, status: job.status, stage: job.stage, time: new Date().toLocaleString('zh-CN') }, ...(previous.runs || [])].slice(0, 12) }));
+        }
+        return { ok: true, jobId: job.id };
+      } catch (error) {
+        if (generationAttemptsRef.current.isCurrent(id, attempt) && error.code !== 'GENERATION_CANCELLED') {
+          const current = nodesRef.current.find(item => item.id === id)?.data;
+          if (sent && current?.queueJobId && current.queueJobId !== previous.queueJobId && !current.nativeQwenUnconfirmed) {
+            return { ok: true, jobId: current.queueJobId };
+          }
+          const uncertain = sent && (!error.status || error.status >= 500);
+          const restore = intent && !uncertain ? {
+            nativeQwenRun: previous.nativeQwenRun, nativeQwenUnconfirmed: previous.nativeQwenUnconfirmed,
+            queueJobId: previous.queueJobId, promptId: previous.promptId,
+          } : {};
+          flushSync(() => updateNode(id, { ...restore,
+            status: previous.resultUrl ? previous.status : 'error',
+            stage: previous.resultUrl ? previous.stage : uncertain ? '提交未确认' : '提交失败',
+            error: error.message,
+          }));
+        }
+        return { ok: false, error: error.message };
+      }
+    }
+    if (server.unifiedNative) {
+      try {
+        const job = await submitNativeVideo({ server, node, edges: edgesRef.current, projectId: project.id, clientId, assertCurrent,
+          saveIntent: async patch => {
+            flushSync(() => updateNode(id, patch));
+            await persistProject();
+          } });
+        if (!generationAttemptsRef.current.isCurrent(id, attempt)) {
+          await cancelGeneration({ queueJobId: job.id });
+          return;
+        }
+        // A very fast worker can report its terminal event before this response.
+        const current = nodesRef.current.find(n => n.id === id)?.data;
+        if (current?.queueJobId !== job.id) updateNode(id, { queueJobId: job.id, status: 'queued', stage: job.stage });
+        return job;
+      } catch (error) {
+        if (generationAttemptsRef.current.isCurrent(id, attempt)) updateNode(id, { status: 'error', stage: '提交失败', error: error.message });
+        return;
+      }
+    }
     const refs = getReferences(id);
     if (node.data.mode === 'qwenEdit') {
       try { validateQwenReferences(refs); compileQwenPrompt(node.data.prompt, refs); validateCanvasMask(node, nodesRef.current, edgesRef.current); }
@@ -1649,7 +1738,9 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
         node = { ...node, data: { ...node.data, ...decision.patch } };
       }
     }
-    updateNode(id, { status: 'uploading', stage: '正在准备素材', progress: 0, error: null, promptId: null, queueJobId: null });
+    updateNode(id, { status: 'uploading', stage: '正在准备素材', progress: 0, error: null, promptId: null, queueJobId: null,
+      ...(node.data.nativeVideoRequestId ? { nativeVideoRequestId: null } : {}),
+      ...(node.data.nativeQwenRun ? { nativeQwenRun: null, nativeQwenUnconfirmed: false } : {}) });
     try {
       if (node.data.mode === 'image' && node.data.imageModel === 'moss') {
         updateNode(id, { stage: '正在检查 MOSS 模型依赖' });
@@ -1742,7 +1833,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     } catch (error) {
       if (generationAttemptsRef.current.isCurrent(id, attempt) && error.code !== 'GENERATION_CANCELLED') updateNode(id, { status: 'error', error: error.message, stage: '提交失败' });
     }
-  }, [clientId, getReferences, getQwenMask, project.id, project.readOnly, updateNode, runImageProcess]);
+  }, [clientId, getReferences, getQwenMask, project.id, project.readOnly, updateNode, runImageProcess, server, persistProject]);
 
   const cancelNode = useCallback(async (id) => {
     if (nodesRef.current.find(node => node.id === id)?.type === 'videoLocalRepair') return videoRepairRunnerRef.current.cancel(id);
@@ -1752,12 +1843,35 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     if (localImageJobsRef.current.has(id)) { localImageJobsRef.current.get(id).abort(); return; }
     const cancelledAttempt = generationAttemptsRef.current.cancel(id);
     try {
-      await cancelGeneration(node?.data);
+      let target = node?.data;
+      if (target?.nativeQwenUnconfirmed && target.nativeQwenRun) {
+        const pending = target.nativeQwenRun;
+        const jobs = (await getQueueSnapshot()).jobs;
+        const original = jobs.find(j => j.projectId === project.id && j.nodeId === id && j.requestId === pending.id);
+        if (original) {
+          target = { ...target, queueJobId: original.id };
+          flushSync(() => updateNode(id, { queueJobId: original.id, nativeQwenUnconfirmed: false }));
+        } else {
+          flushSync(() => updateNode(id, { nativeQwenRun: null, nativeQwenUnconfirmed: false }));
+          await persistProject();
+          // An admission already past preflight may have completed during the save.
+          const after = (await getQueueSnapshot()).jobs.find(j => j.projectId === project.id && j.nodeId === id && j.requestId === pending.id);
+          if (after) {
+            target = { ...target, queueJobId: after.id };
+            flushSync(() => updateNode(id, { nativeQwenRun: pending, queueJobId: after.id }));
+          }
+        }
+      }
+      const cancelled = await cancelGeneration(target);
+      if ((target?.nativeVideoRequestId || target?.nativeQwenRun) && target.queueJobId && cancelled?.status !== 'cancelled') {
+        if (cancelled?.status === 'running') updateNode(id, { stage: cancelled.stage });
+        return;
+      }
       if (generationAttemptsRef.current.isCurrent(id, cancelledAttempt)) updateNode(id, { status: 'cancelled', stage: '已取消', progress: 0, queueJobId: null, promptId: null });
     } catch (error) {
       if (generationAttemptsRef.current.isCurrent(id, cancelledAttempt)) updateNode(id, { status: 'error', error: error.message });
     }
-  }, [updateNode]);
+  }, [updateNode, persistProject, project.id]);
 
   const applyHistory = useCallback((direction) => {
     if (project.readOnly || switchingRef.current || interactionRef.current || nodesRef.current.some((node) => node.dragging || node.resizing)) return false;
@@ -2283,7 +2397,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     const node = nodesRef.current.find((item) => item.id === nodeElement?.dataset.id);
     if (node) {
       setAddMenu(null);
-      const inspectable = canInspectNode(node);
+      const inspectable = !standalonePreview && canInspectNode(node);
       setNodeMenu({
         x: Math.max(8, Math.min(event.clientX, window.innerWidth - 238)),
         y: Math.max(8, Math.min(event.clientY, window.innerHeight - (inspectable ? 200 : 135))),
@@ -2347,7 +2461,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     const next = nodesRef.current.map(n => n.id === id ? { ...n, data: { ...n.data, ...patch } } : n);
     nodesRef.current = next; setNodes(next);
   };
-  const native3d = useNative3D({ projectId: project.id, readOnly: project.readOnly, switchingRef, nodesRef, edgesRef, updateNode: nativePatch, chooseMedia, saveNativeFile, persistProject, setNodes, setEdges, focusNode,
+  const native3d = useNative3D({ projectId: project.id, unifiedNative: server.unifiedNative || standalonePreview, readOnly: project.readOnly, switchingRef, nodesRef, edgesRef, updateNode: nativePatch, chooseMedia, saveNativeFile, persistProject, setNodes, setEdges, focusNode,
     recordHistory: (nextNodes,nextEdges) => historyRef.current.observe(nextNodes,nextEdges) });
   nativeRunRef.current = native3d;
   const artDirector = useArtDirector({ project, projectRef, switchingRef, nodes, edges, nodesRef, edgesRef, setNodes, setEdges, updateNode, addNode, chooseMedia, saveCanvasAsset, persistProject, localImageJobsRef, setLocalImageJobsVersion, mediaWritesRef, assetUrl, findFreePosition, uid, onConnect });
@@ -2498,7 +2612,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     await persistPaintProject();
     return id;
   }, [addNode, persistPaintProject, saveCanvasAsset]);
-  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
+  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, nativeVideoReady: supportsNativeVideo(server), nativeVideoReason: nativeVideoUnavailableReason(server), nativeQwen: server.nativeQwen, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
   const inspectNode = useCallback((nodeId, stage) => new Promise((resolve, reject) => {
     const node = nodesRef.current.find((item) => item.id === nodeId);
     if (!node) { reject(new Error('找不到要查看的节点。')); return; }
@@ -2651,7 +2765,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
             <button className={handoffOpen ? 'active' : ''} disabled={project.readOnly} onClick={() => setHandoffOpen(true)} title="保存目标、验收结论并切换 Agent"><Link2 size={15} /><span>接力{project.settings?.handoff?.status === 'paused' ? ' · 已暂停' : ''}</span></button>
             <button className={`server-status ${connectionPresentation.connected ? 'online' : ''}`} onClick={onStatusClick} title={server.label} aria-busy={starting}><i />{connectionPresentation.text}</button>
             <button onClick={async () => { if (!switchingRef.current && !hasActiveTask()) { try { await persistProject(); onSimpleMode(); } catch { /* Keep the unsaved canvas open. */ } } }} title="切换简易模式"><MousePointer2 size={15} /></button>
-            <button onClick={() => window.open('http://127.0.0.1:8188','_blank')} title="打开 ComfyUI 高级节点"><MoreHorizontal size={17} /></button>
+            {!standalonePreview && !server.unifiedNative && <button onClick={() => window.open('http://127.0.0.1:8188','_blank')} title="打开 ComfyUI 高级节点"><MoreHorizontal size={17} /></button>}
           </div>
         </div>
       </header>
@@ -2752,26 +2866,36 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
         {addMenu && <div className="add-node-menu" role="menu" aria-label="添加节点" style={{ left: addMenu.x, top: addMenu.y }} onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }} onDoubleClick={(e) => e.stopPropagation()}>
           <div className="add-menu-title">添加节点 · 右键画布 <button onClick={() => setAddMenu(null)} aria-label="关闭添加节点菜单"><X size={13} /></button></div>
           <div className="add-menu-title">3D 资产加工</div>
+          {native3d.unifiedNative ? (() => {
+            const [type, settings] = NATIVE3D_PRESETS.model_image_to_3d_mv;
+            const pixal = native3d.capabilities?.operations?.image_to_3d;
+            return <>
+              <button disabled={pixal?.ready !== true} onClick={() => addNode(type, settings, addMenu.flow)}><i><Layers3 size={17} /></i><span>{settings.title}<small>实验 · 原生 GPU</small></span><Plus size={13} /></button>
+              {pixal?.ready !== true && <small role="status">{pixal?.reason || native3d.capabilityError || '正在检查 Pixal3D 本地依赖'}</small>}
+              <button onClick={() => addNode(...NATIVE3D_PRESETS.model_asset, addMenu.flow)}><i><Layers3 size={17} /></i><span>导入 GLB</span><Plus size={13} /></button>
+            </>;
+          })() : <>
           <small role="status">{native3d.capabilities?.operations?.source_lod?.ready ? 'Native3D LOD · 就绪' :
             ['Native3D LOD · 未就绪', native3d.capabilities?.operations?.source_lod?.reason || native3d.capabilityError,
               '配置入口：H3_NATIVE3D_PYTHON 或运行目录 native3d-config.json'].filter(Boolean).join(' · ')}</small>
           <button onClick={checkPixalReadiness}><span>检查 Pixal3D 图生 3D 依赖</span></button>
           {pixalReadiness && <small role="status">{pixalReadiness}</small>}
           <a href="https://docs.comfy.org/tutorials/3d/pixal3d" target="_blank" rel="noreferrer">Pixal3D 节点与权重配置</a>
-          {Object.entries(NATIVE3D_PRESETS).filter(([key]) => key !== "model_lod_legacy").map(([key, [type, settings]]) => <button key={key} onClick={() => addNode(type, settings, addMenu.flow)}><i><Layers3 size={17} /></i><span>{settings.title}</span><Plus size={13} /></button>)}
+          {Object.entries(NATIVE3D_PRESETS).filter(([key]) => !['model_lod_legacy','model_image_to_3d_mv'].includes(key)).map(([key, [type, settings]]) => <button key={key} onClick={() => addNode(type, settings, addMenu.flow)}><i><Layers3 size={17} /></i><span>{settings.title}</span><Plus size={13} /></button>)}
+          </>}
           <div className="add-menu-title">游戏美术 / 精灵图</div>
-          <button onClick={() => addNode(...NODE_PRESETS.sprite_atlas, addMenu.flow)}><i><Grid2X2 size={17} /></i><span>3D 角色转多方向图集<small>Blender CPU · 颜色 + 相机空间法线 + JSON</small></span><Plus size={13} /></button>
+          {!standalonePreview && <button onClick={() => addNode(...NODE_PRESETS.sprite_atlas, addMenu.flow)}><i><Grid2X2 size={17} /></i><span>3D 角色转多方向图集<small>Blender CPU · 颜色 + 相机空间法线 + JSON</small></span><Plus size={13} /></button>}
           <div className="add-menu-title">本地模型节点</div>
-          <button onClick={() => addNode('generator', {}, addMenu.flow)}><i><WandSparkles size={17} /></i><span>视频生成<small>MiniMax H3 · Community License · 地域限制：欧盟/英国/韩国/美国</small></span><Plus size={13} /></button>
-          <button onClick={() => addNode('generator', { mode: 'image', title: '文生图' }, addMenu.flow)}><i><ImageIcon size={17} /></i><span>文生图<small>Krea2：Community + 作者许可待核实 · MOSS：Apache-2.0</small></span><Plus size={13} /></button>
-          <button onClick={() => addNode('generator', { mode: 'image', title: 'H3-Image · 文生图', imageModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP', ratio: '1:1' }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>H3-Image 文生图<small>H3-Image Community License · 地域限制：欧盟/英国/韩国/美国</small></span><Plus size={13} /></button>
-          <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: 'H3-Image · 多图编辑', qwenModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP' }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>H3-Image 多图编辑<small>H3-Image Community License · 含地域限制 · 图1决定比例</small></span><Plus size={13} /></button>
-          <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: '图生图', randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>图生图<small>Qwen Research License · 多图参考 · 标准 / Turbo</small></span><Plus size={13} /></button>
-          <button onClick={() => addNode('generator', { mode: 'imageUpscale', title: '图片高清', imageScale: 1.5, randomSeed: false }, addMenu.flow)}><i><Maximize2 size={17} /></i><span>图片高清<small>SeedVR2 · Apache-2.0 · 3B / 7B</small></span><Plus size={13} /></button>
-          <button onClick={() => addNode('generator', { mode: 'upscale', title: '视频高清二采', resolution: '720P', randomSeed: false }, addMenu.flow)}><i><Sparkles size={17} /></i><span>视频高清二采<small>H3 Community License + 放大器 Apache-2.0 · 含地域限制</small></span><Plus size={13} /></button>
+          <button onClick={() => addNode('generator', (standalonePreview || server.unifiedNative) ? { mode: 'text', resolution: '480P', ratio: '16:9', duration: 5, turbo: true } : {}, addMenu.flow)}><i><WandSparkles size={17} /></i><span>视频生成<small>MiniMax H3 · Community License · 地域限制：欧盟/英国/韩国/美国</small></span><Plus size={13} /></button>
+          {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'image', title: '文生图' }, addMenu.flow)}><i><ImageIcon size={17} /></i><span>文生图<small>Krea2：Community + 作者许可待核实 · MOSS：Apache-2.0</small></span><Plus size={13} /></button>}
+          {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'image', title: 'H3-Image · 文生图', imageModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP', ratio: '1:1' }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>H3-Image 文生图<small>H3-Image Community License · 地域限制：欧盟/英国/韩国/美国</small></span><Plus size={13} /></button>}
+          {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: 'H3-Image · 多图编辑', qwenModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP' }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>H3-Image 多图编辑<small>H3-Image Community License · 含地域限制 · 图1决定比例</small></span><Plus size={13} /></button>}
+          <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: '图生图', randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>{standalonePreview ? 'Qwen Standard 图生图' : '图生图'}<small>{standalonePreview ? '40 步 · 多图参考 · 模型自备' : 'Qwen Research License · 多图参考 · 标准 / Turbo'}</small></span><Plus size={13} /></button>
+          {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'imageUpscale', title: '图片高清', imageScale: 1.5, randomSeed: false }, addMenu.flow)}><i><Maximize2 size={17} /></i><span>图片高清<small>SeedVR2 · Apache-2.0 · 3B / 7B</small></span><Plus size={13} /></button>}
+          {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'upscale', title: '视频高清二采', resolution: '720P', randomSeed: false }, addMenu.flow)}><i><Sparkles size={17} /></i><span>视频高清二采<small>H3 Community License + 放大器 Apache-2.0 · 含地域限制</small></span><Plus size={13} /></button>}
           <div className="add-menu-title">本地图片工具与素材</div>
-          <button onClick={() => addNode(...NODE_PRESETS.local_mask, addMenu.flow)}><i><Crosshair size={17} /></i><span>局部遮罩修改<small>绘制修改范围 · 连接图生图遮罩输入</small></span><Plus size={13} /></button>
-          <button disabled={project.readOnly} onClick={() => pureRefFileRef.current?.click()}><i><Upload size={17} /></i><span>导入 PureRef 图片<small>.pur 内嵌图片 → 普通图片节点 · 网格排列</small></span><Plus size={13} /></button>
+          {!standalonePreview && <button onClick={() => addNode(...NODE_PRESETS.local_mask, addMenu.flow)}><i><Crosshair size={17} /></i><span>局部遮罩修改<small>绘制修改范围 · 连接图生图遮罩输入</small></span><Plus size={13} /></button>}
+          {!standalonePreview && <button disabled={project.readOnly} onClick={() => pureRefFileRef.current?.click()}><i><Upload size={17} /></i><span>导入 PureRef 图片<small>.pur 内嵌图片 → 普通图片节点 · 网格排列</small></span><Plus size={13} /></button>}
           <button onClick={() => addNode('paint', { title: '绘画节点' }, addMenu.flow)}><i><Brush size={17} /></i><span>绘画节点<small>纸张 · 12 层 · 透明层 / 成图 / 遮罩</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('imageProcess', { mode: 'colorAdjust', title: '颜色调整' }, addMenu.flow)}><i><Settings2 size={17} /></i><span>图片调色<small>曲线 · 波峰色阶 · 曝光 · HSL · 色彩平衡等</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('imageProcess', { mode: 'imageBlend', title: '图像混合' }, addMenu.flow)}><i><Layers3 size={17} /></i><span>图像混合<small>底图 + 叠加图 · 14 种混合模式 · 可选遮罩</small></span><Plus size={13} /></button>

@@ -994,7 +994,17 @@ class Native3DJobs:
                 config = json.loads((directory / 'runtime.json').read_text(encoding='utf-8'))
                 command = [config['pythonExecutable'], '-u', str(self.engine_path), '--request', str(directory / 'request.json'), '--output', str(output)]
                 log = (directory / 'worker.log').open('w', encoding='utf-8')
-                self.process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log, text=True, encoding='utf-8', errors='replace', cwd=directory, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                environment = None
+                grant = getattr(self, 'unified_grant', None)
+                if grant:
+                    offline = {**os.environ, 'REFMUSE_PIXAL_UNIFIED': '1', 'HF_HUB_OFFLINE': '1',
+                               'TRANSFORMERS_OFFLINE': '1', 'HF_HUB_DISABLE_TELEMETRY': '1',
+                               'PYTHONDONTWRITEBYTECODE': '1'}
+                    for key in ('PYTHONPATH', 'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HF_HUB_CACHE',
+                                'HUGGINGFACE_HUB_CACHE', 'HF_MODULES_CACHE', 'TRANSFORMERS_CACHE'):
+                        offline.pop(key, None)
+                    environment = grant.worker_environment(offline)
+                self.process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=log, text=True, encoding='utf-8', errors='replace', cwd=directory, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 self.active = job['id']
                 timeout = max(1, min(3600, int(config.get('timeoutSeconds', 900))))
                 timer = threading.Timer(timeout, self._timeout, args=(job['id'],))

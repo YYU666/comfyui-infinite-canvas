@@ -31,6 +31,9 @@ class QueueAPI:
         return payload
 
     def handle_get(self, handler, path):
+        if path == "/api/queue/gpu" and hasattr(self.manager, "gpu_allocation"):
+            handler.send_json(200, self.manager.gpu_allocation())
+            return True
         if path == "/api/queue/inspect":
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)

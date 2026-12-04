@@ -118,14 +118,15 @@
 .paint-lan { display: grid; gap: 8px; padding: 8px; border: 1px solid #34c77b; background: #101b15; }
 .paint-lan svg, .paint-qr svg { width: 168px; height: 168px; background: white; }
 .paint-lan a, .paint-lan b { overflow-wrap: anywhere; font-size: 12px; color: #e6f2ec; }
-.paint-brush-library { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
-.paint-brush-library button.paint-preset { display: grid; align-content: center; gap: 2px; min-width: 0; height: 52px; padding: 3px 8px; text-align: left; }
+.paint-brush-library { display: grid; gap: 6px; min-width: 0; }
+.paint-brush-group { margin: 2px 0 4px; }
+.paint-brush-group h3 { margin: 0 0 5px; font-size: 12px; font-weight: 600; color: var(--paint-text-muted); }
+.paint-brush-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.paint-brush-library button.paint-preset { display: grid; align-content: start; gap: 1px; min-width: 0; min-height: 59px; padding: 3px 6px 5px; text-align: left; }
 .paint-brush-sample { width: 100%; height: 24px; }
-.paint-brush-library span,
-.paint-brush-library [data-testid="paint-import-abr"],
-.paint-brush-library [data-testid="paint-brush-save"],
-.paint-brush-library [data-testid="paint-brush-delete"] { grid-column: 1 / -1; }
-.paint-brush-library span { color: var(--paint-text-muted); font-size: 11px; }
+.paint-brush-library .paint-preset strong { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.paint-brush-library .paint-preset small { font-size: 10px; line-height: 1.25; color: var(--paint-text-muted); overflow-wrap: anywhere; }
+.paint-brush-library [data-testid="paint-brush-active"] { color: var(--paint-text-muted); font-size: 11px; }
 .paint-brush-library button[aria-pressed="true"] { border: 1px solid #34c77b; color: #e6f2ec; background: #101b15; }
 .paint-swatches { display: flex; flex-wrap: wrap; gap: 6px; }
 .paint-swatch, .paint-fg { width: 18px; height: 18px; border: 1px solid #2a312d; padding: 0; }

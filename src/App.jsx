@@ -4,6 +4,7 @@ import CanvasWorkbench from './CanvasWorkbench';
 import ProjectLauncher from './ProjectLauncher';
 import QueueNotificationCenter from './QueueNotificationCenter';
 import UpdateCenter from './UpdateCenter';
+import { standalonePreview } from './standalone-preview.js';
 import { openProject } from './project-store-http';
 import { projectSession } from './project-session';
 
@@ -39,8 +40,8 @@ export default function App() {
     setMode(next);
   };
   const content = restoring ? <div className="neo-app project-loading" role="status"><strong>正在恢复当前项目</strong><p>正在读取已保存的画布…</p></div>
-    : !project ? <>{notice && <div className="launcher-notice error" role="alert">{notice}</div>}<ProjectLauncher onOpen={acceptProject} /></> : mode === 'canvas'
-    ? <CanvasWorkbench initialProject={project} onActiveProjectChange={acceptProject} onLauncher={returnToLauncher} onSimpleMode={() => changeMode('simple')} />
+    : !project ? <>{notice && <div className="launcher-notice error" role="alert">{notice}</div>}<ProjectLauncher onOpen={acceptProject} /></> : standalonePreview || mode === 'canvas'
+    ? <CanvasWorkbench initialProject={project} onActiveProjectChange={acceptProject} onLauncher={returnToLauncher} onSimpleMode={standalonePreview ? undefined : () => changeMode('simple')} />
     : <LegacyWorkbench onCanvasMode={() => changeMode('canvas')} />;
-  return <><QueueNotificationCenter /><UpdateCenter projectOpen={Boolean(project)} />{content}</>;
+  return <><QueueNotificationCenter />{!standalonePreview && <UpdateCenter projectOpen={Boolean(project)} />}{content}</>;
 }

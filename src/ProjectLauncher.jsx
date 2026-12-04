@@ -1,3 +1,4 @@
+import { standalonePreview } from './standalone-preview.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle, ArrowDownToLine, Box, Check, ChevronRight, Clock3, Copy, FilePlus2, Film,
@@ -199,8 +200,8 @@ export default function ProjectLauncher({ onOpen }) {
       <button className="launcher-new" onClick={() => setDialog({ type: 'new', template: 'blank' })}><Plus size={17} />新建项目</button>
       <nav aria-label="项目导航">{SECTIONS.map(([id, label, Icon]) => <button key={id} className={section === id ? 'active' : ''} onClick={() => { setSection(id); setSelectedId(null); }}><Icon size={16} /><span>{label}</span>{id === 'all' && <small>{projects.length}</small>}{id === 'trash' && <small>{trash.length}</small>}</button>)}</nav>
       <div className="launcher-sidebar-bottom">
-        <button onClick={() => setDialog({ type: 'settings' })}><Settings2 size={15} />设置</button>
-        <button onClick={openDoctor}><ShieldCheck size={15} />诊断</button>
+        {!standalonePreview && <button onClick={() => setDialog({ type: 'settings' })}><Settings2 size={15} />设置</button>}
+        {!standalonePreview && <button onClick={openDoctor}><ShieldCheck size={15} />诊断</button>}
         <div className="launcher-local"><i /><span>仅在本机运行<small>Refmuse 本地工作台</small></span></div>
       </div>
     </aside>
@@ -209,7 +210,7 @@ export default function ProjectLauncher({ onOpen }) {
       <header className="launcher-topbar">
         <div><p>项目</p><h1>{SECTIONS.find(([id]) => id === section)?.[1] || '项目模板'}</h1></div>
         <div className="launcher-top-actions">
-          <button onClick={() => setDialog({ type: 'open-path' })}><FolderOpen size={15} />打开文件夹</button>
+          {!standalonePreview && <button onClick={() => setDialog({ type: 'open-path' })}><FolderOpen size={15} />打开文件夹</button>}
           <button onClick={() => fileInput.current?.click()}><ArrowDownToLine size={15} />导入项目</button>
           <input ref={fileInput} hidden type="file" accept=".zip,application/zip" onChange={async (event) => {
             const file = event.target.files?.[0]; event.target.value = '';
@@ -301,7 +302,7 @@ export default function ProjectLauncher({ onOpen }) {
         {dialog.type === 'new' && <>
           <label>项目名称<input autoFocus name="name" required maxLength={80} defaultValue="未命名项目" /></label>
           <label>项目模板<select name="template" defaultValue={dialog.template}>{TEMPLATES.map((template) => <option key={template.id} value={template.id}>{template.name}</option>)}</select></label>
-          <label>保存位置（可选）<input name="directory" placeholder="留空则保存到 文档 / H3 Workbench / 项目名称" /></label>
+          {!standalonePreview && <label>保存位置（可选）<input name="directory" placeholder="留空则保存到默认项目根目录" /></label>}
           <p className="modal-help">自定义位置必须位于默认项目根目录中；同名文件夹不会被覆盖。</p>
         </>}
         {dialog.type === 'rename' && <label>项目名称<input autoFocus name="name" required maxLength={80} defaultValue={dialog.project.name} /></label>}

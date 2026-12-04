@@ -294,6 +294,11 @@ class AgentProtocol:
         document[collection].append(item)
         return item
 
+    def _require_canvas_generation(self):
+        if getattr(self.queue, "requires_canvas_generation", False) is True:
+            raise StoreError("CURRENT_CANVAS_REQUIRED",
+                             "请在当前可写画布用 canvas_generate_node 提交，或用 canvas_wait_for_node 查收。", 409)
+
     def apply(self, project_id, payload):
         op_id = str(payload.get("opId") or "").strip()
         if not op_id or len(op_id) > 120:
@@ -395,6 +400,7 @@ class AgentProtocol:
                 changed.append("handoff")
                 results.append({"op": index, "handoff": handoff})
             elif action == "generate":
+                self._require_canvas_generation()
                 generate.append((index, operation))
             elif action == "cancel":
                 job = self.queue.get(operation.get("job")) if self.queue else None
@@ -450,6 +456,8 @@ class AgentProtocol:
             saved["settings"]["agentOperations"][op_id] = pending
             return self.store.save(project_id, saved, saved["revision"])
 
+        if pending.get("generate"):
+            self._require_canvas_generation()
         for index, operation in pending.get("generate", []):
             target = operation.get("target")
             shot = self._entity(saved, "shots", target) if str(target or "").startswith("s") else None
@@ -575,6 +583,7 @@ class AgentProtocol:
         return created
 
     def wait(self, project_id, job_ids, timeout_ms=600000):
+        self._require_canvas_generation()
         if isinstance(job_ids, str):
             job_ids = [job_ids]
         if not isinstance(job_ids, list) or not job_ids or len(job_ids) > 20:

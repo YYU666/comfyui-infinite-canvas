@@ -53,6 +53,8 @@ from project_store import ProjectStore
 from queue_api import QueueAPI
 from workbench_doctor import WorkbenchDoctor
 from workbench_comfy_lifecycle import ComfyLifecycle
+from unified_native_queue import UnifiedNativeQueue
+from workbench_lifecycle import UNIFIED_MODE, check_health_mode, check_unified_instance
 from workbench_queue import ComfyQueueAdapter, QueueManager
 from hardware_metrics import hardware_metrics
 from workbench_security import session_cookie, valid_content_type, valid_host, valid_origin, valid_token
@@ -81,6 +83,10 @@ from workbench_logging import cleanup_legacy_comfy_logs, configure_application_l
 from workbench_update import UpdateError, WorkbenchUpdateManager, validate_update_request
 
 HERE = Path(__file__).resolve().parent
+if __name__ == "__main__":
+    from standalone_preview import main as start_preview
+    raise SystemExit(start_preview())
+
 DEFAULT_COMFY_ROOT = HERE.parent
 ROOT = Path(os.environ.get("H3_COMFY_ROOT", str(DEFAULT_COMFY_ROOT)))
 COMFY_URL = os.environ.get("H3_COMFY_URL", "http://127.0.0.1:8188").rstrip("/")
@@ -137,10 +143,9 @@ def default_data_dir():
         require_official_isolation()
         return Path(os.environ["H3_WORKBENCH_DATA_DIR"].strip()).expanduser()
     configured = os.environ.get("H3_WORKBENCH_DATA_DIR")
-    legacy = Path("D:/H3_Workbench")
     partitions = [Path(item.mountpoint) for item in psutil.disk_partitions(all=False)
                   if os.name != "nt" or "fixed" in item.opts.lower()]
-    return resolve_data_dir(partitions or [Path(HERE.anchor)], legacy=legacy, configured=configured)
+    return resolve_data_dir(partitions or [Path(HERE.anchor)], configured=configured)
 
 
 DATA_DIR = default_data_dir()
@@ -596,10 +601,11 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
         port = self.server.server_port
+        standalone = getattr(self.server, "standalone_preview", False) is True
         self.send_header("Content-Security-Policy", "; ".join([
             "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
             "img-src 'self' data: blob:", "media-src 'self' data: blob:", "font-src 'self' data:",
-            "frame-src http://127.0.0.1:8188 http://localhost:8188 https://ai-costume-gallery.pages.dev https://ai-pose-gallery.pages.dev https://refmuse.cn https://www.refmuse.cn",
+            "frame-src 'self'" if standalone else "frame-src http://127.0.0.1:8188 http://localhost:8188 https://ai-costume-gallery.pages.dev https://ai-pose-gallery.pages.dev https://refmuse.cn https://www.refmuse.cn",
             f"connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port} wss://127.0.0.1:{port} wss://localhost:{port}",
             "worker-src 'self' blob:", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
         ]))
@@ -635,6 +641,26 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if write and path.startswith("/api/") and not valid_content_type(self.command, path, self.headers):
             self.send_json(415, {"code": "UNSUPPORTED_MEDIA_TYPE", "message": "写接口要求 application/json；素材和项目包使用各自受支持的类型。"})
             return False
+        if getattr(self.server, "standalone_preview", False) is True and path.startswith("/api/"):
+            from standalone_preview import allow_api
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if not allow_api(self.command, path, query):
+                self.send_json(409, {"code": "PREVIEW_UNAVAILABLE", "message": "此入口未在独立测试版开放。"})
+                return False
+        if getattr(self.server, "unified_native", False) is True:
+            if is_comfy_path(path) or path in {"/api/local-comfy/start", "/api/doctor", "/api/doctor/log-bundle"}:
+                self.send_json(409, {"code": "COMFY_DISABLED", "message": "统一独立模式已禁用 ComfyUI。"})
+                return False
+            if path.startswith("/api/native3d/") and not getattr(self.server, "native3d_api", None):
+                self.send_json(409, {"code": "NATIVE3D_API_UNAVAILABLE", "message": "独立 3D 专用接口不可用。"})
+                return False
+            if path == "/api/thumbnails" and "project" not in urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query):
+                self.send_json(409, {"code": "COMFY_DISABLED", "message": "统一独立模式仅支持项目内缩略图。"})
+                return False
+            if (write and path.startswith("/api/extensions/")
+                    and (path == "/api/extensions/share" or path.endswith(("/dependencies", "/prepare", "/models/download")))):
+                self.send_json(409, {"code": "COMFY_DISABLED", "message": "旧工作流的执行和依赖检查需要兼容模式。"})
+                return False
         update_manager = getattr(self.server, "update_manager", None)
         if write and update_manager and update_manager.status()["phase"] == "restarting" and path not in {"/api/updates/apply", "/api/shutdown"}:
             self.send_json(409, {"code": "UPDATE_RESTARTING", "message": "工作台正在安全重启，暂不能修改项目或任务。"})
@@ -673,7 +699,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             return
         if path == "/api/health":
             manager = getattr(self.server, "comfy_lifecycle", None)
-            if manager:
+            if getattr(self.server, "unified_native", False) is True:
+                comfy = {"state": "disabled", "enabled": False, "running": False, "ready": False, "owned": False}
+            elif manager:
                 # A disabled lifecycle must not refresh: refresh probes port 8188.
                 comfy = manager.status(refresh=bool(manager.enabled))
                 sync_comfy_ownership(self.server, comfy)
@@ -686,11 +714,14 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             health = {
                 "ok": True,
                 "version": APP_VERSION,
+                **({"standalonePreview": True} if getattr(self.server, "standalone_preview", False) is True else {}),
                 "port": self.server.server_port,
                 "pid": os.getpid(),
                 "startedAt": self.server.started_at,
                 "uiReady": bool(getattr(self.server, "ui_ready", False)),
                 "uiReadyAt": getattr(self.server, "ui_ready_at", None),
+                **({"runtimeMode": UNIFIED_MODE, "executors": self.server.queue_manager.capabilities()}
+                   if getattr(self.server, "unified_native", False) is True else {}),
                 "native3dOnly": bool(getattr(self.server, "native3d_only", False)),
                 "native3d": {"service": bool(getattr(self.server, "native3d_jobs", None))},
                 "comfy": comfy,
@@ -707,7 +738,10 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
             self.send_json(200, health)
             return
         if path == "/api/settings":
-            self.send_json(200, self.server.settings.public())
+            if getattr(self.server, "standalone_preview", False) is True:
+                self.send_json(200, {"notifications": self.server.settings.data["notifications"], "updates": {"autoCheck": False}})
+            else:
+                self.send_json(200, self.server.settings.public())
             return
         if path in {"/api/updates/check", "/api/updates/status"}:
             manager = getattr(self.server, "update_manager", None)
@@ -838,6 +872,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 self.send_json(500, {"code": "INTERNAL", "message": "诊断暂时无法完成，请查看运行日志。", "details": {}})
             return
         if path == "/api/shutdown":
+            if getattr(self.server, "unified_native", False) is True and not self.server.queue_manager.begin_shutdown():
+                self.send_json(409, {"code": "NATIVE_QUEUE_BUSY", "message": "本地任务尚未结束，请先完成或取消。"})
+                return
             if native3d_busy(self.server):
                 self.send_json(409, {"code":"NATIVE3D_BUSY", "message":"Cancel or finish native3D jobs before shutdown."})
                 return
@@ -1059,6 +1096,10 @@ def apply_server_settings(server):
             server.art_director_api.store = replacement
         if hasattr(server, "native3d_jobs"):
             server.native3d_jobs.store = replacement
+        if getattr(server, "unified_native", False) is True:
+            for driver in server.queue_manager.drivers.values():
+                if getattr(driver, "store", None) is previous:
+                    driver.store = replacement
         server.project_api.domain.store = replacement
         if getattr(server, "agent_api", None):
             server.agent_api.protocol.store = replacement
@@ -1080,6 +1121,50 @@ def configure_logging(debug=False):
     return configure_application_logging(debug)
 
 
+def configure_generation(server, enabled, *, drivers=None, leases=None, device=None, path=None):
+    concurrency = server.settings.data["queue"]["concurrency"]
+    if server.unified_native:
+        from native_h3_video import VideoAdapter, video_configuration
+        drivers = dict(drivers or {})
+        missing = []
+        if VideoAdapter.backend_id not in drivers:
+            locations, missing = video_configuration()
+            if locations and not missing:
+                drivers[VideoAdapter.backend_id] = VideoAdapter(server.project_store, runtime_dir() / "h3-video-jobs", *locations)
+        image_reason = None
+        if "native-h3-image" not in drivers and os.environ.get("REFMUSE_QWEN_IMAGE") == "1":
+            from native_h3_image import configured_native_image
+            candidate = configured_native_image(server.project_store, runtime_dir() / "qwen-image-jobs",
+                                                comfy_enabled=False, native3d_only=False)
+            lacks = candidate.missing()
+            if lacks:
+                image_reason = "独立 Qwen 配置或权重缺失：" + "、".join(lacks)
+            else:
+                drivers[candidate.backend_id] = candidate
+        from native3d_pixal_executor import PixalExecutor, PixalReadback
+        if PixalExecutor.backend_id not in drivers:
+            drivers[PixalExecutor.backend_id] = PixalExecutor(runtime_dir() / "unified-3d-attempts", server.project_store)
+        options = {"device": device} if device is not None else {}
+        server.queue_manager = UnifiedNativeQueue(path=path, drivers=drivers, leases=leases,
+                                                   concurrency=concurrency, **options)
+        pixal = drivers[PixalExecutor.backend_id]
+        if isinstance(pixal, PixalExecutor):
+            server.native3d_api = Native3DAPI(PixalReadback(pixal, server.queue_manager))
+        if image_reason:
+            server.queue_manager.unavailable["native-h3-image"] = image_reason
+        if VideoAdapter.backend_id not in drivers:
+            server.queue_manager.unavailable[VideoAdapter.backend_id] = (
+                "独立 H3 视频缺少 " + "、".join(missing or ["native-h3-video.json"]))
+    else:
+        server.native3d_jobs = Native3DJobs(runtime_dir() / "native3d-jobs", server.project_store)
+        server.native3d_api = Native3DAPI(server.native3d_jobs)
+        adapter = ComfyQueueAdapter(COMFY_URL) if enabled else _ComfyDisabled()
+        server.queue_manager = QueueManager(adapter=adapter, concurrency=concurrency)
+    server.queue_manager.set_concurrency(concurrency)
+    server.queue_api = QueueAPI(server.queue_manager)
+    server.agent_api = AgentAPI(server.project_store, server.queue_manager)
+
+
 def main(argv=None):
     global WEB_URL, ROOT, DATA_DIR, INPUT_DIR, OUTPUT_DIR
     args = list(sys.argv[1:] if argv is None else argv)
@@ -1097,13 +1182,21 @@ def main(argv=None):
     comfy_logger_process = None
     try:
         with startup_guard():
+            unified_native = os.environ.get("H3_WORKBENCH_MODE") == UNIFIED_MODE
+            if os.environ.get("REFMUSE_STANDALONE_PREVIEW") == "1" and not unified_native:
+                raise RuntimeError("独立测试版必须由 standalone_preview.py 启动。")
+            if unified_native and os.environ.get("H3_WORKBENCH_NATIVE3D_ONLY") == "1":
+                raise ValueError("统一独立和仅 3D 模式互斥。")
             instance = read_instance()
+            if instance:
+                check_unified_instance(instance, unified_native)
             if instance:
                 health = probe_health(instance)
                 if health:
+                    check_health_mode(health, unified_native)
                     url = f"http://127.0.0.1:{health['port']}/"
                     LOGGER.info("工作台已在运行：%s", url)
-                    if comfy_autostart_enabled() and os.environ.get("H3_WORKBENCH_NATIVE3D_ONLY") != "1":
+                    if not unified_native and comfy_autostart_enabled() and os.environ.get("H3_WORKBENCH_NATIVE3D_ONLY") != "1":
                         request_comfy_start(instance, health)
                     if not os.environ.get("H3_WORKBENCH_NO_BROWSER"):
                         webbrowser.open(url)
@@ -1111,7 +1204,8 @@ def main(argv=None):
                 if instance_process_alive(instance):
                     raise RuntimeError("已有画布进程仍在运行，但健康检查未响应。请稍后重试或查看日志；未启动第二个服务。")
 
-            cleanup_legacy_comfy_logs(log_dir)
+            if not unified_native:
+                cleanup_legacy_comfy_logs(log_dir)
             dist_dir = Path(os.environ.get("H3_WORKBENCH_DIST_DIR", HERE / "dist")).resolve()
             if not (dist_dir / "index.html").is_file():
                 raise RuntimeError("画布尚未构建。请先运行 install.bat，或在本目录执行 npm ci && npm run build。")
@@ -1124,68 +1218,68 @@ def main(argv=None):
             atomic_write_json(runtime_dir() / "workbench-port.json", {"port": server.server_port})
             server.token = secrets.token_urlsafe(32)
             server.started_at = utc_now()
+            server.standalone_preview = os.environ.get("REFMUSE_STANDALONE_PREVIEW") == "1"
+            server.unified_native = unified_native
             server.native3d_only = os.environ.get("H3_WORKBENCH_NATIVE3D_ONLY") == "1"
             server.comfy_owned = False
             server.comfy_process = None
             server.comfy_url = COMFY_URL
             server.settings = WorkbenchSettings(comfy_root=ROOT)
-            server.settings.load()
+            if not server.standalone_preview:
+                server.settings.load()
             ROOT = Path(server.settings.data["comfyRoot"]).resolve()
-            enabled, allow_start = comfy_launch_switches(ROOT)
+            enabled, allow_start = (False, False) if unified_native else comfy_launch_switches(ROOT)
             logging.getLogger().setLevel(server.settings.data["logLevel"])
             server.project_store = ProjectStore(server.settings.data["projectsRoot"], defaults=server.settings.data["defaults"])
             server.project_api = ProjectAPI(server.project_store)
-            server.video_rhythm_api = VideoRhythmAPI(VideoRhythmJobs(runtime_dir() / "video-rhythm-jobs", server.project_store))
-            server.video_chroma_api = VideoChromaAPI(VideoChromaJobs(runtime_dir() / "video-chroma-jobs", server.project_store))
-            server.video_repair_api = VideoRepairAPI(VideoRepairJobs(runtime_dir() / "video-repair-jobs", server.project_store))
-            server.video_plate_api = VideoPlateAPI(VideoPlateJobs(runtime_dir() / "video-plate-jobs", server.project_store))
-            server.video_edit_api = VideoEditAPI(VideoEditJobs(runtime_dir() / "video-edit-jobs", server.project_store))
-            server.pureref_sessions = PureRefSessions(server.project_store)
-            server.sprite_atlas_api = SpriteAtlasAPI(server.project_store, runtime_dir() / "sprite-atlas")
-            server.paint_brush_api = PaintBrushAPI(DATA_DIR / "paint-brushes")
-            server.paint_lan_bridge = LanBridge(dist_dir)
-            server.art_director_api = ArtDirectorAPI(server.project_store)
-            server.native3d_jobs = Native3DJobs(runtime_dir() / "native3d-jobs", server.project_store)
-            server.native3d_api = Native3DAPI(server.native3d_jobs)
             server.thumbnail_cache = ThumbnailCache(runtime_dir() / "thumbnails", server.project_store, COMFY_URL)
-            server.doctor = WorkbenchDoctor(
-                HERE, ROOT, server.project_store.root, comfy_url=COMFY_URL, workbench_port=server.server_port,
-                model_roots=server.settings.data["modelRoots"] or None,
-                secret_provider=lambda: server.art_director_api.redaction_secrets(),
-            )
-            queue_adapter = ComfyQueueAdapter(COMFY_URL) if enabled else _ComfyDisabled()
-            server.queue_manager = QueueManager(adapter=queue_adapter, concurrency=server.settings.data["queue"]["concurrency"])
-            server.queue_manager.set_concurrency(server.settings.data["queue"]["concurrency"])
-            server.queue_api = QueueAPI(server.queue_manager)
-            server.agent_api = AgentAPI(server.project_store, server.queue_manager)
-            server.extension_api = ExtensionAPI(ExtensionStore(runtime_dir() / "extensions"), COMFY_URL, comfy_root=ROOT)
-            server.update_manager = WorkbenchUpdateManager(HERE, lambda: validate_update_ready(server))
+            configure_generation(server, enabled)
+            if not server.standalone_preview:
+                server.video_rhythm_api = VideoRhythmAPI(VideoRhythmJobs(runtime_dir() / "video-rhythm-jobs", server.project_store))
+                server.video_chroma_api = VideoChromaAPI(VideoChromaJobs(runtime_dir() / "video-chroma-jobs", server.project_store))
+                server.video_repair_api = VideoRepairAPI(VideoRepairJobs(runtime_dir() / "video-repair-jobs", server.project_store))
+                server.video_plate_api = VideoPlateAPI(VideoPlateJobs(runtime_dir() / "video-plate-jobs", server.project_store))
+                server.video_edit_api = VideoEditAPI(VideoEditJobs(runtime_dir() / "video-edit-jobs", server.project_store))
+                server.pureref_sessions = PureRefSessions(server.project_store)
+                server.sprite_atlas_api = SpriteAtlasAPI(server.project_store, runtime_dir() / "sprite-atlas")
+                server.paint_brush_api = PaintBrushAPI(DATA_DIR / "paint-brushes")
+                server.paint_lan_bridge = LanBridge(dist_dir)
+                server.art_director_api = ArtDirectorAPI(server.project_store)
+                server.doctor = WorkbenchDoctor(
+                    HERE, ROOT, server.project_store.root, comfy_url=COMFY_URL, workbench_port=server.server_port,
+                    model_roots=server.settings.data["modelRoots"] or None,
+                    secret_provider=lambda: server.art_director_api.redaction_secrets(),
+                )
+                server.extension_api = ExtensionAPI(ExtensionStore(runtime_dir() / "extensions"), COMFY_URL, comfy_root=ROOT)
+                server.update_manager = WorkbenchUpdateManager(HERE, lambda: validate_update_ready(server))
             if not server.native3d_only:
                 server.queue_manager.start()
 
-            command = [
-                str(ROOT / "python_embeded" / "python.exe"), "-s", str(ROOT / "ComfyUI" / "main.py"),
-                "--windows-standalone-build", "--output-directory", str(OUTPUT_DIR), "--input-directory", str(INPUT_DIR),
-                "--listen", "127.0.0.1", "--port", "8188", "--disable-auto-launch", "--enable-cors-header", WEB_URL,
-            ]
-            def spawn_comfy(command, root, log):
-                if not comfy_launch_switches(root)[0]:
-                    raise RuntimeError("H3_COMFY_AUTOSTART=0 或官方运行时根目录禁止启动 ComfyUI。")
-                cleanup_legacy_comfy_logs(log_dir)
-                process, logger = start_owned_comfy(command, root, log)
-                server.comfy_owned, server.comfy_process = True, process
-                record = read_instance()
-                if record and record.get("pid") == os.getpid():
-                    try:
-                        atomic_write_json(instance_path(), {**record, "comfyOwned": True, "comfyPid": process.pid})
-                    except Exception:
-                        LOGGER.warning("ComfyUI 已启动，实例元数据暂未更新。")
-                return process, logger
             server.ui_ready = False
             server.ui_ready_at = None
-            server.comfy_lifecycle = ComfyLifecycle(url=COMFY_URL, root=ROOT, log_dir=log_dir,
-                command=command, spawn=spawn_comfy, enabled=enabled and not server.native3d_only, allow_start=allow_start and not server.native3d_only)
+            if not server.standalone_preview:
+                command = [
+                    str(ROOT / "python_embeded" / "python.exe"), "-s", str(ROOT / "ComfyUI" / "main.py"),
+                    "--windows-standalone-build", "--output-directory", str(OUTPUT_DIR), "--input-directory", str(INPUT_DIR),
+                    "--listen", "127.0.0.1", "--port", "8188", "--disable-auto-launch", "--enable-cors-header", WEB_URL,
+                ]
+                def spawn_comfy(command, root, log):
+                    if not comfy_launch_switches(root)[0]:
+                        raise RuntimeError("H3_COMFY_AUTOSTART=0 或官方运行时根目录禁止启动 ComfyUI。")
+                    cleanup_legacy_comfy_logs(log_dir)
+                    process, logger = start_owned_comfy(command, root, log)
+                    server.comfy_owned, server.comfy_process = True, process
+                    record = read_instance()
+                    if record and record.get("pid") == os.getpid():
+                        try:
+                            atomic_write_json(instance_path(), {**record, "comfyOwned": True, "comfyPid": process.pid})
+                        except Exception:
+                            LOGGER.warning("ComfyUI 已启动，实例元数据暂未更新。")
+                    return process, logger
+                server.comfy_lifecycle = ComfyLifecycle(url=COMFY_URL, root=ROOT, log_dir=log_dir,
+                    command=command, spawn=spawn_comfy, enabled=enabled and not server.native3d_only, allow_start=allow_start and not server.native3d_only)
             atomic_write_json(instance_path(), {
+                **({"runtimeMode": UNIFIED_MODE} if unified_native else {}),
                 "port": server.server_port,
                 "token": server.token,
                 "pid": os.getpid(),
@@ -1218,7 +1312,3 @@ def main(argv=None):
         finally:
             if exiting_for_update:
                 exit_after_update(0)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

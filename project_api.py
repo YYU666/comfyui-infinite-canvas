@@ -54,7 +54,7 @@ def reveal_asset_in_windows(file_path):
 
 def project_asset_to_reveal(store, project_id, relative):
     """Validate the lexical path before resolving, so links cannot hide aliases."""
-    if not isinstance(relative, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.[a-z0-9]+", relative):
+    if not isinstance(relative, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.[a-z0-9]+|outputs/(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png", relative):
         raise StoreError("BAD_REQUEST", "素材路径无效。")
     try:
         project = store._project_path(project_id)
@@ -141,6 +141,11 @@ class ProjectAPI:
         if path == "/api/projects/trash":
             handler.send_json(200, {"projects": self.store.list_trash()})
             return True
+        receipt = re.fullmatch(r"/api/projects/(prj_[A-Za-z0-9_-]+)/nodes/([A-Za-z0-9_-]+)/image-receipt", path)
+        if receipt:
+            from native_image_receipt import inspect
+            handler.send_json(200, inspect(self.store, *receipt.groups()))
+            return True
         match = re.fullmatch(r"/api/projects/(prj_[A-Za-z0-9_-]+)/search", path)
         if match:
             query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
@@ -159,10 +164,10 @@ class ProjectAPI:
         if match:
             handler.send_json(200, self.store.native3d_backup_fragment(match.group(1), int(match.group(2))))
             return True
-        match = re.fullmatch(r"/api/projects/(prj_[A-Za-z0-9_-]+)/assets/(.+)", path)
+        match = re.fullmatch(r"/api/projects/(prj_[A-Za-z0-9_-]+)/(?:assets/(.+)|(outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)))", path)
         if match:
-            relative = urllib.parse.unquote(match.group(2))
-            if not relative.startswith("assets/"):
+            relative = match.group(3) or urllib.parse.unquote(match.group(2))
+            if not match.group(3) and not relative.startswith("assets/"):
                 relative = f"assets/{relative}"
             file_path = self.store.asset_file(match.group(1), relative)
             status, headers, start, length = self.store.range_response(file_path, handler.headers.get("Range"))
@@ -204,6 +209,8 @@ class ProjectAPI:
                 payload = self._json(handler)
                 read_only = bool(payload.get("readOnly"))
                 if payload.get("path"):
+                    if getattr(getattr(handler, "server", None), "standalone_preview", False) is True:
+                        raise StoreError("FORBIDDEN", "独立测试版只打开其项目列表内的项目。", 403)
                     document = self.store.open_path(payload["path"], read_only=read_only)
                 else:
                     document = self.store.open(payload.get("id"), read_only=read_only)

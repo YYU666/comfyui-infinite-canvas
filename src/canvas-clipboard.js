@@ -126,7 +126,7 @@ export function pasteCanvasSelection(clipboard, existingNodes, idFactory) {
     }
     if (source.type === 'generator' || source.type === 'imageProcess') {
       Object.assign(data, { status: 'idle', progress: 0, stage: '', runs: [] });
-      ['promptId', 'resultUrl', 'error', 'hasMedia', 'inlineImageOutputId'].forEach((field) => { delete data[field]; });
+      ['promptId', 'queueJobId', 'nativeQwenRun', 'nativeQwenUnconfirmed', 'resultUrl', 'error', 'hasMedia', 'inlineImageOutputId'].forEach((field) => { delete data[field]; });
     }
     return {
       id: idMap.get(source.id),

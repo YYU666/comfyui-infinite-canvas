@@ -783,7 +783,30 @@ class ProjectStore:
             result["bytes"] = sum(item["bytes"] for item in result["removed"])
             return result
 
+    def video_output_folder(self, project_id, writable=False, check_writable=False):
+        return self.native_output_folder(project_id, writable, check_writable)
+
+    def native_output_folder(self, project_id, writable=False, check_writable=False):
+        path = self._project_path(project_id)
+        folder = path.parent / "outputs"
+        if folder.resolve() != path.parent.resolve() / "outputs":
+            raise StoreError("BAD_REQUEST", "项目输出目录无效。")
+        if writable or check_writable:
+            self._require_writable(path)
+            if not any(lock == path.parent / ".lock" for lock, _ in self._held):
+                raise StoreError("LOCKED", "当前项目没有可写页面持有的锁。", 409)
+        if writable:
+            self.acquire_lock(path)
+            folder.mkdir(exist_ok=True)
+        return folder
+
     def asset_file(self, project_id, relative):
+        if re.fullmatch(r"outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)", str(relative)):
+            folder = self.native_output_folder(project_id)
+            media = folder / Path(relative).name
+            if media.resolve().parent != folder.resolve() or media.is_symlink() or not media.is_file():
+                raise StoreError("NOT_FOUND", "生成结果不存在。", 404)
+            return media
         path = self._project_path(project_id)
         pure = PurePosixPath(str(relative).replace("\\", "/"))
         if pure.is_absolute() or ".." in pure.parts or len(pure.parts) != 2 or pure.parts[0] != "assets":

@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "0.1.0"
 WORKBENCH_PORT_SPAN = range(8790, 8800)
 # Official instances must not take the worktree port span or the ComfyUI port.
 OFFICIAL_FORBIDDEN_PORTS = frozenset(WORKBENCH_PORT_SPAN) | {8188}
@@ -267,14 +267,47 @@ def _workbench_ready(instance, health, process):
             "workbenchReady": True, "comfyReady": False}
 
 
-def ensure_workbench(timeout: float = 120, *, native3d_only: bool = False) -> dict:
-    """Start the local service if needed and return only after both APIs respond."""
+UNIFIED_MODE = "unified-native"
+
+
+def check_unified_instance(instance, requested):
+    if (instance.get("runtimeMode") == UNIFIED_MODE) != requested and instance_process_alive(instance):
+        raise RuntimeError("现有工作台启动模式不同。请使用独立的 H3_WORKBENCH_RUNTIME_DIR；未复用或重启。")
+
+
+def check_health_mode(health, unified):
+    if (health.get("runtimeMode") == UNIFIED_MODE) != unified:
+        raise RuntimeError("现有实例健康回执的运行模式不匹配。")
+    comfy = health.get("comfy") or {}
+    if unified and (comfy.get("enabled") is not False or comfy.get("ready") or comfy.get("running")
+                    or health.get("native3dOnly")):
+        raise RuntimeError("实例未确认统一独立模式和禁用 ComfyUI；未启动或复用。")
+
+
+def unified_ready(instance, health, process):
+    return {**_workbench_ready(instance, health, process), "runtimeMode": UNIFIED_MODE,
+            "comfyReady": False, "comfyRequired": False, "executors": health.get("executors", {})}
+
+
+def ensure_workbench(timeout: float = 120, *, native3d_only: bool = False, unified_native: bool = False) -> dict:
+    """Start or reuse a host whose readiness matches the requested runtime."""
     if not math.isfinite(timeout) or not 0 < timeout <= 600:
         raise ValueError("启动等待时间必须大于 0 且不超过 600 秒。")
+    unified_native = unified_native or os.environ.get("H3_WORKBENCH_MODE") == UNIFIED_MODE
+    if unified_native and (native3d_only or os.environ.get("H3_WORKBENCH_NATIVE3D_ONLY") == "1"):
+        raise ValueError("统一独立和仅 3D 模式互斥。")
     deadline = time.monotonic() + timeout
     process = None
     instance = read_instance()
+    if instance:
+        check_unified_instance(instance, unified_native)
     health = probe_health(instance) if instance else None
+    if health:
+        check_health_mode(health, unified_native)
+    elif unified_native and instance and instance_process_alive(instance):
+        raise RuntimeError("统一工作台进程仍在运行，但健康检查未响应。")
+    if health and unified_native:
+        return unified_ready(instance, health, process)
     if health and not native3d_only and not comfy_autostart_enabled():
         return _workbench_ready(instance, health, process)
     if health and not native3d_only:
@@ -286,12 +319,14 @@ def ensure_workbench(timeout: float = 120, *, native3d_only: bool = False) -> di
         settings = WorkbenchSettings()
         settings.load()
         root = Path(settings.data["comfyRoot"])
-        python = Path(sys.executable) if native3d_only else root / "python_embeded" / "python.exe"
-        if not python.is_file() or (not native3d_only and comfy_autostart_enabled() and not (root / "ComfyUI" / "main.py").is_file()):
+        python = Path(sys.executable) if native3d_only or unified_native else root / "python_embeded" / "python.exe"
+        if not python.is_file() or (not unified_native and not native3d_only and comfy_autostart_enabled() and not (root / "ComfyUI" / "main.py").is_file()):
             raise RuntimeError("未找到配置的 ComfyUI 便携版 Python 或 main.py；请设置 H3_COMFY_ROOT 或修正工作台设置。")
         here = Path(__file__).resolve().parent
         environment = os.environ.copy()
         environment.update(H3_WORKBENCH_NO_BROWSER="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        if unified_native:
+            environment.update(H3_WORKBENCH_MODE=UNIFIED_MODE, H3_COMFY_AUTOSTART="0")
         if native3d_only:
             environment["H3_WORKBENCH_NATIVE3D_ONLY"] = "1"
         process = subprocess.Popen(
@@ -303,7 +338,13 @@ def ensure_workbench(timeout: float = 120, *, native3d_only: bool = False) -> di
 
     while time.monotonic() < deadline:
         instance = read_instance()
+        if instance:
+            check_unified_instance(instance, unified_native)
         health = probe_health(instance, timeout=min(0.6, max(0.01, deadline - time.monotonic()))) if instance else None
+        if health:
+            check_health_mode(health, unified_native)
+        if health and unified_native:
+            return unified_ready(instance, health, process)
         if health and not native3d_only and not comfy_autostart_enabled():
             return _workbench_ready(instance, health, process)
         if health:

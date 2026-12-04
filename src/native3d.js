@@ -1,4 +1,7 @@
 import {nativeOutputNode,nativeLogicalNodeId,nativeOutputBinding} from './native3d-output.js';
+import {PIXAL_VIEW_PORTS} from './native3d-plan.js';
+
+export const PIXAL_MV_ADAPTER = 'pixal3d-official-local';
 export const NATIVE3D_PRESETS = {
   model_asset: ['native3d', { title: '3D模型', operation: 'analyze' }],
   model_lod: ['native3d', { title: '原高模 · 百分比LOD', operation: 'source_lod' }],
@@ -6,6 +9,8 @@ export const NATIVE3D_PRESETS = {
   model_uv_plan: ['native3d', { title: 'UV切缝方案', operation: 'uv_plan' }],
   model_uv: ['native3d', { title: 'UV展开', operation: 'uv' }],
   model_bake: ['native3d', { title: '材质烘焙', operation: 'bake' }],
+  model_image_to_3d_mv: ['native3d', { title: 'Pixal3D · 校准六视角', operation: 'image_to_3d',
+    adapterId: PIXAL_MV_ADAPTER, nativeParameters: { multiView:true, outputMode:'textured' } }],
 };
 export const isNative3D = (node) => node?.type === 'native3d';
 export function isGeneratedGLB(node) {
@@ -65,10 +70,19 @@ export function nativeModelIdentity(node) {
     data.metadata?.sourceSha256,data.metadata?.highSourceSha256,geometry.source_mesh_hash,geometry.selectedStage,geometry.selectedMeshHash,
     ...['processorNodeId','referenceNodeId','parentStage','parentMeshHash','parentTriangles','stageIndex','lodLevel','sourceMode'].map(key=>provenance[key]),...(data.metadata?.geometryReview?[data.metadata.geometryReview]:[])];
 }
-export function nativeRunIdentity(node, source, inputs) { source=nativeOutputNode(source);return JSON.stringify([nativeLogicalNodeId(source), source?.data.assetPath, source?.data.originalAssetPath || source?.data.assetPath, node.data.operation, node.data.adapterId || '', node.data.nativeParameters || {},...(inputs ? [nativeModelIdentity(source),nativeModelIdentity(inputs.high),nativeLogicalNodeId(inputs.plan),inputs.plan?.data.nativeUVPlan?.planSha256,inputs.plan?.data.nativeUVPlanConfirmation] : [])]); }
+export function nativeRunIdentity(node, source, inputs) { source=nativeOutputNode(source);return JSON.stringify([nativeLogicalNodeId(source), source?.data.assetPath, source?.data.originalAssetPath || source?.data.assetPath, node.data.operation, node.data.adapterId || '', node.data.nativeParameters || {},...(inputs ? [nativeModelIdentity(source),nativeModelIdentity(inputs.high),nativeLogicalNodeId(inputs.plan),inputs.plan?.data.nativeUVPlan?.planSha256,inputs.plan?.data.nativeUVPlanConfirmation,...(inputs.views?.map(nativeModelIdentity)||[])] : [])]); }
 export function nativeModelConnection(connection, source, target, edges) {
   source=nativeOutputNode(source);
   if (!isNative3D(source) && !isNative3D(target)) return null;
+  if (isNative3D(target) && target.data.operation === 'image_to_3d') {
+    const port = connection.targetHandle;
+    const allowed = target.data.nativeParameters?.multiView ? PIXAL_VIEW_PORTS.some(([handle]) => handle === port) : port === 'image';
+    if (!allowed || source?.type !== 'media' || source.data.kind !== 'image' || source.data.mediaRole === 'mask' ||
+        !['ref','image'].includes(connection.sourceHandle)) return {error:'校准视角端口只接普通图片。'};
+    const normalized = {source:source.id, sourceHandle:'ref', target:target.id, targetHandle:port};
+    return {connection:normalized, source, target, multiple:false,
+      existing:edges.find(e=>Object.entries(normalized).every(([k,v])=>e[k]===v))};
+  }
   if (isNative3D(source) && isNative3D(target) && connection.targetHandle==='plan') {
     if (target.data.operation!=='uv' || connection.sourceHandle!=='plan' || !source.data.nativeUVPlan || source.data.status!=='completed') return {error:'切缝方案输出仅连接UV展开的方案输入。'};
     return {connection:{source:source.id,target:target.id,sourceHandle:'plan',targetHandle:'plan',data:nativeOutputBinding(source)},source,target,multiple:false};

@@ -1,3 +1,4 @@
+import { planNativeQwenModel } from './native-qwen.js';
 import { CHARACTER_SHEET_SETTING_KEYS, validateCharacterSheetSettings } from './character-sheet-settings.js';
 import { MOSS_POSE_DEFAULTS, validateMossPoseSettings } from './moss-pose.js';
 import { normalizeVideoSuperResolutionSettings } from './video-super-resolution.js';
@@ -427,6 +428,16 @@ async function waitForNative3D(latest, nodeId, timeoutMs, waitImpl) {
   return {pending:false,jobId:id,node:nodeSummary(node),resultNode:nodeSummary(result)};
 }
 
+function nativeVideoResultEdge(latest, source) {
+  if (source.data.status !== 'done' || !source.data.promptId || !source.data.queueJobId) return null;
+  return latest.current.edgesRef.current.find(edge => {
+    if (edge.source !== source.id || edge.targetHandle !== 'preview') return false;
+    const result = latest.current.nodesRef.current.find(node => node.id === edge.target)?.data;
+    return result?.videoReceipt?.owner?.run === source.data.promptId &&
+      result.videoReceipt.owner.jobId === source.data.queueJobId;
+  });
+}
+
 export async function generateNodeForMcp(latest, { nodeId, wait = false, timeoutMs = 300000 }, waitImpl = waitFor) {
   const initial = mcpNode(latest, nodeId);
   if (['uploading', 'queued', 'running', 'finishing'].includes(initial.data.status)) throw new Error('节点已经在生成，请使用 canvas_wait_for_node 等待，避免重复提交。');
@@ -480,13 +491,14 @@ export async function generateNodeForMcp(latest, { nodeId, wait = false, timeout
     return { node: nodeSummary(finished), resultNode: nodeSummary(mcpNode(latest, result.resultId)) };
   }
   const before = initial.data.queueJobId;
-  await latest.current.actions.generateNode(nodeId);
+  const submission = await latest.current.actions.generateNode(nodeId);
+  if (submission?.ok === false) throw new Error(submission.error || '生成提交失败。');
   const submitted = await waitImpl(() => {
     const node = mcpNode(latest, nodeId);
     if (node.data.status === 'error') throw new Error(node.data.error || '生成提交失败。');
     return node.data.queueJobId && node.data.queueJobId !== before ? node : null;
   }, 30000);
-  if (!wait) return { node: nodeSummary(submitted), ...(submitted.data.modelPickNote ? { announcement: submitted.data.modelPickNote } : {}) };
+  if (!wait) return { node: nodeSummary(submitted), ...((submitted.data.nativeVideoRequestId || submitted.data.nativeQwenRun) ? { jobId: submitted.data.queueJobId } : {}), ...(submitted.data.modelPickNote ? { announcement: submitted.data.modelPickNote } : {}) };
   const finished = await waitImpl(() => {
     const node = mcpNode(latest, nodeId);
     if (node.data.queueJobId !== submitted.data.queueJobId) return null;
@@ -495,7 +507,9 @@ export async function generateNodeForMcp(latest, { nodeId, wait = false, timeout
   }, timeoutMs, 500);
   if (finished.data.status !== 'done') throw new Error(finished.data.error || `生成结束状态：${finished.data.status}`);
   const resultEdges = latest.current.edgesRef.current.filter((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
-  const resultEdge = resultEdges.find((edge) => mcpNode(latest, edge.target).data.sourcePromptId === submitted.data.promptId) || resultEdges.at(-1);
+  const resultEdge = finished.data.nativeVideoRequestId ? nativeVideoResultEdge(latest, finished)
+    : finished.data.nativeQwenRun ? resultEdges.find(e => mcpNode(latest, e.target).data.sourceQueueJobId === finished.data.queueJobId && mcpNode(latest, e.target).data.sourcePromptId === finished.data.promptId)
+    : resultEdges.find((edge) => mcpNode(latest, edge.target).data.sourcePromptId === submitted.data.promptId) || resultEdges.at(-1);
   const resultNode = resultEdge ? mcpNode(latest, resultEdge.target) : null;
   return { node: nodeSummary(finished), resultNode: nodeSummary(resultNode), ...(finished.data.modelPickNote ? { announcement: finished.data.modelPickNote } : {}) };
 }
@@ -531,6 +545,8 @@ export async function waitForNodeForMcp(latest, { nodeId, jobId, timeoutMs = 300
   }
   const promptId = initial.data.promptId;
   const queueJobId = initial.data.queueJobId;
+  if (initial.data.nativeQwenRun && jobId && jobId !== queueJobId) throw Error('节点已切换作业，请查询原 Qwen 作业。');
+  if (initial.data.nativeVideoRequestId && jobId && jobId !== queueJobId) throw Error('视频任务已更换。');
   if (!promptId && !queueJobId) throw new Error('这个节点还没有提交生成任务。');
   let finished;
   try {
@@ -543,10 +559,13 @@ export async function waitForNodeForMcp(latest, { nodeId, jobId, timeoutMs = 300
     const message = String(error?.message || error);
     if (!message.includes('超时') && !/timeout/i.test(message)) throw error;
     const current = mcpNode(latest, nodeId);
-    const pendingEdge = latest.current.edgesRef.current.find((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
+    const pendingEdge = (initial.data.nativeVideoRequestId || initial.data.nativeQwenRun) ? null : latest.current.edgesRef.current.find((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
     return { pending: true, node: nodeSummary(current), resultNode: pendingEdge ? nodeSummary(mcpNode(latest, pendingEdge.target)) : null };
   }
-  const resultEdge = latest.current.edgesRef.current.find((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
+  const resultEdge = finished.data.nativeVideoRequestId ? nativeVideoResultEdge(latest, finished)
+    : finished.data.nativeQwenRun ? latest.current.edgesRef.current.find(edge => finished.data.status === 'done' && edge.source === nodeId && edge.targetHandle === 'preview'
+        && mcpNode(latest, edge.target).data.sourceQueueJobId === queueJobId
+        && (!finished.data.promptId || mcpNode(latest, edge.target).data.sourcePromptId === finished.data.promptId)) : latest.current.edgesRef.current.find((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
   return { pending: false, node: nodeSummary(finished), resultNode: resultEdge ? nodeSummary(mcpNode(latest, resultEdge.target)) : null };
 }
 
@@ -636,6 +655,13 @@ export function useCanvasMcp({ nodesRef, edgesRef, projectName, projectId, readO
 }
 
 // Registration is shared by the mounted page and isolated protocol tests.
+export function readCanvasModelInstall(server, read = readImageModelInstall) {
+  if (!server?.online || server.comfyEnabled === false) {
+    throw new Error('生成执行器尚未就绪，请等当前工作台状态确认后再选模。');
+  }
+  return read();
+}
+
 export function registerCanvasMcp(latest, { context = document.modelContext, startPage = startCurrentCanvasPage } = {}) {
     const controller = new AbortController();
     const ownedAnalyses = new Map();
@@ -1029,7 +1055,10 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
           if (text !== undefined) patch.text = text;
           const activeField = current.data.mode === 'image' ? 'imageModel' : current.data.mode === 'qwenEdit' ? 'qwenModel' : null;
           if (activeField && Object.hasOwn(settings, activeField)) {
-            const decision = planImageModelPick({ ...imagePickInput(current, prompt ?? current.data.prompt), requestedModel: settings[activeField], install: await readImageModelInstall(), data: { ...current.data, modelLockedByUser: false } });
+            const server = latest.current.server;
+            const decision = server?.comfyEnabled === false
+              ? planNativeQwenModel(current.data, settings[activeField], server.nativeQwen)
+              : planImageModelPick({ ...imagePickInput(current, prompt ?? current.data.prompt), requestedModel: settings[activeField], install: await readCanvasModelInstall(server), data: { ...current.data, modelLockedByUser: false } });
             if (!decision.ok) throw new Error(decision.error);
             Object.assign(patch, decision.patch);
           }
@@ -1052,7 +1081,10 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         execute: respond(async ({ nodeId, model, prompt }) => {
           const node = getNode(nodeId);
           if (!['image', 'qwenEdit'].includes(node.data.mode)) throw new Error('自动选模只用于文生图或图生图节点。');
-          const decision = planImageModelPick({ ...imagePickInput(node, prompt === undefined ? node.data.prompt || '' : prompt), requestedModel: model, install: await readImageModelInstall() });
+          const server = latest.current.server;
+          const decision = server?.comfyEnabled === false
+            ? planNativeQwenModel(node.data, model, server.nativeQwen)
+            : planImageModelPick({ ...imagePickInput(node, prompt === undefined ? node.data.prompt || '' : prompt), requestedModel: model, install: await readCanvasModelInstall(server) });
           if (!decision.ok) throw new Error(decision.error);
           if (decision.patch && Object.keys(decision.patch).length) {
             latest.current.actions.updateNode(nodeId, decision.patch);

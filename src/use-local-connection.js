@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { EMPTY_METRICS, LOCAL_RECONNECTED, probeLocalConnection, requestLocalStart, requestComfyStart, boundedRead } from './local-connection';
+import { EMPTY_METRICS, LOCAL_RECONNECTED, probeLocalConnection, requestLocalStart, requestComfyStart, boundedRead, rememberLocalMode } from './local-connection';
 
 export function useLocalConnection({ onReconnect } = {}) {
-  const [server, setServer] = useState({ online: false, backendOnline: null, label: '正在连接' });
+  const [server, setServer] = useState(() => rememberLocalMode({ online: false, backendOnline: null, label: '正在连接' }));
   const [metrics, setMetrics] = useState(EMPTY_METRICS);
   const [notice, setNotice] = useState('');
   const [starting, setStarting] = useState(false);
@@ -24,7 +24,9 @@ export function useLocalConnection({ onReconnect } = {}) {
     const abort = new AbortController();
     const publish = (next) => {
       if (!mounted.current || abort.signal.aborted) return;
+      next = rememberLocalMode(next);
       const previous = current.current;
+      if (!next.backendOnline && previous.unifiedNative) next.unifiedNative = true;
       if (next.sessionRefreshed || (next.online && !previous.online)) recoveryNeeded.current = true;
       current.current = next;
       const failed = ['exited', 'failed', 'timeout', 'port_conflict', 'session_error', 'connection_timeout'].includes(next.state);
@@ -67,6 +69,10 @@ export function useLocalConnection({ onReconnect } = {}) {
 
   const onStatusClick = useCallback(() => {
     const latest = current.current;
+    if (latest.unifiedNative) {
+      void checkServer(true);
+      return;
+    }
     if (latest.backendOnline === false && !deadline.current && Date.now() - lastLaunch.current >= 30000) {
       lastLaunch.current = Date.now();
       deadline.current = Date.now() + 90000;

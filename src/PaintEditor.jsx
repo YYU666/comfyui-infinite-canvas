@@ -43,7 +43,7 @@ import { paintSelectionMaskBuffer } from './paint-qwen-export.js';
 import { classifyPointerDown, coalescedPointerEvents, hoverShouldFinish, inputSourceLabel, isForeignPointer, isPalmTouch } from './paint-pointer.js';
 import { parseAbr } from './paint-abr-parser.js';
 import { qrSvg } from './paint-qr.js';
-import { builtinBrushes, brushState, IMPORT_BRUSH_PARAMS } from './paint-brushes.js';
+import { BRUSH_CATEGORIES, builtinBrushes, brushState, IMPORT_BRUSH_PARAMS } from './paint-brushes.js';
 import {
   bindPaintClose, capturePaintSnapshot, createPaintLanSaveTimer, createPaintSaveController, isPaintPixelSession, reducePaintCloseGuard,
 } from './paint-save.js';
@@ -2702,7 +2702,23 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
       {leftTab === 'brush' && <>
         <div className="paint-brush-library" data-testid="paint-brush-library">
           <span data-testid="paint-brush-active">{brush.name || '笔刷'}</span>
-          {library.map((entry) => <button type="button" className="paint-preset" key={entry.id} data-testid={`paint-brush-${entry.id}`} aria-pressed={brush.id === entry.id} onClick={() => setBrush(brushState(entry))}><PaintBrushSample preset={entry} />{entry.name}</button>)}
+          {BRUSH_CATEGORIES.map(([category, label]) => {
+            const entries = library.filter((entry) => (entry.category || 'custom') === category);
+            if (!entries.length) return null;
+            return <section key={category} className="paint-brush-group" aria-label={label}>
+              <h3>{label}</h3>
+              <div className="paint-brush-grid">
+                {entries.map((entry) => <button type="button" className="paint-preset" key={entry.id}
+                  data-testid={`paint-brush-${entry.id}`} aria-pressed={brush.id === entry.id}
+                  aria-label={entry.name} aria-description={entry.usage}
+                  onClick={() => setBrush(brushState(entry))}>
+                  <PaintBrushSample preset={entry} />
+                  <strong>{entry.name}</strong>
+                  {entry.usage && <small>{entry.usage}</small>}
+                </button>)}
+              </div>
+            </section>;
+          })}
           <input ref={abrRef} data-testid="paint-abr-file" type="file" accept=".abr,.png,image/png" hidden onChange={(event) => { importBrushFile(event.target.files?.[0]); event.target.value = ''; }} />
           <button type="button" data-testid="paint-import-abr" onClick={() => abrRef.current?.click()}>导入 ABR / PNG 笔尖</button>
           <button type="button" data-testid="paint-brush-save" onClick={saveCustomBrush}>保存参数预设</button>

@@ -10,7 +10,8 @@ import {nativeNextStepPlan,nextStepActions,nextStepOrigin} from './native3d-next
 import {nativeRerunTarget,withNativeRerunLock,nativeAutomaticLODStages,layoutNativeResultDelivery,nextNativeLODSeed,nativeLODStageRetryPlan} from './native3d-rerun.js';
 import { findFreePosition } from './canvas-layout.js';
 import { useEffect, useRef, useState } from 'react';
-import { isGeneratedGLB, nativeRequest, nativeRunIdentity, nativeParameters, nativeAdapterSchema, nativeGeometryInputError } from './native3d.js';
+import { enqueueGeneration, cancelGeneration } from './workbench-api.js';
+import { PIXAL_MV_ADAPTER, isGeneratedGLB, nativeRequest, nativeRunIdentity, nativeParameters, nativeAdapterSchema, nativeGeometryInputError } from './native3d.js';
 import {nativeInputs,planRecord,planConfirmationKey,assertPlanCurrent,assertConfirmedPlan,planUVParameters} from './native3d-plan.js';
 import { transferNativeArtifacts, nativeRunIsCurrent, commitNativeDelivery } from './native3d-delivery.js';
 import { nativeStagePlan, applyNativeStagePlan, saveNativeStagePoster } from './native3d-stage.js';
@@ -80,10 +81,12 @@ export function useNative3D(options) {
   useEffect(()=>{viewedPlans.current.clear();setViewer(null);},[options.projectId]);
   useEffect(() => {
     let active = true;
-    nativeRequest('/capabilities').then(value => { if (active) setCapabilities(value.capabilities || value); })
+    setCapabilities(null);
+    setCapabilityError('');
+    nativeRequest('/capabilities?projectId=' + encodeURIComponent(options.projectId || '')).then(value => { if (active) setCapabilities(value.capabilities || value); })
       .catch(error => { if (active) setCapabilityError(error.message); });
     return () => { active = false; };
-  }, []);
+  }, [options.projectId]);
   const current = () => {
     const o = latest.current;
     if (o.readOnly || o.switchingRef.current) throw new Error('当前画布不可编辑。');
@@ -92,11 +95,11 @@ export function useNative3D(options) {
   const patch = (id, data) => {const o=current(),node=o.nodesRef.current.find(n=>n.id===id);o.updateNode(id,node?.data.nativeCurrentOutputId?nativePatchOutputData(node.data,data):data);};
   const sourceFor = (o, node) => node?.data.operation === 'analyze'
     ? (node.data.nativePendingSource ? { ...node, data: { ...node.data, assetPath: node.data.nativePendingSource.path, originalAssetPath: node.data.nativePendingSource.path } } : node)
-    : nativeInputs(node,o.nodesRef.current,o.edgesRef.current).model;
+    : node?.data.operation === 'image_to_3d' ? inputsFor(o,node).views[0] : inputsFor(o,node).model;
   const inputsFor=(o,node)=>nativeInputs(node,o.nodesRef.current,o.edgesRef.current);
   const identityFor=(node,source)=>{
     const inputs=inputsFor(latest.current,node);
-    return nativeRunIdentity(node,source,(['uv_plan','source_lod'].includes(node?.data.operation) || inputs.high || inputs.plan || node?.data.nativeRun?.inputsVersion===2) ? inputs : undefined);
+    return nativeRunIdentity(node,source,(['uv_plan','source_lod','image_to_3d'].includes(node?.data.operation) || inputs.high || inputs.plan || node?.data.nativeRun?.inputsVersion===2) ? inputs : undefined);
   };
   const assertLivePlan=(plan,o)=>{
     assertPlanCurrent(plan,o.nodesRef.current,o.edgesRef.current,nativeRunIdentity);
@@ -140,6 +143,13 @@ export function useNative3D(options) {
     let node = o.nodesRef.current.find(n => n.id === id);
     if (!node) throw new Error('3D节点已不存在。');
     if (node.data.nativeJobId && node.data.nativeDeliveryErrorJobId === node.data.nativeJobId) return retryDelivery(id);
+    const unified = o.unifiedNative || capabilities?.unifiedNative;
+    const pixal = node.data.operation === 'image_to_3d';
+    if (unified && !pixal) throw Error('独立测试版当前仅接入 Pixal3D 校准六视角图生 3D。');
+    if (pixal && (!unified || node.data.adapterId !== PIXAL_MV_ADAPTER || node.data.nativeParameters?.multiView !== true ||
+        (node.data.nativeParameters.outputMode && node.data.nativeParameters.outputMode !== 'textured'))) {
+      throw Error('当前入口只运行独立的 Pixal3D 校准六视角材质节点。');
+    }
     if (node.data.operation === 'ai_lowpoly') throw new Error('旧版 AI 减面节点仅供查看，请使用算法 LOD 节点处理原高模。');
     if(node.data.nativeSubmissionUncertain)throw Error('提交结果待核实，请先同步任务状态；不会更换种子或重复提交。');
     if(node.data.nativeLocalRepair&&(node.data.nativeRun||node.data.nativeJobId))throw Error('此候选已有局部修复尝试，请查看已有进度或结果。');
@@ -202,7 +212,7 @@ export function useNative3D(options) {
         && live && live.data.nativeRun?.opId === trackedOpId && identityFor(live, sourceFor(latest.current, live)) === identity;
     };
     try {
-      if (!source?.data.assetPath) throw new Error('请先导入并连接已保存的3D模型。');
+      if (!source?.data.assetPath) throw new Error(pixal ? '请连接项目已保存的校准正视 PNG。' : '请先导入并连接已保存的3D模型。');
       if (!capabilities) throw new Error(capabilityError || '3D能力查询尚未完成。');
       const adapter = (capabilities.adapters || []).find(a => (a.id || a.adapterId) === node.data.adapterId)
         || (capabilities.adapters || []).find(a => a.operation === node.data.operation || a.operations?.includes(node.data.operation))
@@ -220,15 +230,24 @@ export function useNative3D(options) {
       }
       if(node.data.operation==='bake'&&parameters.reviewedBoundaryJobId){const highHash=inputs.high?.data.assetPath?.match(/^assets\/([a-f0-9]{64})\.[a-z0-9]+$/)?.[1];if(!highHash)throw Error('已审阅候选烘焙需要明确连接且已保存的材质高模。');parameters={...parameters,reviewedBoundaryBakeHighSha256:highHash};}
       const geometryError=nativeGeometryInputError(source,node.data.operation,parameters);if(geometryError)throw Error(geometryError);
+      const pixalBinding = pixal ? {
+        adapterId: PIXAL_MV_ADAPTER, configId: adapter?.configId,
+        viewAssetPaths: inputs.views.map(view=>view?.data.assetPath),
+      } : {};
+      if (pixal && (!pixalBinding.configId || pixalBinding.viewAssetPaths.some(path=>!/^assets\/[a-f0-9]{64}\.png$/.test(path || '')) ||
+          new Set(pixalBinding.viewAssetPaths).size !== 6)) {
+        throw Error('请为六个端口各连接一张不同的本项目校准 PNG。');
+      }
       const opId = crypto.randomUUID(); trackedOpId = opId;
       const snapshot = { opId, identity };
       patch(id, { status: 'queued', progress:null, error: null, stage: '提交3D任务', nativeJobId: null, nativeDeliveryErrorJobId: null,nativeSubmissionUncertain:false,nativeBackendStatus:null,
         ...((node.data.operation==='source_lod'&&parameters.retryStage)?{nativeLODLastSubmittedSeed:parameters.seed}:{}),
-        nativeRun: { ...snapshot, parameters, ...((['uv_plan','source_lod'].includes(node.data.operation) || inputs.high || inputs.plan) ? {inputsVersion:2}:{}),adapterId: adapter?.id || adapter?.adapterId, sourceId: source.id, sourceAssetPath: source.data.assetPath,highAssetPath:inputs.high?.data.assetPath, originalAssetPath: inputs.high?.data.assetPath || source.data.originalAssetPath || source.data.assetPath } });
+        nativeRun: { ...snapshot, parameters, ...((['uv_plan','source_lod','image_to_3d'].includes(node.data.operation) || inputs.high || inputs.plan) ? {inputsVersion:2}:{}),adapterId: adapter?.id || adapter?.adapterId, sourceId: source.id, sourceAssetPath: source.data.assetPath,highAssetPath:inputs.high?.data.assetPath, originalAssetPath: inputs.high?.data.assetPath || source.data.originalAssetPath || source.data.assetPath, ...pixalBinding } });
       await o.persistProject();
       assertRun(o.projectId, id, snapshot);
       submissionStarted = true;
-      const value = await nativeRequest('/jobs', { opId, projectId: o.projectId, nodeId: id, operation: node.data.operation,
+      const value = pixal ? await enqueueGeneration({executor:'native3d', projectId:o.projectId, nodeId:id, requestId:opId,
+        workflow:{operation:node.data.operation, parameters, sourceAssetPath:source.data.assetPath, ...pixalBinding}}) : await nativeRequest('/jobs', { opId, projectId: o.projectId, nodeId: id, operation: node.data.operation,
         source: { assetPath: source.data.assetPath, ...(['bake','repair_lod','uv','uv_plan','source_lod'].includes(node.data.operation) ? { highAssetPath: inputs.high?.data.assetPath || source.data.originalAssetPath || source.data.assetPath } : {}) },
         parameters, ...(adapter?.id || adapter?.adapterId ? { adapterId: adapter.id || adapter.adapterId } : {}) });
       assertRun(o.projectId, id, snapshot);
@@ -238,7 +257,16 @@ export function useNative3D(options) {
       await o.persistProject();
       assertRun(o.projectId, id, snapshot);
     } catch (error) {
-      if (ownsDraft()) patch(id, { nativeSubmissionUncertain:submissionStarted&&!submittedJobId,...((!submissionStarted)?{nativeRun:null,nativeLocalRepairSaveFailed:Boolean(node.data.nativeLocalRepair),nativeRetrySaveFailed:Boolean(node.data.nativeRetryFailureJobId)}:{}), status: submittedJobId ? 'queued' : 'error', error: submittedJobId ? `任务已提交，状态保存失败：${error.message}` : error.message });
+      if (ownsDraft()) {
+        const refused = pixal && submissionStarted && !submittedJobId && error.status === 400 && error.code === 'BAD_REQUEST';
+        patch(id, { nativeSubmissionUncertain:submissionStarted&&!submittedJobId&&!refused,
+          ...(!submissionStarted ? {nativeRun:null,nativeLocalRepairSaveFailed:Boolean(node.data.nativeLocalRepair),
+            nativeRetrySaveFailed:Boolean(node.data.nativeRetryFailureJobId)} : {}),
+          ...(refused ? {nativeRun:null,stage:'请求未入队'} : {}),
+          status:submittedJobId?'queued':'error',
+          error:submittedJobId?`任务已提交，状态保存失败：${error.message}`:error.message });
+        if (refused) await o.persistProject();
+      }
       throw error;
     }
   }
@@ -249,6 +277,24 @@ export function useNative3D(options) {
     const initialOpId = o.nodesRef.current.find(n => n.id === id)?.data.nativeRun?.opId;
     const ownsImport = () => latest.current.projectId === o.projectId && imports.current.get(id) === token && latest.current.nodesRef.current.some(n => n.id === id && (submissionStarted || n.data.nativeRun?.opId === initialOpId || n.data.nativeRun === null));
     try {
+      if (o.unifiedNative || capabilities?.unifiedNative) {
+        const node = o.nodesRef.current.find(n => n.id === id);
+        if (node?.data.operation !== 'analyze' || node.data.assetPath || node.data.nativePendingSource ||
+            node.data.nativeJobId || node.data.sourceJobId || node.data.nativeUVPlan) {
+          throw Error('请在新的「导入 GLB」节点添加文件。');
+        }
+        const header = new DataView(await file.slice(0, 12).arrayBuffer());
+        if (!/\.glb$/i.test(file.name) || header.byteLength !== 12 || header.getUint32(0, true) !== 0x46546c67 ||
+            header.getUint32(4, true) !== 2 || header.getUint32(8, true) !== file.size) {
+          throw Error('独立模式只接收完整的 GLB 2.0 文件。');
+        }
+        if (!ownsImport()) throw Error('导入目标已改变。');
+        const assetPath = await o.saveNativeFile(new File([file], file.name, {type:'model/gltf-binary'}));
+        if (!ownsImport()) throw Error('导入目标已改变。');
+        patch(id,{assetPath,name:file.name,kind:'model',nativeImportedOnly:true,status:'idle',error:null});
+        await o.persistProject();
+        return {assetPath};
+      }
       const importError = nativeSourceImportError(file, capabilities);
       if (importError) throw new Error(importError);
       const upload = /\.fbx$/i.test(file.name) ? new File([file], file.name, { type: 'application/octet-stream' }) : file;
@@ -362,7 +408,9 @@ export function useNative3D(options) {
           const assertCurrent = () => { if (stopped) throw new Error('交付已停止。'); return assertRun(o.projectId, node.id, before); };
           if (['failed', 'error', 'cancelled'].includes(job.status)) {
             if(typeof native3DNotifications!=='undefined')native3DNotifications.discard(job.id);
-            assertCurrent(); o.updateNode(node.id, { nativeBackendStatus:job.status,status: job.status, error: typeof job.error === 'string' ? job.error : job.error?.message, stage: job.stage }); continue;
+            assertCurrent(); o.updateNode(node.id, { nativeBackendStatus:job.status,status: job.status, error: typeof job.error === 'string' ? job.error : job.error?.message, stage: job.stage });
+            if (o.unifiedNative && node.data.operation === 'image_to_3d') await o.persistProject();
+            continue;
           }
           if (!['completed', 'succeeded', 'success'].includes(job.status)) {
             assertCurrent(); o.updateNode(node.id, { nativeBackendStatus:job.status,error:null,status: job.status, stage: job.stage, progress: Number.isFinite(job.progress)?Math.round(job.progress*100):null }); continue;
@@ -526,6 +574,7 @@ export function useNative3D(options) {
   }
   function nextSource(id) {const o=latest.current,node=o.nodesRef.current.find(n=>n.id===id);if(node?.data.nativeCurrentOutputId)return nativeOutputNode(node);if(node?.data.operation==='analyze')return node;const matches=o.nodesRef.current.filter(n=>n.data?.operation==='analyze'&&n.data.sourceNodeId===id&&n.data.sourceJobId===node?.data.nativeJobId);return matches.length===1?matches[0]:null;}
   async function nextStep(id,action) {
+    if (latest.current.unifiedNative || capabilities?.unifiedNative) throw Error('独立测试版暂未接入后续 3D 加工。');
     const resolved=nextSource(id);if(!resolved)throw Error('缺少唯一已交付结果，请先同步任务状态。');id=resolved.id;
     const initial=current(),originNode=initial.nodesRef.current.find(n=>n.id===id),origin=nextStepOrigin(originNode);
     const jobId=nativeOutputNode(originNode)?.data.sourceJobId,initialProjectId=initial.projectId;
@@ -635,7 +684,7 @@ export function useNative3D(options) {
       }
     });
   }
-  return { compactResults,output:id=>nativeOutputNode(latest.current.nodesRef.current.find(n=>n.id===id)),notificationSoundEnabled,setNotificationSoundEnabled,unlockNotificationSound:()=>native3DNotifications.unlock(),syncTask,retryLOD, repairLOD, createResolution, nextStep, nextActions: id=>{const node=nextSource(id);return nextStepActions(node).map(action=>{if(action.action!=='unwrap')return action;try{assertLivePlan(node.data.nativeUVPlan,current());return action;}catch{return {...action,disabled:true};}});}, projectId: options.projectId, readOnly: options.readOnly, capabilities, capabilityError, patch, run, rerunStatus, rerunResult, importModel, retryDelivery, refreshUVPreview,refreshDiagnosticPreview,
+  return { compactResults,output:id=>nativeOutputNode(latest.current.nodesRef.current.find(n=>n.id===id)),notificationSoundEnabled,setNotificationSoundEnabled,unlockNotificationSound:()=>native3DNotifications.unlock(),syncTask,retryLOD, repairLOD, createResolution, nextStep, nextActions: id=>{if(options.unifiedNative || capabilities?.unifiedNative)return [];const node=nextSource(id);return nextStepActions(node).map(action=>{if(action.action!=='unwrap')return action;try{assertLivePlan(node.data.nativeUVPlan,current());return action;}catch{return {...action,disabled:true};}});}, projectId: options.projectId, readOnly: options.readOnly, unifiedNative: options.unifiedNative || capabilities?.unifiedNative, capabilities, capabilityError, patch, run, rerunStatus, rerunResult, importModel, retryDelivery, refreshUVPreview,refreshDiagnosticPreview,
     diagnosticPreview:id=>{const o=latest.current,n=o.nodesRef.current.find(n=>n.id===id),p=n?.data.nativeUVDiagnosticPreviews;return p?.diagnosticOnly===true&&p.acceptedUV===false&&p.bakeAllowed===false&&p.projectId===o.projectId&&p.nodeId===id&&p.jobId===n.data.nativeJobId&&n.data.operation==='uv'&&['error','failed'].includes(n.data.status)&&p.inputIdentity===identityFor(n,sourceFor(o,n))?p:null;},
     persist:()=>current().persistProject(),
     inputs:id=>inputsFor(latest.current,latest.current.nodesRef.current.find(n=>n.id===id)),
@@ -715,7 +764,10 @@ export function useNative3D(options) {
     parameter: (id, key, value) => { const n = current().nodesRef.current.find(n => n.id === id); patch(id, { nativeParameters: { ...n.data.nativeParameters, [key]: value },nativeUVPlanConfirmation:null,nativeUVPlanViewed:null }); },
     cancel: async id => {
       const o = current(); const n = o.nodesRef.current.find(n => n.id === id); const snapshot = { ...n.data.nativeRun, jobId: n.data.nativeJobId };
-      try { await nativeRequest(`/jobs/${encodeURIComponent(snapshot.jobId)}/cancel`, {}); }
+      try {
+        if ((o.unifiedNative || capabilities?.unifiedNative) && /^job_/.test(snapshot.jobId)) await cancelGeneration({queueJobId:snapshot.jobId});
+        else await nativeRequest(`/jobs/${encodeURIComponent(snapshot.jobId)}/cancel`, {});
+      }
       catch (error) { try { assertRun(o.projectId, id, snapshot); patch(id, { error: error.message }); } catch { /* superseded run */ } }
     }, openRepair: repairTarget => setViewer({issueTarget:repairTarget,repairPreview:true}), openIssues: (issueTarget,nodeId) => {const node=current().nodesRef.current.find(n=>n.id===nodeId);if(!lodIssueTargets(node?.data).some(t=>JSON.stringify(t)===JSON.stringify(issueTarget)))throw Error('诊断来源已改变。');setViewer({issueTarget,nodeId,resolution:lodResolution(node.data)?{...lodResolution(node.data),repairAttempt:Boolean(node.data.nativeLocalRepair||node.data.metadata?.geometry?.localRepair)}:null});}, view: setViewer, viewer, closeViewer: () => setViewer(null) };
 }

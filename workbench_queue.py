@@ -4,6 +4,7 @@ import copy
 import datetime as dt
 import json
 import queue
+import re
 import threading
 import time
 import urllib.error
@@ -30,7 +31,7 @@ def _public(job):
     return {key: copy.deepcopy(value) for key, value in job.items() if key not in hidden}
 
 
-def compact_outputs(outputs, limit=12):
+def compact_outputs(outputs, limit=12, *, native_project=None, native3d_job=None):
     """File locations only. History, workflows and bytes stay out of agent events."""
     files = []
     if not isinstance(outputs, dict):
@@ -47,6 +48,31 @@ def compact_outputs(outputs, limit=12):
                 filename = str(file.get("filename"))[:240]
                 subfolder = str(file.get("subfolder") or "")[:240]
                 file_type = str(file.get("type") or "output")[:32]
+                if native_project is not None:
+                    if (native3d_job and file.get("native3dJob") == native3d_job
+                            and file.get("projectId") == native_project
+                            and re.fullmatch(r"job_[a-f0-9]{32}", native3d_job)
+                            and filename in {"model.glb", "proxy.glb"}):
+                        files.append({"filename": filename, "projectId": native_project,
+                                      "url": f"/api/native3d/jobs/{native3d_job}/files/{filename}"})
+                        if len(files) >= limit:
+                            return files
+                        continue
+                    asset = file.get("assetPath")
+                    if not isinstance(asset, str) or not re.fullmatch(r"(assets|outputs)/[A-Za-z0-9_-][A-Za-z0-9_.-]*", asset):
+                        continue
+                    if asset.split("/", 1)[1] != filename or file.get("projectId", native_project) != native_project:
+                        continue
+                    item = {"filename": filename, "assetPath": asset, "projectId": native_project}
+                    if asset.startswith("assets/") and re.fullmatch(r"prj_[A-Za-z0-9_-]+", native_project):
+                        item["url"] = f"/api/projects/{native_project}/assets/{urllib.parse.quote(filename)}"
+                    if (re.fullmatch(r"prj_[A-Za-z0-9_-]+", native_project)
+                            and re.fullmatch(r"outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)", asset)):
+                        item["url"] = f"/api/projects/{native_project}/{asset}"
+                    files.append(item)
+                    if len(files) >= limit:
+                        return files
+                    continue
                 query = urllib.parse.urlencode({"filename": filename, "subfolder": subfolder, "type": file_type})
                 files.append({"filename": filename, "subfolder": subfolder, "type": file_type, "url": f"/api/comfy/view?{query}"})
                 if len(files) >= limit:
@@ -61,10 +87,14 @@ def completion_record(event_id, event_type, job):
         error = {"code": error.get("code"), "message": str(error.get("message") or "")[:500]}
     elif error is not None:
         error = {"message": str(error)[:500]}
+    native = "executionId" in job
     return {
+        **({"backend": job.get("backend"), "executionId": job.get("executionId")} if native else {}),
         "id": event_id, "type": event_type, "status": job.get("status"), "jobId": job.get("id"),
         "nodeId": job.get("nodeId"), "projectId": job.get("projectId"), "promptId": job.get("comfyPromptId"),
-        "stage": job.get("stage"), "error": error, "outputs": compact_outputs(job.get("outputs")),
+        "stage": job.get("stage"), "error": error,
+        "outputs": compact_outputs(job.get("outputs"), native_project=job["projectId"] if native else None,
+                                   native3d_job=job.get("id") if job.get("backend") == "native3d" else None),
         "finishedAt": job.get("finishedAt"),
     }
 
@@ -209,20 +239,23 @@ class QueueManager:
             self.paused = bool(data.get("paused", False))
             self.concurrency = self._concurrency(data.get("concurrency", self.concurrency))
             for job in self.jobs:
-                if job.get("status") in ACTIVE and not job.get("comfyPromptId"):
-                    if job.get("submissionPending") is False:
-                        job["status"] = "queued"
-                    else:
-                        # ComfyUI may have accepted a request immediately before
-                        # the process died. Missing acknowledgement is not proof
-                        # of rejection, including queues written by older builds.
-                        job.update(status="error", finishedAt=utc_now(), stage="提交结果待核对",
-                                   error=_error("COMFY_SUBMISSION_UNKNOWN", "服务中断时提交结果尚未保存，已停止自动重试以避免重复生成。",
-                                                "先核对 ComfyUI 队列和历史；确认没有已提交任务后再手动重试。"))
+                self._restore_job(job)
         except FileNotFoundError:
             self.jobs = []
         except (OSError, UnicodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"queue.json 无法恢复，已停止启动以避免重复生成：{exc}") from exc
+
+    def _restore_job(self, job):
+        if job.get("status") in ACTIVE and not job.get("comfyPromptId"):
+            if job.get("submissionPending") is False:
+                job["status"] = "queued"
+            else:
+                # ComfyUI may have accepted a request immediately before
+                # the process died. Missing acknowledgement is not proof
+                # of rejection, including queues written by older builds.
+                job.update(status="error", finishedAt=utc_now(), stage="提交结果待核对",
+                           error=_error("COMFY_SUBMISSION_UNKNOWN", "服务中断时提交结果尚未保存，已停止自动重试以避免重复生成。",
+                                        "先核对 ComfyUI 队列和历史；确认没有已提交任务后再手动重试。"))
 
     def start(self):
         with self._lock:
@@ -249,7 +282,7 @@ class QueueManager:
             job = self._find_locked(job_id)
             return _public(job)
 
-    def enqueue(self, payload):
+    def _new_job(self, payload):
         workflow = payload.get("workflow")
         plan = payload.get("plan")
         if plan is not None:
@@ -285,6 +318,10 @@ class QueueManager:
             "planState": initial_state() if plan else None,
             "clientId": str(payload.get("clientId") or uuid.uuid4()),
         }
+        return job
+
+    def enqueue(self, payload):
+        job = self._new_job(payload)
         with self._lock:
             if job["clientId"].startswith("agent:"):
                 existing = next((item for item in self.jobs if item.get("clientId") == job["clientId"] and item.get("projectId") == job["projectId"]), None)

@@ -1,0 +1,323 @@
+"""Queue substrate for the opt-in independent host. Model drivers are host-owned."""
+import copy
+import json
+import re
+import threading
+import uuid
+
+from gpu_lease import GpuLeases, job_owner, physical_device
+from workbench_lifecycle import runtime_dir, utc_now
+from workbench_queue import ACTIVE, TERMINAL, QueueManager, _public, compact_outputs
+
+
+EXECUTORS = ("native-h3-image", "native-h3-video", "native3d")
+
+
+class UnifiedNativeQueue(QueueManager):
+    """A driver declares requires_gpu, preflight(job) and run(job, grant, cancel, report).
+
+    run returns project-owned outputs only after its work has stopped. A subprocess
+    must adopt grant.worker_environment(env) before using the GPU, not claim it twice.
+    """
+    requires_canvas_generation = True
+
+    def __init__(self, path=None, *, drivers=None, leases=None, device=physical_device,
+                 concurrency=1, poll_interval=0.1):
+        self.drivers = dict.fromkeys(EXECUTORS)
+        self.unavailable = {}
+        for name, driver in (drivers or {}).items():
+            if name not in self.drivers:
+                raise ValueError(f"未知独立执行器：{name}")
+            self.drivers[name] = driver
+        self.leases = leases or GpuLeases(probe_legacy_comfy=False)
+        self.device = device
+        self._running = {}
+        self._admitting = False
+        self._closing = False
+        super().__init__(path or runtime_dir() / "unified-queue.json", adapter=self.drivers,
+                         concurrency=concurrency, poll_interval=poll_interval)
+
+    def capabilities(self):
+        return {name: {"registered": driver is not None,
+                       **({"recipe": driver.recipe_id} if getattr(driver, "recipe_id", None) else {}),
+                       "reason": None if driver is not None else self.unavailable.get(name, f"尚未接入本地执行器 {name}")}
+                for name, driver in self.drivers.items()}
+
+    def gpu_allocation(self):
+        try:
+            return self.leases.status(self.device())
+        except (OSError, RuntimeError, ValueError) as exc:
+            return {"device": None, "state": "unavailable", "owner": None, "reason": str(exc)[:500]}
+
+    def _driver(self, name):
+        if not isinstance(name, str) or name not in self.drivers:
+            raise ValueError("统一独立模式需要显式指定已支持的本地执行器。")
+        if self.drivers[name] is None:
+            raise ValueError(self.unavailable.get(name, f"尚未接入本地执行器 {name}；未入队。"))
+        return self.drivers[name]
+
+    def _job_device(self, driver, job):
+        requirement = driver.requires_gpu
+        needs_gpu = requirement(copy.deepcopy(job)) if callable(requirement) else requirement
+        if not isinstance(needs_gpu, bool):
+            raise ValueError("本地执行器未声明本次操作是否需要 GPU。")
+        if needs_gpu:
+            try:
+                return self.device()
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"无法确认本机 GPU 设备或驱动：{exc}") from exc
+        return None
+
+    def _preflight(self, job):
+        driver = self._driver(job["backend"])
+        driver.preflight(copy.deepcopy(job))
+        return self._job_device(driver, job)
+
+    def _new_job(self, payload):
+        name = payload.get("executor")
+        if (payload.get("plan") is not None or not isinstance(payload.get("workflow"), dict)
+                or not payload["workflow"] or not all(isinstance(payload.get(k), str) and payload[k].strip()
+                                                     for k in ("projectId", "nodeId"))):
+            raise ValueError("本地任务需要项目、原节点和明确的本地配方。")
+        if payload.get("shotId"):
+            raise ValueError("统一模式的镜头归档尚未接入，请从项目原节点提交。")
+        dialect = payload.get("promptDialect")
+        if dialect is not None and (name != "native-h3-video" or dialect != "h3-video-v2"):
+            raise ValueError("本地任务的提示词配方版本不受支持。")
+        job = {**super()._new_job(payload), "backend": name, "executionId": None, "device": None,
+               "requestId": self._request_id(payload), "promptDialect": dialect}
+        job["device"] = self._preflight(job)
+        return job
+
+    @staticmethod
+    def _request_id(payload):
+        request = payload.get("requestId")
+        image_request = payload.get("nativeQwenRequestId")
+        if image_request is not None:
+            if (payload.get("executor") != "native-h3-image" or (request is not None and request != image_request)
+                    or not isinstance(image_request, str) or not re.fullmatch(r"[0-9a-f]{32}", image_request)):
+                raise ValueError("已保存的图像提交标识与本次申请不匹配。")
+            request = image_request
+        if request is not None and (not isinstance(request, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request)):
+            raise ValueError("独立提交标识无效。")
+        return request
+
+    def _matching_request(self, payload):
+        if self._closing:
+            raise ValueError("统一队列正在关闭，请在工作台就绪后重试。")
+        client = payload.get("clientId")
+        request = self._request_id(payload)
+        agent = isinstance(client, str) and client.startswith("agent:")
+        if request is None and not agent:
+            return None
+        for job in self.jobs:
+            same_request = request is not None and job.get("requestId") == request
+            same_agent = agent and job.get("clientId") == client
+            if job.get("projectId") != payload.get("projectId") or not (same_request or same_agent):
+                continue
+            if (job.get("backend") != payload.get("executor") or job.get("nodeId") != payload.get("nodeId")
+                    or job.get("workflow") != payload.get("workflow") or job.get("requestId") != request
+                    or job.get("promptDialect") != payload.get("promptDialect")
+                    or payload.get("plan") is not None or payload.get("shotId")):
+                raise ValueError("这个提交标识已经绑定到另一个节点或配方。")
+            return _public(job)
+        return None
+
+    def enqueue(self, payload):
+        if not isinstance(payload, dict):
+            raise ValueError("队列请求必须是对象。")
+        with self._lock:
+            existing = self._matching_request(payload)
+            if existing:
+                return existing
+        job = self._new_job(payload)
+        with self._lock:
+            existing = self._matching_request(payload)
+            if existing:
+                return existing
+            self.jobs.append(job)
+            self._changed_locked("job.queued", job)
+            return _public(job)
+
+    def _restore_job(self, job):
+        if job.get("status") in ACTIVE:
+            job.update(status="error", stage="中断任务待核对", finishedAt=utc_now(),
+                       error={"code": "NATIVE_INTERRUPTED", "message": "保留原执行标识；未重新提交。"})
+        elif job.get("status") == "queued" and self.drivers.get(job.get("backend")) is None:
+            job["stage"] = "等待原执行器恢复"
+
+    def retry(self, job_id):
+        with self._lock:
+            job = self._find_locked(job_id)
+            if job["status"] not in {"error", "cancelled"}:
+                raise ValueError("只能重试失败或已取消的本地作业。")
+            snapshot = copy.deepcopy(job)
+        device = self._preflight(snapshot)
+        with self._lock:
+            job = self._find_locked(job_id)
+            if self._closing or job != snapshot:
+                raise ValueError("作业状态已改变，未再次入队。")
+            job.update(queueVersion=job.get("queueVersion", 0) + 1, status="queued", stage="后台队列等待中", executionId=None, leaseOwner=None, device=device,
+                       cancelRequested=False, waitingForGpu=False, gpuHolder=None, startedAt=None, finishedAt=None, progress=0, error=None)
+            self._changed_locked("job.retry", job)
+            return _public(job)
+
+    def cancel(self, job_id):
+        with self._lock:
+            job = self._find_locked(job_id)
+            if job["status"] in TERMINAL:
+                return _public(job)
+            job["cancelRequested"] = True
+            if job_id in self._running:
+                self._running[job_id][1].set()
+                job["stage"] = "正在取消本地作业"
+                self._changed_locked("job.cancel_requested", job)
+            else:
+                job.update(status="cancelled", stage="已取消", finishedAt=utc_now(), waitingForGpu=False, gpuHolder=None)
+                self._changed_locked("job.cancelled", job)
+            return _public(job)
+
+    def _run(self):
+        while not self._stop.is_set():
+            with self._lock:
+                waiting = sorted((j for j in self.jobs if j["status"] == "queued"),
+                                 key=lambda j: -j["priority"])
+            for job in waiting:
+                with self._lock:
+                    if self.paused or self._stop.is_set() or self._closing:
+                        break
+                    if job["status"] != "queued" or self.drivers.get(job.get("backend")) is None:
+                        continue
+                    if len(self._running) >= self.concurrency:
+                        for _, _, grant in self._running.values():
+                            if grant is not None and grant.device == job.get("device"):
+                                self._waiting(job, grant.owner)
+                                break
+                        else:
+                            if job.get("waitingForGpu"):
+                                job.update(stage="后台队列等待中", waitingForGpu=False, gpuHolder=None)
+                                self._changed_locked("job.waiting", job)
+                        continue
+                    self._admitting = True
+                    snapshot = copy.deepcopy(job)
+                try:
+                    self._dispatch(job, snapshot)
+                finally:
+                    with self._lock:
+                        self._admitting = False
+            self._stop.wait(self.poll_interval)
+
+    def _waiting(self, job, holder):
+        if not job.get("waitingForGpu") or job.get("gpuHolder") != holder:
+            job.update(stage="等待显卡租约", waitingForGpu=True, gpuHolder=holder)
+            self._changed_locked("job.waiting", job)
+
+    def _dispatch(self, job, snapshot):
+        # This scheduler is the only dispatcher. Cancellation, pause and retry may
+        # interleave while a driver or an on-disk lease is being checked.
+        def current():
+            return (job["status"] == "queued" and job.get("queueVersion") == snapshot.get("queueVersion")
+                    and not self.paused and not self._closing and not self._stop.is_set()
+                    and len(self._running) < self.concurrency)
+
+        grant = None
+        try:
+            run_id = uuid.uuid4().hex
+            driver = self._driver(snapshot["backend"])
+            device = self._job_device(driver, snapshot)
+            if device != snapshot.get("device"):
+                raise ValueError("设备与提交时不一致，请核对执行器后重试。")
+            if device:
+                owner = {**job_owner(snapshot["backend"], snapshot), "run": run_id, "attempt": snapshot["attempts"] + 1}
+                grant, holder = self.leases.claim(device, owner, probe_legacy_comfy=False)
+                if grant is None:
+                    with self._lock:
+                        if current():
+                            self._waiting(job, holder)
+                    return
+            driver.preflight(snapshot)
+            with self._lock:
+                if not current():
+                    return
+                job.update(status="running", stage="本地执行中", startedAt=utc_now(), executionId=run_id,
+                           leaseOwner=grant.owner if grant else None, attempts=job["attempts"] + 1,
+                           waitingForGpu=False, gpuHolder=None)
+                self._changed_locked("job.running", job)
+                cancel = threading.Event()
+                thread = threading.Thread(target=self._execute, args=(job, grant, cancel), daemon=True)
+                self._running[job["id"]] = thread, cancel, grant
+                thread.start()
+                grant = None  # The execution thread now owns release.
+        except Exception as exc:
+            with self._lock:
+                if current() or (job.get("executionId") == run_id and job["status"] == "running"):
+                    self._running.pop(job["id"], None)
+                    self._fail(job, exc)
+        finally:
+            if grant is not None:
+                grant.release()
+
+    def _fail(self, job, exc):
+        job.update(status="error", stage="本地执行失败", finishedAt=utc_now(), waitingForGpu=False,
+                   gpuHolder=None, error={"code": "NATIVE_EXECUTION_FAILED", "message": str(exc)[:1000]})
+        self._changed_locked("job.error", job)
+
+    def _execute(self, job, grant, cancel):
+        execution = job["executionId"]
+
+        def report(stage, percent):
+            with self._lock:
+                if not cancel.is_set() and job["status"] == "running" and job.get("executionId") == execution:
+                    job.update(stage=str(stage)[:160], progress=max(job["progress"], min(99, int(percent))))
+                    self._changed_locked("job.progress", job)
+        failure = release_failure = None
+        outputs = None
+        try:
+            outputs = self.drivers[job["backend"]].run(copy.deepcopy(job), grant, cancel, report)
+            if not cancel.is_set():
+                if not compact_outputs(outputs, native_project=job["projectId"],
+                                       native3d_job=job["id"] if job["backend"] == "native3d" else None):
+                    raise ValueError("本地执行器没有返回项目内的结果记录。")
+                # Fail the attempt before assigning outputs if its receipt cannot be persisted.
+                json.dumps(outputs, allow_nan=False)
+        except BaseException as exc:
+            failure = exc
+            if not isinstance(exc, Exception):
+                raise
+        finally:
+            try:
+                if (grant is not None and not grant.release()
+                        and not self.leases.reconcile_worker_release(grant.device, grant.owner, token=grant.token)):
+                    raise RuntimeError("执行器未释放已移交给子进程的 GPU 租约；保留占用。")
+            except Exception as exc:
+                release_failure = exc
+            with self._lock:
+                self._running.pop(job["id"], None)
+                if release_failure is not None:
+                    self._fail(job, release_failure)
+                elif failure is not None and not cancel.is_set():
+                    self._fail(job, failure)
+                elif cancel.is_set():
+                    job.update(status="cancelled", stage="已取消", finishedAt=utc_now())
+                    self._changed_locked("job.cancelled", job)
+                else:
+                    job.update(status="done", stage="生成完成", progress=100, finishedAt=utc_now(),
+                               outputs=copy.deepcopy(outputs), history={"outputs": copy.deepcopy(outputs)})
+                    self._changed_locked("job.done", job)
+
+    def begin_shutdown(self):
+        with self._lock:
+            if self._admitting or self._running or any(job["status"] == "queued" for job in self.jobs):
+                return False
+            self._closing = True
+            return True
+
+    def stop(self, timeout=5):
+        with self._lock:
+            self._stop.set()
+            active = list(self._running.values())
+            for _, cancel, _ in active:
+                cancel.set()
+        super().stop(timeout)
+        for thread, _, _ in active:
+            thread.join(timeout)

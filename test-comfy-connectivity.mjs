@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { probeLocalConnection, localConnectionPresentation, requestComfyStart } from './src/local-connection.js';
+import { probeLocalConnection, localConnectionPresentation, rememberLocalMode, requestComfyStart } from './src/local-connection.js';
 const response = body => ({ ok: true, status: 200, json: async () => body });
 const stalled = () => new Promise(() => {});
 for (let i = 0; i < 3; i++) {
@@ -39,4 +39,22 @@ let startOptions;
 await requestComfyStart({ fetchImpl: async (url, options) => { assert.equal(url, '/api/local-comfy/start'); startOptions = options; return response({ state: 'starting' }); } });
 assert.equal(startOptions.method, 'POST'); assert.equal(startOptions.credentials, 'same-origin');
 await assert.rejects(requestComfyStart({ fetchImpl: async () => ({ ok: false, status: 401 }) }), /会话/);
+const independentCalls = [];
+const independent = await probeLocalConnection({ fetchImpl: async url => {
+  independentCalls.push(url);
+  if (url === '/api/health') return response({ ok: true, runtimeMode: 'unified-native', executors: { native3d: { registered: false } } });
+  if (url === '/api/hardware-metrics') return response({});
+  throw new Error('Unexpected legacy or generation call');
+} });
+assert.deepEqual(independentCalls, ['/api/health', '/api/hardware-metrics']);
+assert.equal(independent.executors.native3d.registered, false);
+assert.equal(independent.online, false);
+assert.equal(localConnectionPresentation(independent).connected, true);
+const storageData = new Map();
+const storage = { setItem: (k, v) => storageData.set(k, v), getItem: k => storageData.get(k), removeItem: k => storageData.delete(k) };
+rememberLocalMode(independent, storage);
+assert.equal(rememberLocalMode({ backendOnline: null }, storage).unifiedNative, true);
+rememberLocalMode(recovered, storage);
+assert.equal(rememberLocalMode({ backendOnline: false }, storage).unifiedNative, undefined);
+console.log('UNIFIED_CONNECTIVITY_OK health and hardware only, missing drivers remain unavailable');
 console.log('COMFY_CONNECTIVITY_OK readiness before hung metrics x3, bounded requests/bodies, abort, recovery, reasons, authenticated start');

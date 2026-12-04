@@ -52,7 +52,17 @@ export function shouldReconcileCompletion(node) {
 /** Map one persisted backend job onto a generator without regressing newer runtime state. */
 export function queueJobAction(node, job) {
   if (!node || !job) return null;
-  if (node.data.queueJobId && node.data.queueJobId !== job.id) return null;
+  const image = job.backend === 'native-h3-image';
+  if (image || job.backend === 'native-h3-video') {
+    const marker = image ? node.data.nativeQwenRun?.id : node.data.nativeVideoRequestId;
+    if (!job.requestId || marker !== job.requestId) return null;
+    if (job.status === 'done' && job.executionId && job.history) {
+      return { type: 'complete', promptId: job.executionId, history: job.history, attempt: job.attempts };
+    }
+    return { type: 'patch', patch: { ...(image ? { nativeQwenUnconfirmed: false } : {}), queueJobId: job.id, promptId: job.executionId || null, status: job.status,
+      stage: job.stage, progress: job.progress, gpuHolder: job.gpuHolder || null, error: job.error?.message || null } };
+  }
+  if (node.data.nativeQwenUnconfirmed || (node.data.queueJobId && node.data.queueJobId !== job.id)) return null;
   const active = ACTIVE_STATES.has(job.status);
   if (!node.data.queueJobId && !active && node.data.promptId !== job.comfyPromptId) return null;
   if (active && ['done', 'cancelled'].includes(node.data.status) && node.data.promptId === job.comfyPromptId) return null;

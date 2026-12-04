@@ -83,6 +83,7 @@ const suites = {
     'test-thumbnail-loader.mjs',
     'test-outfit-workflow.mjs',
     'test-qwen-edit.mjs',
+    'test-native-qwen-standard.mjs',
     'test-qwen-references.mjs',
     'test-qwen-mask.mjs',
     'test-canvas-mask.mjs',

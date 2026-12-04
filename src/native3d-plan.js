@@ -28,9 +28,14 @@ export function planEdgeLayerVisible(key,mode) {
   if(key==='legacy')return mode==='regions';
   return key==='ai' || (key==='convex' && mode!=='regions') || (['concave','ao'].includes(key) && mode==='details');
 }
+export const PIXAL_VIEW_PORTS = [
+  ['image', '正视'], ['viewRight', '右视'], ['viewRear', '后视'],
+  ['viewLeft', '左视'], ['viewLid', '俯视'], ['viewBase', '仰视'],
+];
 export function nativeInputs(node,nodes,edges) {
   const find=handle=>{const edge=edges.find(e=>e.target===node?.id && e.targetHandle===handle);return nativeOutputForEdge(nodes.find(n=>n.id===edge?.source),edge);};
-  return {model:find('model'),high:find('high'),plan:find('plan')};
+  return {model:find('model'),high:find('high'),plan:find('plan'),
+    ...(node?.data.operation === 'image_to_3d' ? {views: PIXAL_VIEW_PORTS.map(([handle]) => find(handle))} : {})};
 }
 export function planRecord(job,saved,run,producerNodeId) {
   const plan=job.result?.metadata?.uvPlan;

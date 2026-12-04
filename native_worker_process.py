@@ -1,0 +1,69 @@
+"""Supervise one leased local model process until exit or acknowledged cancellation."""
+import json
+import os
+import subprocess
+
+import psutil
+
+
+def stop_worker(process, folder):
+    # Let a stage boundary acknowledge the request; an acknowledgement alone
+    # is never a reason to hand off the GPU.
+    (folder / "cancel.requested").touch()
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            children = psutil.Process(process.pid).children(recursive=True)
+        except psutil.NoSuchProcess:
+            children = []
+        # The model uses one GPU process. Stop its CPU helpers before
+        # terminating the process whose identity holds the device lease.
+        try:
+            for child in reversed(children):
+                try:
+                    child.kill()
+                except psutil.NoSuchProcess:
+                    pass
+            _, remaining = psutil.wait_procs(children, timeout=5)
+            if remaining:
+                raise RuntimeError("本地 Worker 的辅助进程未在期限内退出。")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def run_worker(command, folder, grant, cancel, report, label, env):
+    env = grant.worker_environment({**env, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
+    if cancel.is_set():
+        return False
+    with (folder / "worker.log").open("wb") as log:
+        process = subprocess.Popen(command, cwd=folder, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                   env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        last = None
+        try:
+            while process.poll() is None:
+                if cancel.wait(.1):
+                    return False
+                try:
+                    progress = json.loads((folder / "progress.json").read_bytes())
+                    stage = (str(progress["stage"])[:160], int(progress["progress"]))
+                except (OSError, KeyError, TypeError, ValueError):
+                    continue
+                if stage != last:
+                    report(*stage)
+                    last = stage
+        finally:
+            if process.poll() is None:
+                stop_worker(process, folder)
+    if cancel.is_set():
+        return False
+    if process.returncode:
+        detail = f"退出码 {process.returncode}" + (f"，最后阶段 {last[0]}" if last else "")
+        try:
+            detail += "：" + str(json.loads((folder / "error.json").read_bytes())["message"])[:600]
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+        raise RuntimeError(label + " Worker 中断，" + detail)
+    return True

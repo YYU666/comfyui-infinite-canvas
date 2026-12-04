@@ -1,0 +1,168 @@
+"""Build the standalone test distribution from the clean candidate tree and its UI."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = "0.1.0"
+BASE = "dbd7a6da56892e6a0d81ba034cb9da75e427ad4e"
+PACKAGE = "Refmuse-0.1.0-standalone-preview-windows.zip"
+WORKER_BRIDGE = frozenset({
+    "attrs", "jsonschema", "jsonschema-specifications", "referencing", "rpds-py", "typing-extensions",
+})
+RUNTIME = {
+    "standalone_preview.py", "video_workbench_launcher.py",
+    "native_h3_video_worker.py", "native_h3_worker.py", "native3d_pixal_worker.py",
+}
+EXCLUDED_ENTRYPOINTS = {
+    "install.bat", "install.py", "workbench_start.py", "stop.py",
+    "workbench_update_helper.py", "agent_cli.py", "agent_mcp.py",
+}
+DOCS = {"README.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "RELEASE.md", "docs/PIXAL3D_PREVIEW.md"}
+DATA = {"native_h3_video_recipe.json", "models/manifest.json", "requirements.lock", "start-preview.cmd"}
+SENSITIVE = re.compile(
+    rb"(?:[A-Z]:[/\\]+Users[/\\]+(?!Public[/\\])|/home/[^/\s]+/|"
+    rb"gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{35,}|"
+    rb"-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----|sk-[A-Za-z0-9_-]{32,}|"
+    rb"(?:[A-Z]:[/\\]+H3_Workbench|\.gemini[/\\]antigravity|\.codex[/\\]+worktrees))",
+    re.I,
+)
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(ROOT), *args])
+
+
+def runtime_sources(tracked):
+    pending = sorted(RUNTIME)
+    selected = set()
+    while pending:
+        name = pending.pop()
+        if name in selected:
+            continue
+        selected.add(name)
+        source = git("show", "HEAD:" + name)
+        for node in ast.walk(ast.parse(source, filename=name)):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                for candidate in (module.replace(".", "/") + ".py", module.split(".")[0] + ".py"):
+                    if candidate in tracked and candidate not in selected and candidate not in EXCLUDED_ENTRYPOINTS:
+                        pending.append(candidate)
+    return selected
+
+
+def json_bytes(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def worker_bridge_lock(host_lock):
+    blocks = re.split(r"\n\n+", host_lock.decode("utf-8"))
+    selected = {block.split("==", 1)[0]: block.strip() for block in blocks if "==" in block}
+    if not WORKER_BRIDGE <= selected.keys():
+        raise RuntimeError("The six Worker bridge packages must exist in requirements.lock.")
+    return ("--require-hashes\n\n" + "\n\n".join(selected[name] for name in sorted(WORKER_BRIDGE)) + "\n").encode("utf-8")
+
+
+def verify_members(members):
+    # Imported legacy helpers may be needed as modules only; named entry points
+    # outside this runtime graph and model/install trees are never distributed.
+    for name, content in members.items():
+        parts = name.casefold().split("/")
+        if name in EXCLUDED_ENTRYPOINTS or any(x in parts for x in ("comfy-nodes", "node_modules", "fixtures", "test-fixtures", "verification", "runtime")):
+            raise RuntimeError("Excluded distribution member: " + name)
+        if name.endswith((".exe", ".dll", ".pyd", ".so", ".lib", ".dylib", ".whl", ".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".onnx", ".mp4", ".png", ".log", ".map")):
+            raise RuntimeError("Excluded binary or private media member: " + name)
+        if SENSITIVE.search(content) and not name.endswith(".ico"):
+            raise RuntimeError("Review potential private content in " + name)
+
+
+def build(output):
+    if git("status", "--porcelain=v1"):
+        raise RuntimeError("Package only a clean committed candidate.")
+    head = git("rev-parse", "HEAD").decode().strip()
+    if git("rev-list", "--count", BASE + "..HEAD").strip() != b"1" or git("rev-parse", "HEAD^").decode().strip() != BASE:
+        raise RuntimeError("Preview must contain exactly one reviewed commit atop the public base.")
+    entries = git("ls-tree", "-rz", "--full-tree", "HEAD").split(b"\0")
+    tracked = {}
+    for entry in filter(None, entries):
+        meta, name = entry.split(b"\t", 1)
+        tracked[name.decode()] = meta.split()[0]
+    files = runtime_sources(tracked) | DOCS | DATA | {name for name in tracked if name.startswith("schema/")}
+    if any(tracked.get(name) not in {b"100644", b"100755"} for name in files):
+        raise RuntimeError("Missing source, or source outside the tracked regular files.")
+    members = {name: git("show", "HEAD:" + name) for name in sorted(files)}
+    recipe = json.loads(members["native_h3_video_recipe.json"])
+    weights = {value for node in recipe.values() for value in node["inputs"].values()
+               if isinstance(value, str) and value.endswith(".safetensors")}
+    original = json.loads(members["models/manifest.json"])
+    rows = [row for row in original["files"] if Path(row["path"]).name in weights]
+    if len(rows) != 5 or {Path(row["path"]).name for row in rows} != weights:
+        raise RuntimeError("The standalone H3 five-weight manifest must be complete.")
+    members["models/manifest.json"] = json_bytes({"files": rows})
+    members["requirements-h3-worker-bridge.lock"] = worker_bridge_lock(members["requirements.lock"])
+    version = json.loads(git("show", "HEAD:package.json"))["version"]
+    app = ast.parse(members["workbench_lifecycle.py"])
+    app_version = next(ast.literal_eval(node.value) for node in app.body if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == "APP_VERSION" for target in node.targets))
+    if {version, app_version} != {VERSION}:
+        raise RuntimeError("Mismatched preview versions.")
+
+    dist = ROOT / "dist"
+    marker = json.loads((dist / "standalone-preview.json").read_bytes())
+    if marker.get("version") != VERSION or marker.get("commit") != head or not marker.get("inventory"):
+        raise RuntimeError("Build the audited standalone UI from this commit.")
+    dist_files = {path.relative_to(dist).as_posix(): path for path in dist.rglob("*") if path.is_file()}
+    license_files = {name for row in marker["inventory"] for name in row["paths"]}
+    if not license_files <= dist_files.keys() or "index.html" not in dist_files:
+        raise RuntimeError("Missing browser bundle notices or entry point.")
+    for name, path in sorted(dist_files.items()):
+        if path.is_symlink() or not (name in {"index.html", "companion.html", "standalone-preview.json", "favicon.ico", "favicon.svg"}
+                                     or name.startswith(("assets/", "licenses/"))):
+            raise RuntimeError("Unexpected frontend file: " + name)
+        members["dist/" + name] = path.read_bytes()
+
+    members["standalone-package.json"] = json_bytes({"version": VERSION, "base": BASE, "commit": head})
+    verify_members(members)
+    manifest = {"version": VERSION, "base": BASE, "commit": head,
+                "files": [{"path": name, "bytes": len(data), "sha256": sha(data)} for name, data in sorted(members.items())]}
+    contents = {**members, "release-files.json": json_bytes(manifest)}
+    output.mkdir(parents=True, exist_ok=True)
+    archive = output / PACKAGE
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zip_output:
+        for name, data in sorted(contents.items()):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            zip_output.writestr(info, data)
+    with zipfile.ZipFile(archive) as package:
+        if package.testzip() or any(sha(package.read(row["path"])) != row["sha256"] for row in manifest["files"]):
+            raise RuntimeError("Archive verification failed.")
+    digest = sha(archive.read_bytes())
+    (output / (PACKAGE + ".sha256")).write_text(f"{digest}  {PACKAGE}\n", encoding="ascii", newline="\n")
+    (output / "release-files.json").write_bytes(contents["release-files.json"])
+    print(json.dumps({"name": PACKAGE, "version": VERSION, "commit": head, "members": len(contents),
+                      "bytes": archive.stat().st_size, "sha256": digest, "frontendPackages": len(marker["inventory"])}))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / ".release" / "standalone")
+    build(parser.parse_args().output)

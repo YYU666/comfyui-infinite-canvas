@@ -1,3 +1,4 @@
+import { standalonePreview } from './standalone-preview.js';
 export const LOCAL_RECONNECTED = 'refmuse-local-reconnected';
 export const LOCAL_START_URL = 'refmuse-canvas://start';
 export const EMPTY_METRICS = { vramUsed: null, vramTotal: null, gpuPercent: null, gpuName: null, gpuIndex: null, cpuPercent: null, ramUsed: null, ramTotal: null };
@@ -10,6 +11,21 @@ function hardwareMetrics(value) {
   }
   if (typeof value?.gpuName === 'string') result.gpuName = value.gpuName.slice(0, 160);
   return result;
+}
+
+// sessionStorage is scoped to this origin and tab. A disconnected reload of an independent
+// page must not invoke the ordinary protocol launcher. Successful legacy health clears it.
+export function rememberLocalMode(status, storage) {
+  try {
+    storage ??= window.sessionStorage;
+    if (status.backendOnline === true) {
+      if (status.unifiedNative) storage.setItem('refmuse-local-mode', 'unified-native');
+      else storage.removeItem('refmuse-local-mode');
+    } else if (storage.getItem('refmuse-local-mode') === 'unified-native') {
+      return { ...status, unifiedNative: true };
+    }
+  } catch { /* A blocked storage API still allows in-memory mode tracking. */ }
+  return status;
 }
 
 // Probe only reads. Never replay project writes or generation after a lost response.
@@ -31,6 +47,13 @@ async function probeReadiness({ fetchImpl = fetch, signal } = {}) {
       return response.ok ? hardwareMetrics(await response.json()) : { ...EMPTY_METRICS };
     } catch { return { ...EMPTY_METRICS }; }
   };
+  if (health.runtimeMode === 'unified-native') {
+    const image = health.executors?.['native-h3-image'];
+    const ready = image?.registered === true && image.recipe === 'qwen21-standard-edit-40-v1';
+    return { online: false, backendOnline: true, unifiedNative: true, comfyEnabled: false,
+      nativeQwen: { ready, missing: ready ? [] : [image?.reason || '未配置独立 Qwen 标准版执行器'] },
+      state: 'unified_native', label: '独立工作台已连接', executors: health.executors || {}, metrics: { ...EMPTY_METRICS } };
+  }
   if (health.native3dOnly === true) {
     const unavailable = async (label, sessionRefreshed = false) => ({ online: false, backendOnline: true,
       native3dOnly: true, native3dOnline: false, comfyEnabled: false, sessionRefreshed, label, metrics: await readHardware() });
@@ -108,7 +131,7 @@ export async function probeLocalConnection({ fetchImpl = fetch, signal, onStatus
   catch { next = { online: false, backendOnline: null, state: 'connection_timeout', label: '连接检查超时，请点击重试；当前画布已保留。', metrics: { ...EMPTY_METRICS } }; }
   if (signal?.aborted) return next;
   onStatus?.(next); // Publish readiness before optional monitoring can stall.
-  if (!next.backendOnline) return next;
+  if (!next.backendOnline || standalonePreview) return next;
   try {
     const metrics = await boundedRead(async childSignal => {
       const response = await fetchImpl('/api/hardware-metrics', { signal: childSignal, credentials: 'same-origin', cache: 'no-store' });
@@ -137,8 +160,8 @@ export function requestLocalStart() {
 }
 
 export function localConnectionPresentation(server, starting = false) {
-  const text = server.native3dOnline && !server.online ? '本地 3D 已连接' : server.online ? (server.comfy?.degraded ? '已连接·素材库停用' : '本地已连接')
+  const text = server.unifiedNative && server.backendOnline ? '独立工作台已连接' : server.native3dOnline && !server.online ? '本地 3D 已连接' : server.online ? (server.comfy?.degraded ? '已连接·素材库停用' : '本地已连接')
     : starting || server.state === 'starting' ? '正在启动…' : server.state === 'session_error' ? '会话异常'
     : server.state === 'connection_timeout' ? '连接超时' : ['exited', 'failed', 'timeout', 'port_conflict'].includes(server.state) ? '启动失败' : '本地未连接';
-  return { connected: Boolean(server.online), text };
+  return { connected: Boolean(server.online || (server.unifiedNative && server.backendOnline)), text };
 }

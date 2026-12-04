@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { chromium, samePath } from '../test-browser.mjs';
+
+assert.ok(process.argv[2], 'Pass a candidate ZIP path');
+const zip = path.resolve(process.argv[2]);
+const python = process.env.H3_TEST_PYTHON || 'python';
+const work = await mkdtemp(path.join(tmpdir(), 'refmuse-preview-smoke-'));
+const app = path.join(work, 'app');
+const state = path.join(work, 'state');
+const tripwire = path.join(work, 'tripwire');
+const audit = path.join(work, 'unexpected-runtime-activity');
+let server, browser, stop, base, token;
+let logs = '';
+const until = async (fn, label) => {
+  for (let i = 0; i < 180; i++) {
+    const value = await fn();
+    if (value) return value;
+    await delay(100);
+  }
+  throw new Error(label + ' timed out');
+};
+
+const request = async (route, payload) => {
+  const reply = await fetch(base + route, {
+    method: payload ? 'POST' : 'GET',
+    headers: { 'X-H3-Token': token, ...(payload ? { 'Content-Type': 'application/json' } : {}) },
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
+  });
+  const result = await reply.json();
+  if (!reply.ok) throw Object.assign(new Error(result.message || result.error), { code: result.code, status: reply.status });
+  return result;
+};
+async function launch(file) {
+  logs = '';
+  server = spawn(python, [file, '--state-dir', state, '--no-browser'], {
+    cwd: app, stdio: ['ignore', 'pipe', 'pipe'], env: {
+      ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1', PYTHONPATH: tripwire,
+      REFMUSE_SMOKE_TRIPWIRE: audit, H3_WORKBENCH_TEST_MODE: '1',
+      H3_GPU_LEASE_DIR: path.join(work, 'unused-leases'),
+      REFMUSE_H3_VIDEO_PYTHON: python, REFMUSE_H3_VIDEO_ENGINE: path.join(work, 'absent-engine'),
+      REFMUSE_H3_VIDEO_MODELS: path.join(work, 'absent-models'),
+      REFMUSE_QWEN_IMAGE: '1', REFMUSE_H3_IMAGE_PYTHON: python,
+      REFMUSE_H3_IMAGE_ENGINE: path.join(work, 'absent-engine'),
+      REFMUSE_H3_IMAGE_MODELS: path.join(work, 'absent-models'), REFMUSE_H3_IMAGE_TEXT_ENCODERS: '',
+    },
+  });
+  for (const stream of [server.stdout, server.stderr]) stream.on('data', chunk => { logs = (logs + chunk).slice(-8000); });
+  const instance = await until(async () => {
+    if (server.exitCode !== null || server.signalCode !== null) throw new Error('Packaged server exited');
+    try { return JSON.parse(await readFile(path.join(state, 'runtime', 'instance.json'), 'utf8')); }
+    catch { return null; }
+  }, 'cold preview startup');
+  base = 'http://127.0.0.1:' + instance.port;
+  token = instance.token;
+  const health = await request('/api/health');
+  assert.equal(health.pid, instance.pid);
+  assert.ok(samePath(health.projectsRoot, path.join(state, 'projects')));
+  stop = async () => {
+    const proc = server;
+    await request('/api/shutdown', {});
+    await until(() => proc.exitCode !== null || proc.signalCode !== null, 'packaged preview shutdown');
+    stop = null;
+    server = null;
+  };
+  assert.equal(health.version, '0.1.0');
+  assert.equal(health.runtimeMode, 'unified-native');
+  assert.equal(health.standalonePreview, true);
+  assert.equal(health.comfy.enabled, false);
+  assert.equal(health.executors['native-h3-image'].registered, false);
+  assert.equal(health.executors['native-h3-video'].registered, false);
+  assert.equal(health.executors['native-h3-video'].reason.match(/\.safetensors/g)?.length, 5);
+}
+
+try {
+  await mkdir(tripwire);
+  await writeFile(path.join(tripwire, 'sitecustomize.py'), [
+    'import os', 'import sys', '',
+    'def probe(event, args):',
+    '    allowed = True',
+    '    if event == "subprocess.Popen":',
+    '        command = args[1]',
+    '        allowed = isinstance(command, str) and command.lower().split(" ", 1)[0] in ("icacls", "icacls.exe")',
+    '    if event == "socket.connect":',
+    '        address = args[1]',
+    '        allowed = isinstance(address, tuple) and address[0] == "127.0.0.1" and address[1] != 8188 and address[1] not in range(8790, 8800)',
+    '    if not allowed:',
+    '        with open(os.environ["REFMUSE_SMOKE_TRIPWIRE"], "a", encoding="ascii") as log:',
+    '            log.write(event + "\\n")',
+    '        raise RuntimeError("Blocked preview runtime activity: " + event)',
+    '', 'sys.addaudithook(probe)', '',
+  ].join('\n'));
+  const extract = spawnSync(python, ['-m', 'zipfile', '-e', zip, app], { encoding: 'utf8', timeout: 20000 });
+  assert.equal(extract.status, 0, extract.stderr || 'Could not extract package');
+  const packageId = JSON.parse(await readFile(path.join(app, 'standalone-package.json'), 'utf8'));
+  await launch('standalone_preview.py');
+  const blocked = error => error.code === 'PREVIEW_UNAVAILABLE' && error.status === 409;
+  for (const endpoint of ['/api/comfy/system_stats', '/api/updates/check', '/api/hardware-metrics',
+    '/api/queue/gpu', '/api/thumbnails?filename=nonproject.png']) {
+    await assert.rejects(request(endpoint), blocked);
+  }
+  await assert.rejects(request('/api/local-comfy/start', {}), blocked);
+  await assert.rejects(request('/api/native3d/jobs', {}), blocked);
+  assert.deepEqual(await request('/api/settings'), { notifications: true, updates: { autoCheck: false } });
+
+  const unexpected = [], errors = [];
+  browser = await chromium.launch({ headless: true,
+    args: ['--disable-gpu', '--disable-background-networking', '--disable-component-update', '--disable-sync'] });
+  const open = async () => {
+    const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1400, height: 980 } });
+    await context.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== base || /^\/api\/(?:comfy(?:\/|$)|local-comfy|updates|hardware-metrics|queue\/gpu)/.test(url.pathname)) {
+        unexpected.push(url.pathname);
+        return route.abort();
+      }
+      return route.continue();
+    });
+    const page = await context.newPage();
+    page.on('pageerror', error => errors.push(error.message));
+    await page.goto(base);
+    return { context, page };
+  };
+  let counter = 0;
+  const invoke = async (projectId, tool, args) => {
+    const binding = await until(async () => {
+      try { return await request('/api/agent/canvas/current?projectId=' + projectId); }
+      catch (error) { if (error.code === 'NO_VISIBLE_CANVAS') return null; throw error; }
+    }, 'active page bridge');
+    const opId = 'preview_smoke_' + ++counter;
+    await request('/api/agent/canvas/commands', { ...binding, opId, tool, args });
+    return until(async () => {
+      const value = await request('/api/agent/canvas/commands/' + opId);
+      return value.status === 'done' ? value.result : null;
+    }, tool);
+  };
+  const initial = await open();
+  await initial.page.locator('.launcher-new').click();
+  await initial.page.getByLabel('项目名称').fill('Standalone preview fixture');
+  await initial.page.locator('form').getByRole('button', { name: '确定' }).click();
+  const id = await until(async () => (await request('/api/projects')).projects.find(row => row.name === 'Standalone preview fixture')?.id, 'saved project');
+  assert.equal((await invoke(id, 'canvas_get_state', {})).ok, true);
+  const native = await invoke(id, 'canvas_native3d_capabilities', {});
+  assert.equal(native.capabilities.unifiedNative, true);
+  assert.equal(native.capabilities.operations.image_to_3d.ready, false);
+  const media = await invoke(id, 'canvas_create_node', { preset: 'image_asset', x: 120, y: 80 });
+  const adjust = await invoke(id, 'canvas_create_node', { preset: 'color_adjust', x: 500, y: 80 });
+  assert.equal(media.ok, true, JSON.stringify(media));
+  assert.equal(adjust.ok, true, JSON.stringify(adjust));
+  const node = nodeId => initial.page.locator('[data-id="' + nodeId + '"]');
+  const png = await initial.page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 64;
+    canvas.height = 48;
+    const context = canvas.getContext('2d');
+    context.fillStyle = 'rgb(100,150,200)';
+    context.fillRect(0, 0, 64, 48);
+    return canvas.toDataURL('image/png').split(',')[1];
+  });
+  await node(media.node.id).locator('input[type=file]').setInputFiles({
+    name: 'synthetic.png', mimeType: 'image/png', buffer: Buffer.from(png, 'base64'),
+  });
+  const persisted = async nodeId => (await request('/api/projects/' + id)).canvas.nodes.find(n => n.id === nodeId)?.data;
+  await until(async () => (await persisted(media.node.id))?.assetPath, 'project image upload');
+  const linked = await invoke(id, 'canvas_connect_nodes', { sourceId: media.node.id, targetId: adjust.node.id });
+  assert.equal(linked.ok, true, JSON.stringify(linked));
+  const change = await invoke(id, 'canvas_update_node', { nodeId: adjust.node.id, settings: { brightness: 10 } });
+  assert.equal(change.ok, true, JSON.stringify(change));
+  const adjustCard = node(adjust.node.id);
+  await adjustCard.locator('.image-process-preview img').waitFor();
+  const toggle = adjustCard.getByRole('button', { name: '调整设置', exact: true });
+  if (await toggle.count() && await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+  await adjustCard.getByRole('button', { name: '输出 PNG' }).click();
+  const processed = await until(async () => (await persisted(adjust.node.id))?.processedAssetPath, 'saved CPU output');
+  const pixel = await initial.page.evaluate(async url => {
+    const frame = await createImageBitmap(await (await fetch(url)).blob());
+    const canvas = document.createElement('canvas');
+    canvas.width = frame.width;
+    canvas.height = frame.height;
+    const context = canvas.getContext('2d');
+    context.drawImage(frame, 0, 0);
+    return Array.from(context.getImageData(0, 0, 1, 1).data);
+  }, '/api/projects/' + id + '/' + processed);
+  assert.deepEqual(pixel, [126, 176, 226, 255]);
+
+  const paint = await invoke(id, 'canvas_create_node', { preset: 'paint', x: 870, y: 160 });
+  assert.equal(paint.ok, true, JSON.stringify(paint));
+  const paintNodeId = paint.node.id;
+  const paintCommand = async (action, parameters = {}) => {
+    const reply = await invoke(id, 'canvas_paint', { nodeId: paintNodeId, action, ...parameters });
+    assert.equal(reply.ok, true, JSON.stringify(reply));
+    return reply;
+  };
+  const paintEditor = await paintCommand('open');
+  const brushes = paintEditor.brushes.map(brush => brush.id);
+  assert.deepEqual(brushes, [
+    'hard-round', 'soft-air', 'pencil-2b', 'charcoal', 'flat-paint', 'watercolor', 'marker', 'pixel',
+    'flex-ink', 'twin-line', 'broken-chalk', 'bristle-dry', 'speckle-spray',
+  ].map(id => 'builtin-' + id));
+  await paintCommand('configure', { brushId: 'builtin-hard-round', color: '#991d2a', size: 20 });
+  await paintCommand('stroke', { points: [{ x: 48, y: 56, pressure: 1 }, { x: 152, y: 104, pressure: 1 }] });
+  if (!await initial.page.getByTestId('paint-layers').isVisible()) {
+    await initial.page.getByTestId('paint-layers-panel-toggle').click();
+  }
+  await initial.page.getByTestId('paint-tab-layers').click();
+  await initial.page.getByTestId('paint-add-layer').click();
+  await paintCommand('configure', { brushId: 'builtin-bristle-dry', color: '#164b99', size: 35 });
+  await paintCommand('stroke', { points: [{ x: 94, y: 125, pressure: 0.55 }, { x: 182, y: 198, pressure: 0.9 }] });
+  await paintCommand('close');
+  const paintData = await persisted(paintNodeId);
+  const layerAssets = paintData.layers.map(layer => layer.assetPath);
+  assert.equal(layerAssets.length, 2);
+  assert.equal(new Set([...layerAssets, paintData.assetPath]).size, 3);
+  const verifyLayerFiles = async () => {
+    for (const asset of [...layerAssets, paintData.assetPath]) {
+      assert.match(asset, /^assets\/[a-f0-9]{64}\.png$/);
+      const response = await fetch(base + '/api/projects/' + id + '/' + asset, { headers: { 'X-H3-Token': token } });
+      assert.equal(response.status, 200);
+      const file = Buffer.from(await response.arrayBuffer());
+      assert.equal(createHash('sha256').update(file).digest('hex'), path.basename(asset, '.png'));
+    }
+  };
+  await verifyLayerFiles();
+
+  const qwen = await invoke(id, 'canvas_create_node', { preset: 'qwen_edit', x: 120, y: 550 });
+  assert.equal(qwen.ok, true, JSON.stringify(qwen));
+  await assert.rejects(request('/api/queue', { projectId: id, nodeId: qwen.node.id, executor: 'native-h3-image',
+    requestId: 'a'.repeat(32), workflow: { unavailable: true } }), error => /Qwen|缺少/.test(error.message));
+  assert.equal((await invoke(id, 'canvas_connect_nodes', { sourceId: media.node.id, targetId: qwen.node.id })).ok, true);
+  assert.equal((await invoke(id, 'canvas_update_node', { nodeId: qwen.node.id, prompt: 'Keep the color fixture sharp.' })).ok, true);
+  const attempt = await invoke(id, 'canvas_generate_node', { nodeId: qwen.node.id, wait: false });
+  assert.equal(attempt.ok, false);
+  assert.match(JSON.stringify(attempt), /缺少配置|尚未就绪|执行器/);
+  assert.deepEqual((await request('/api/queue')).jobs, []);
+  assert.ok((await invoke(id, 'canvas_get_state', {})).nodes.some(node => node.id === qwen.node.id));
+  await initial.context.close();
+  await stop();
+
+  await launch('video_workbench_launcher.py');
+  const restarted = await open();
+  await restarted.page.locator('.project-entry').filter({ hasText: 'Standalone preview fixture' })
+    .getByRole('button', { name: '打开' }).click();
+  const reopened = await invoke(id, 'canvas_get_state', {});
+  assert.ok(reopened.nodes.some(node => node.id === qwen.node.id));
+  assert.equal((await persisted(adjust.node.id))?.processedAssetPath, processed);
+  assert.deepEqual((await persisted(paintNodeId))?.layers.map(layer => layer.assetPath), layerAssets);
+  assert.deepEqual((await paintCommand('open')).layers.map(layer => layer.id), paintData.layers.map(layer => layer.id));
+  await verifyLayerFiles();
+  assert.deepEqual((await request('/api/queue')).jobs, []);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(unexpected, []);
+  await assert.rejects(readFile(audit), { code: 'ENOENT' });
+  await restarted.context.close();
+  await stop();
+  console.log(JSON.stringify({ version: packageId.version, commit: packageId.commit, coldStartup: true,
+    directLauncherConstrained: true, actualPage: true, agentMissingFilesRejected: true, h3MissingWeights: 5,
+    projectReopen: true, imageProcessPixel: pixel, paintLayers: layerAssets.length, paintBrushes: brushes.length,
+    pixalMissingRuntimeDeclined: true, emptyQueue: true, noUnexpectedRuntimeCalls: true }));
+} catch (error) {
+  console.error(logs);
+  throw error;
+} finally {
+  if (browser) await browser.close();
+  if (stop) await stop().catch(() => {});
+  if (server && server.exitCode === null && server.signalCode === null) server.kill();
+  const resolved = path.resolve(work);
+  assert.ok(resolved.startsWith(path.resolve(tmpdir()) + path.sep) && path.basename(resolved).startsWith('refmuse-preview-smoke-'));
+  await rm(resolved, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+}

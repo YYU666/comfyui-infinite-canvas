@@ -49,6 +49,11 @@ export function selectFirstPassVideo(files) {
 }
 
 export function selectCompletedVideo(mode, files) {
+  if (mode === 'text') {
+    const native = files.find(file => file.type === 'output' && file.videoReceipt && file.nativeProjectId
+      && /^H3_Video_[a-f0-9]{32}\.mp4$/.test(file.filename) && file.assetPath === `outputs/${file.filename}`);
+    if (native) return native;
+  }
   if (mode === 'videoSuperResolution') {
     return selectVideoSuperResolutionVideo(files);
   }

@@ -56,9 +56,11 @@ def parser():
             command.add_argument("b")
     commands.add_parser("protocol")
     commands.add_parser("schema")
-    start = commands.add_parser("start", help="确保本地画布和 ComfyUI 已就绪，再返回地址；不打开额外网页。")
+    start = commands.add_parser("start", help="按所选模式启动本地工作台，返回就绪状态和地址。")
     start.add_argument("--timeout", type=float, default=120, help="等待服务就绪的秒数，最多 600 秒。")
-    start.add_argument("--native3d-only", action="store_true", help="仅启动画布，不启动或等待ComfyUI；当前Python须已安装画布服务依赖。")
+    modes = start.add_mutually_exclusive_group()
+    modes.add_argument("--unified-native", action="store_true", help="启动统一独立执行队列，禁用 ComfyUI。")
+    modes.add_argument("--native3d-only", action="store_true", help="仅启动画布，不启动或等待ComfyUI；当前Python须已安装画布服务依赖。")
     return root
 
 
@@ -75,7 +77,12 @@ def main(argv=None):
         from workbench_lifecycle import ensure_workbench
         if args.url or args.token:
             raise ValueError("start 使用本地实例配置，不接受 --url 或 --token。")
-        result = ensure_workbench(args.timeout, native3d_only=True) if args.native3d_only else ensure_workbench(args.timeout)
+        options = {}
+        if args.unified_native:
+            options["unified_native"] = True
+        elif args.native3d_only:
+            options["native3d_only"] = True
+        result = ensure_workbench(args.timeout, **options)
     elif args.command in {"protocol", "schema"}:
         result = protocol_resource() if args.command == "protocol" else schema_resource()
     else:

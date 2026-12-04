@@ -126,3 +126,19 @@ console.log('CANVAS_MCP_QUEUE_OK paused=true gpuBusy=true promptless=true termin
   node.data.status='completed';
   assert.equal((await waitForNodeForMcp(latest,{nodeId:node.id,jobId:response.jobId},fastWait)).pending,false);
 }
+
+
+{
+  const { latest, node } = fixture();
+  Object.assign(node.data, { nativeVideoRequestId: 'request', queueJobId: 'job-current', promptId: 'run-current', status: 'done' });
+  const card = (id, jobId, run) => ({ id, type: 'media', data: { videoReceipt: { owner: { jobId, run } } } });
+  latest.current.nodesRef.current.push(card('old-card', 'job-old', 'run-old'), card('new-card', 'job-current', 'run-current'));
+  latest.current.edgesRef.current = ['old-card', 'new-card'].map(target => ({ source: node.id, targetHandle: 'preview', target }));
+  const wait = () => waitForNodeForMcp(latest, { nodeId: node.id, jobId: 'job-current', timeoutMs: 10 }, fastWait);
+  assert.equal((await wait()).resultNode.id, 'new-card');
+  node.data.status = 'error';
+  assert.equal((await wait()).resultNode, null);
+  node.data.status = 'running';
+  assert.equal((await wait()).resultNode, null);
+  await assert.rejects(waitForNodeForMcp(latest, { nodeId: node.id, jobId: 'other' }, fastWait), /任务已更换/);
+}

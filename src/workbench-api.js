@@ -1240,7 +1240,7 @@ async function parseResponse(response) {
   try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
   if (!response.ok) {
     const detail = data?.node_errors ? `\n${JSON.stringify(data.node_errors)}` : '';
-    throw new Error(`${data?.error?.message || data?.error || `请求失败 (${response.status})`}${detail}`);
+    throw Object.assign(new Error(`${data?.error?.message || data?.message || data?.error || `请求失败 (${response.status})`}${detail}`), { status: response.status, code: data?.code });
   }
   return data;
 }
@@ -1338,10 +1338,10 @@ export function queuePrompt(workflow, clientId) {
   });
 }
 
-export async function enqueueGeneration({ workflow, plan, projectId, nodeId, clientId, priority = 0 }) {
+export async function enqueueGeneration({ workflow, plan, projectId, nodeId, clientId, priority = 0, executor, requestId, promptDialect }) {
   const response = await fetch('/api/queue', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ workflow, plan, projectId, nodeId, clientId, priority }),
+    body: JSON.stringify({ workflow, plan, projectId, nodeId, clientId, priority, executor, requestId, promptDialect }),
   });
   return parseResponse(response);
 }
@@ -1360,13 +1360,13 @@ export async function cancelGenerationJob(jobId) {
 
 export async function cancelGeneration(node) {
   if (node?.queueJobId) return cancelGenerationJob(node.queueJobId);
-  if (node?.promptId) return cancelPrompt(node.promptId);
+  if (node?.promptId && !node.nativeVideoRequestId && !node.nativeQwenRun) return cancelPrompt(node.promptId);
   // Upload/submit flight has no remote target yet. The caller invalidates its
   // local attempt; a global interrupt here could cancel somebody else's GPU job.
   return { cancelled: 'local' };
 }
 
-const QUEUE_EVENTS = ['job.queued', 'job.started', 'job.submitted', 'job.progress', 'job.running', 'job.finishing', 'job.done', 'job.error', 'job.cancelled', 'job.retry', 'job.priority', 'queue.cleared'];
+const QUEUE_EVENTS = ['job.waiting', 'job.cancel_requested', 'job.queued', 'job.started', 'job.submitted', 'job.progress', 'job.running', 'job.finishing', 'job.done', 'job.error', 'job.cancelled', 'job.retry', 'job.priority', 'queue.cleared'];
 export function openQueueEvents(handlers = {}) {
   let source;
   const connect = () => {
@@ -1401,6 +1401,15 @@ export function getHistory(maxItems = 60) {
 }
 
 export function viewUrl(file) {
+  if (/^prj_[A-Za-z0-9_-]+$/.test(file.nativeProjectId || '') && /^(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png$/.test(file.filename)
+      && (!file.assetPath || file.assetPath === 'outputs/' + file.filename)) {
+    return '/api/projects/' + file.nativeProjectId + '/outputs/' + file.filename;
+  }
+  if (file.nativeProjectId || file.videoReceipt) {
+    if (!/^prj_[A-Za-z0-9_-]+$/.test(file.nativeProjectId) || !/^H3_Video_[a-f0-9]{32}\.mp4$/.test(file.filename)
+        || file.assetPath !== `outputs/${file.filename}`) throw new Error('本地视频缺少有效的项目归属。');
+    return `/api/projects/${file.nativeProjectId}/${file.assetPath}`;
+  }
   const query = new URLSearchParams({
     filename: file.filename || '', subfolder: file.subfolder || '', type: file.type || 'output',
   });
@@ -1415,7 +1424,7 @@ function extractMedia(historyEntry, kind) {
       if (!Array.isArray(value)) continue;
       for (const file of value) {
         if (file && typeof file === 'object' && 'filename' in file && 'subfolder' in file && 'type' in file && extensions.test(file.filename)) {
-          files.push({ ...file, url: viewUrl(file) });
+          files.push({ ...file, ...(file.nativeProjectId ? { assetPath: file.assetPath || "outputs/" + file.filename } : {}), url: viewUrl(file) });
         }
       }
     }
@@ -1428,7 +1437,7 @@ export function extractVideos(historyEntry) {
 }
 
 export function extractImages(historyEntry) {
-  return extractMedia(historyEntry, 'image').filter((file) => /^H3_(?:Image(?:_HD)?|MOSS_Image|MOSSPose(?:_Identity)?|Flux3Klein(?:_Edit)?|IdentityV2|Qwen21Edit|CharacterSheet|LocalRealism|OutfitQuad|OutfitSingle|OutfitHD)/i.test(file.filename));
+  return extractMedia(historyEntry, 'image').filter((file) => file.nativeProjectId || /^H3_(?:Image(?:_HD)?|MOSS_Image|MOSSPose(?:_Identity)?|Flux3Klein(?:_Edit)?|IdentityV2|Qwen21Edit|CharacterSheet|LocalRealism|OutfitQuad|OutfitSingle|OutfitHD)/i.test(file.filename));
 }
 
 async function waitForOutfitPrompt(promptId) {

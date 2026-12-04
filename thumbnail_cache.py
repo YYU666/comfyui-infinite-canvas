@@ -38,10 +38,11 @@ def _relative(value, *, nested=False, empty=False):
 
 
 class ThumbnailCache:
-    def __init__(self, root, store, comfy_url):
+    def __init__(self, root, store, comfy_url, *, comfy_enabled=True):
         self.root = Path(root)
         self.store = store
         self.comfy_url = comfy_url
+        self.comfy_enabled = comfy_enabled
         self.slots = threading.BoundedSemaphore(2)
         self.prune_lock = threading.Lock()
         self.last_prune = 0
@@ -137,6 +138,8 @@ class ThumbnailCache:
         return result
 
     def _comfy(self, query):
+        if not self.comfy_enabled:
+            raise StoreError("COMFY_AUTOSTART_DISABLED", "独立实例仅从项目读取缩略图。", 409)
         filename = _relative(query.get("filename"))
         subfolder = query.get("subfolder", "")
         # Only Comfy's relative subfolder supports Windows separators. Validate

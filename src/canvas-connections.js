@@ -68,7 +68,7 @@ export function planCanvasConnection(connection, nodes, edges, { readOnly = fals
   if (source.id === target.id) return fail('不能连接当前成品自身。');
   if (busy(target)) return fail('目标节点正在生成，请完成后再修改连接。');
   if (target.type === 'native3d' && target.data?.operation === 'image_to_3d' && source.type === 'paint') {
-    if (connection.targetHandle !== 'image') return fail('图生模型的参考图端口只接普通图片。');
+    if (target.data.nativeParameters?.multiView || connection.targetHandle !== 'image') return fail('校准视角端口只接普通图片。');
     const normalized = { source: source.id, sourceHandle: 'ref', target: target.id, targetHandle: 'image' };
     return { connection: normalized, source, target, multiple: false, existing: edges.find((edge) => Object.entries(normalized).every(([key, value]) => edge[key] === value)), resolvedFrom: resolved.resolvedFrom };
   }

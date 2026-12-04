@@ -3,7 +3,7 @@ import test from 'node:test';
 import { PaintBuffer, applyStroke, resizeStamp, clampStampMaxEdge, createStrokeSession, strokeTo, finishStroke, BASIC_ROUND_BRUSH, brushStamp, brushStampCacheSize, clearBrushStampCache, previewRect, previewFitCacheStats, resetPreviewFitCache, restoreRect, createBuffers, applyTexture } from './src/paint-engine.js';
 import { createPaintData, addLayer, createHistory, pushHistory, undoHistory, structurePatch } from './src/paint-document.js';
 import { mergeDown, stampVisible, exportPaint, previewComposite } from './src/paint-engine.js';
-import { BUILTIN_BRUSHES, IMPORT_BRUSH_PARAMS } from './src/paint-brushes.js';
+import { BRUSH_CATEGORIES, BUILTIN_BRUSHES, brushState, IMPORT_BRUSH_PARAMS } from './src/paint-brushes.js';
 import { rectSelection, moveSelectionPixels, fillColor } from './src/paint-engine.js';
 import { fillPaintRegion, floodFill } from './src/paint-engine.js';
 
@@ -161,6 +161,32 @@ test('common drawing brushes default to a short smoothing range', () => {
   const hard = BUILTIN_BRUSHES.find((brush) => brush.id === 'builtin-hard-round');
   assert.ok(hard.params.smoothing >= 8 && hard.params.smoothing <= 12, hard.params.smoothing);
   assert.ok(IMPORT_BRUSH_PARAMS.smoothing >= 8 && IMPORT_BRUSH_PARAMS.smoothing <= 12);
+});
+
+test('new brush presets have distinct raster tips and respond to pressure', () => {
+  const ids = ['flex-ink', 'twin-line', 'broken-chalk', 'bristle-dry', 'speckle-spray'];
+  const categories = new Set(BRUSH_CATEGORIES.map(([category]) => category));
+  const builtinIds = BUILTIN_BRUSHES.map(({ id }) => id);
+  assert.equal(new Set(builtinIds).size, builtinIds.length);
+  const masks = new Set();
+  const coverage = (preset, pressure) => {
+    const layer = new PaintBuffer(256, 96);
+    const points = [{ x: 35, y: 49, pressure }, { x: 119, y: 45, pressure }, { x: 218, y: 47, pressure }];
+    applyStroke(layer, points, { ...brushState(preset), size: 42 }, '#1a4e72');
+    let alpha = 0;
+    for (let i = 3; i < layer.data.length; i += 4) alpha += layer.data[i];
+    return alpha;
+  };
+  for (const id of ids) {
+    const preset = BUILTIN_BRUSHES.find((entry) => entry.id === 'builtin-' + id);
+    assert.ok(preset?.usage && categories.has(preset.category), id);
+    assert.ok(preset.stamp.width * preset.stamp.height <= 4096, id);
+    masks.add(Buffer.from(preset.stamp.alpha).toString('base64'));
+    const light = coverage(preset, 0.22);
+    const firm = coverage(preset, 0.9);
+    assert.ok(light > 0 && firm > light * 1.2, `${id}: ${light} vs ${firm}`);
+  }
+  assert.equal(masks.size, ids.length);
 });
 
 test('merge and stamp history restores the previous layers', () => {
