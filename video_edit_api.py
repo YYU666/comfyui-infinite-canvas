@@ -65,7 +65,10 @@ class VideoEditAPI:
             if path == "/api/video-edit/probe":
                 handler.send_json(200, self.jobs.probe_asset(self._json(handler, 4096)))
             elif path == "/api/video-edit/auto-cut":
-                handler.send_json(201, self.jobs.submit_auto_cut(self._json(handler, 4096)))
+                payload = self._json(handler, 4096)
+                if getattr(getattr(handler, "server", None), "standalone_preview", False) and payload.get("mode") == "transcript":
+                    raise StoreError("PREVIEW_UNAVAILABLE", "独立测试版仅支持 CPU 黑场和静音检测。", 409)
+                handler.send_json(201, self.jobs.submit_auto_cut(payload))
             elif path == "/api/video-edit/jobs":
                 handler.send_json(201, self.jobs.submit(self._json(handler, 128 * 1024)))
             elif match := re.fullmatch(r"/api/video-edit/openmotion/(create|link|inspect|render|import)", path):

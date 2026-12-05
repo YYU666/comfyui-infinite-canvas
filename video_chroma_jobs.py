@@ -23,8 +23,8 @@ from video_edit_ffmpeg import Cancelled, FFmpegError, Runner, probe
 JOB_ID = re.compile(r"vck_[a-f0-9]{32}")
 PROJECT_ID = re.compile(r"prj_[A-Za-z0-9_-]{1,96}")
 NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
-FOREGROUND_PATH = re.compile(r"assets/[a-f0-9]{64}\.(mp4|mov|webm)", re.IGNORECASE)
-BACKGROUND_PATH = re.compile(r"assets/[a-f0-9]{64}\.(mp4|mov|webm|png|jpg|jpeg|webp)", re.IGNORECASE)
+FOREGROUND_PATH = re.compile(r"(?:assets/[a-f0-9]{64}\.(mp4|mov|webm)|outputs/H3_Video_[a-f0-9]{32}\.mp4)", re.IGNORECASE)
+BACKGROUND_PATH = re.compile(r"(?:assets/[a-f0-9]{64}\.(mp4|mov|webm|png|jpg|jpeg|webp)|outputs/H3_Video_[a-f0-9]{32}\.mp4)", re.IGNORECASE)
 MIN_FREE_BYTES = 1024 ** 3
 TERMINAL = {"completed", "failed", "cancelled"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}

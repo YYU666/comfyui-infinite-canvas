@@ -7,6 +7,7 @@ usual MP4. A graceful cancel deletes the chunks and does not resume.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ from PIL import Image
 from video_edit_ffmpeg import FFmpegError
 
 CHUNK_FRAMES = 24
+MAX_PENDING_FRAME_BYTES = 64 * 1024 * 1024
 PREVIEW_EDGE = 480
 _RECORD_LIMIT = 512_000
 
@@ -80,7 +82,7 @@ def load_export_record(directory, job_pattern):
 def cleanup_workdir(workdir, status):
     """Keep a crashed export. Drop everything else except a finished MP4 and its record."""
     workdir = Path(workdir)
-    if not workdir.is_dir():
+    if not workdir.is_dir() or workdir.absolute() != workdir.resolve():
         return
     if status == "running":
         for leftover in list(workdir.iterdir()):
@@ -112,8 +114,12 @@ def write_preview_jpeg(frame, width, height, path):
     chroma = y_size // 4
     u = np.frombuffer(frame, dtype=np.uint8, count=chroma, offset=y_size).reshape(height // 2, width // 2)
     v = np.frombuffer(frame, dtype=np.uint8, count=chroma, offset=y_size + chroma).reshape(height // 2, width // 2)
-    u = u.repeat(2, axis=0).repeat(2, axis=1)
-    v = v.repeat(2, axis=0).repeat(2, axis=1)
+    stride = max(1, math.ceil(max(width, height) / PREVIEW_EDGE))
+    rows = np.arange(0, height, stride)
+    cols = np.arange(0, width, stride)
+    y = y[np.ix_(rows, cols)]
+    u = u[np.ix_(rows // 2, cols // 2)]
+    v = v[np.ix_(rows // 2, cols // 2)]
     centered = y.astype(np.float32) - 16
     blue = u.astype(np.float32) - 128
     red = v.astype(np.float32) - 128
@@ -176,6 +182,7 @@ class FrameExporter:
         self.width = width
         self.height = height
         self.frame_bytes = width * height * 3 // 2
+        self.chunk_frames = max(1, min(CHUNK_FRAMES, MAX_PENDING_FRAME_BYTES // self.frame_bytes))
         self.fps = fps
         self.preset = preset
         self.crf = int(crf)
@@ -233,7 +240,7 @@ class FrameExporter:
             else:
                 stage = f"正在逐帧导出 · 第 {index + 1} 帧"
             self._notify(0.05 + 0.9 * (index + 1) / self.total, stage, {"frame": index, "width": width, "height": height})
-        if len(self.pending) >= CHUNK_FRAMES:
+        if len(self.pending) >= self.chunk_frames:
             self._seal()
 
     def _seal(self):

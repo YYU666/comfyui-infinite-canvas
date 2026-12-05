@@ -35,6 +35,17 @@ def allow_api(method, path, query):
         return True
     if method == "GET" and path.startswith(("/api/pcg/tasks/", "/api/pcg/artifacts/", "/api/pcg/scene-model/", "/api/pcg/scene-recovery-model/")):
         return True
+    if method == "GET" and re.fullmatch(
+            r"/api/(?:video-edit/jobs/ved_[a-f0-9]{32}(?:/preview)?"
+            r"|video-rhythm/jobs/vry_[a-f0-9]{32}(?:/preview)?"
+            r"|video-chroma/jobs/vck_[a-f0-9]{32}|video-repair/jobs/vrp_[a-f0-9]{32})", path):
+        return True
+    if method == "POST" and re.fullmatch(
+            r"/api/(?:video-edit/(?:probe|auto-cut|jobs(?:/ved_[a-f0-9]{32}/(?:cancel|commit))?)"
+            r"|video-rhythm/jobs(?:/vry_[a-f0-9]{32}/(?:cancel|commit))?"
+            r"|video-chroma/(?:preview|jobs(?:/vck_[a-f0-9]{32}/(?:cancel|commit))?)"
+            r"|video-repair/(?:preview|jobs(?:/vrp_[a-f0-9]{32}/(?:cancel|commit))?))", path):
+        return True
     if path == "/api/thumbnails":
         return method == "GET" and bool(query.get("project"))
     return path.startswith(("/api/projects/", "/api/agent/canvas/", "/api/queue/")) and path != "/api/queue/gpu"

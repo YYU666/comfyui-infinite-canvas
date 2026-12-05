@@ -18,7 +18,7 @@ from video_rhythm_ffmpeg import render
 JOB_ID = re.compile(r"vry_[a-f0-9]{32}")
 PROJECT_ID = re.compile(r"prj_[A-Za-z0-9_-]{1,96}")
 NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
-ASSET_PATH = re.compile(r"assets/[a-f0-9]{64}\.(mp4|mov|webm)", re.IGNORECASE)
+ASSET_PATH = re.compile(r"(?:assets/[a-f0-9]{64}\.(mp4|mov|webm)|outputs/H3_Video_[a-f0-9]{32}\.mp4)", re.IGNORECASE)
 MIN_FREE_BYTES = 1024 ** 3
 TERMINAL = {"completed", "failed", "cancelled"}
 
@@ -279,6 +279,7 @@ class VideoRhythmJobs:
             if record["status"] == "completed":
                 job.update(status="completed", stage="已导出", result=record.get("result"))
             else:
+                cleanup_workdir(self.root / record["id"], "running")
                 job.update(status="queued", stage="正在恢复导出", result=None)
                 restored = True
             self.jobs[record["id"]] = job
@@ -301,9 +302,10 @@ class VideoRhythmJobs:
                 raise FFmpegError(f"成片校验失败：期望 {result['frames']} 帧，实际 {check['frameCount']} 帧。")
             result["bytes"] = target.stat().st_size
             result["source"] = {"frameCount": public["frameCount"], "fps": public["fps"], "duration": public["duration"]}
-            self._record(job, "completed", result)
-            target.replace(final)
             with self.lock:
+                runner.check()
+                self._record(job, "completed", result)
+                target.replace(final)
                 job.update(status="completed", progress=1.0, stage="已导出", result=result)
         except Cancelled:
             with self.lock:

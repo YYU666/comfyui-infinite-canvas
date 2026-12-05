@@ -15,6 +15,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from video_edit_document import AUDIO_RATE, EditDocumentError, as_fraction
+from video_process_lifetime import attach_process
 
 AUDIO_CHANNELS = 2
 
@@ -45,17 +46,21 @@ class Runner:
     def __init__(self, ffmpeg=None):
         self.ffmpeg = ffmpeg or find_ffmpeg()
         self.cancelled = threading.Event()
-        self.processes = set()
+        self.processes = {}
         self.lock = threading.Lock()
 
     def cancel(self):
         self.cancelled.set()
         with self.lock:
-            for process in list(self.processes):
-                try:
-                    process.kill()
-                except OSError:
-                    pass
+            for process, close_job in self.processes.items():
+                if close_job is not None:
+                    close_job()
+                    self.processes[process] = None
+                else:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
 
     def check(self):
         if self.cancelled.is_set():
@@ -67,8 +72,22 @@ class Runner:
             raise TypeError("FFmpeg arguments must be a list of strings.")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         process = subprocess.Popen([self.ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", *args], shell=False, creationflags=flags, **kwargs)
+        if self.cancelled.is_set():
+            try:
+                process.kill()
+            except OSError:
+                pass
+            return process
+        try:
+            close_job = attach_process(process)
+        except OSError as error:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+                raise FFmpegError("无法绑定 FFmpeg 进程生命周期。") from error
+            close_job = None
         with self.lock:
-            self.processes.add(process)
+            self.processes[process] = close_job
             # Cancellation can arrive between check() and process creation.
             if self.cancelled.is_set():
                 try:
@@ -79,7 +98,9 @@ class Runner:
 
     def release(self, process):
         with self.lock:
-            self.processes.discard(process)
+            close_job = self.processes.pop(process, None)
+        if close_job is not None:
+            close_job()
 
     def run(self, args, timeout=3600):
         process = self.popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
