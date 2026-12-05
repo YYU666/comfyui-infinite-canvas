@@ -7,6 +7,9 @@ STANDARD = "qwen_image_2.1_int8_convrot.safetensors"
 ENCODER = "qwen3vl_8b_int8_convrot.safetensors"
 VAE = "qwen_image_2.1_vae_bf16.safetensors"
 REALISM = "Qwen2.1_Anything2RealCharacters.safetensors"
+NATIVE_PROFILE = "reference-reuse-v1"
+STANDARD_PREFIX = "image/H3_Qwen21Edit"
+NATIVE_PREFIX = "image/RefMuse_Qwen21Native"
 WEIGHT_BYTES = {
     STANDARD: 7256783064, ENCODER: 9350798360, VAE: 675509688, REALISM: 318820200,
 }
@@ -73,11 +76,12 @@ def _read(graph):
     op("sample", "KSampler", model=model, seed=seed, steps=steps, cfg=1, sampler_name="euler",
        scheduler="simple", positive=["encode", 0], negative=["encode", 1], latent_image=["encode", 2], denoise=1)
     op("decode", "VAEDecode", samples=["sample", 0], vae=["vae", 0])
-    op("save", "SaveImage", images=["decode", 0], filename_prefix="image/H3_Qwen21Edit")
+    native = graph["save"]["inputs"].get("filename_prefix") == NATIVE_PREFIX
+    op("save", "SaveImage", images=["decode", 0], filename_prefix=NATIVE_PREFIX if native else STANDARD_PREFIX)
     if json.dumps(expected, sort_keys=True) != json.dumps(graph, sort_keys=True):
         raise ValueError("独立 Qwen 尚不支持该连线、遮罩、裁切或缓存配置。")
     return dict(qwenVariant="standard", prompt=prompt, referenceAssets=pictures, resolution=resolution,
-                seed=seed, steps=steps, loraStrength=strength)
+                seed=seed, steps=steps, loraStrength=strength, **({"qwenNativeProfile": NATIVE_PROFILE} if native else {}))
 
 
 def reference_size(width, height, resolution):

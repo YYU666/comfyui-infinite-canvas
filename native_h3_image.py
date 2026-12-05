@@ -10,10 +10,10 @@ from pathlib import Path
 from PIL import Image
 
 import native_image_receipt
-from image_benchmark_capture import current as benchmark_capture, timed_parent
+from image_benchmark_capture import cached_sha256, current as benchmark_capture, stat_key, timed_parent
 from gpu_lease import job_owner
 from native_worker_process import run_worker
-from native_qwen_recipe import ENCODER, REALISM, STANDARD, VAE, WEIGHT_BYTES, read_recipe, reference_size
+from native_qwen_recipe import ENCODER, NATIVE_PROFILE, REALISM, STANDARD, VAE, WEIGHT_BYTES, read_recipe, reference_size
 from project_store import StoreError
 from workbench_lifecycle import atomic_write_json
 
@@ -118,8 +118,12 @@ class NativeImageAdapter:
             data = node["data"] if node else {}
             marker = {"id": job.get("requestId"), "seed": options["seed"], "resolution": options["resolution"],
                       "references": options["referenceAssets"], "prompt": options["prompt"], "loraStrength": options["loraStrength"]}
+            profile = options.get("qwenNativeProfile")
+            if profile:
+                marker["qwenNativeProfile"] = profile
             if (not re.fullmatch(r"[a-f0-9]{32}", str(marker["id"])) or data.get("nativeQwenRun") != marker
                     or data.get("mode") != "qwenEdit" or data.get("qwenModel", "standard") != "standard"
+                    or data.get("qwenNativeProfile") != profile
                     or data.get("qwenCacheDevice", "auto") != "auto" or data.get("qwenSteps", 40) not in (40, "40")
                     or data.get("shotId") or data.get("qwenMaskCrop") or data.get("qwenSourceCrop")):
                 raise ValueError("已保存的原节点、参考缓存或 40 步标准版配方与申请不符。")
@@ -216,6 +220,13 @@ class NativeImageAdapter:
         request = dict(options, pictures=pictures, models=str(self.models), encoder=str(weights[ENCODER]),
                        output=str(work / "result.png"), work=str(work), owner=owner, attempt=job["attempts"],
                        receiptRecipe=recipe)
+        if options.get("qwenNativeProfile") == NATIVE_PROFILE:
+            vae_file = weights[VAE].resolve(strict=True)
+            stamp = stat_key(vae_file)
+            request["referenceCache"] = {
+                "root": str((self.scratch / "reference-cache" / hashlib.sha256(job["projectId"].encode()).hexdigest()).absolute()),
+                "vaeSha256": cached_sha256(vae_file, stamp), "vaeStamp": stamp,
+            }
         atomic_write_json(work / "request.json", request)
         command = [str(self.python), "-I", "-B", "-X", "utf8", str(self.worker), str(self.engine), str(os.getpid())]
         if not run_worker(command, work, grant, cancel, report, "Qwen", dict(os.environ)):

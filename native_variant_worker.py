@@ -1,11 +1,14 @@
 """The existing PotionUI Qwen 2.1 standard sampling implementation."""
 import gc
 import hashlib
+import inspect
 import math
+import os
 from pathlib import Path
 
-from image_benchmark_capture import child_phase, child_torch
+from image_benchmark_capture import child_phase, child_torch, emit_child, stat_key
 from native_qwen_recipe import REALISM, STANDARD, VAE, reference_size
+from native_qwen_reference_cache import ReferenceCache, cache_key
 
 
 def simple_sigmas(torch, steps, mu):
@@ -15,10 +18,36 @@ def simple_sigmas(torch, steps, mu):
     return [float(shifted[-1 - int(i * (10000 / steps))]) for i in range(steps)] + [0.]
 
 
+def reference_generator(base, cache, identity, references, observations):
+    class WholeReferenceGenerator(base):
+        reference_index = None
+
+        def _encode_causal3d(self, module, pixels, device, tile=None):
+            if tile is not None or self.reference_index is None:
+                latent = super()._encode_causal3d(module, pixels, device, tile)
+                if self.reference_index is not None:
+                    observations[self.reference_index] = "tiled"
+                return latent
+            key = cache_key(identity, references, self.reference_index)
+            shape = self.latent_shape_for(pixels.shape[-1], pixels.shape[-2])
+            latent = cache.lookup(key, shape, pixels.dtype)
+            if latent is not None:
+                latent = latent.to(device=device)
+                observations[self.reference_index] = "whole-hit"
+                return latent
+            latent = super()._encode_causal3d(module, pixels, device, tile)
+            observations[self.reference_index] = "whole-miss"
+            if latent.shape == shape and latent.dtype == pixels.dtype:
+                cache.save(key, latent)
+            return latent
+
+    return WholeReferenceGenerator
+
+
 def generate_variant(request, progress):
     import numpy as np
     import torch
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps, __version__ as pillow_version
     from safetensors.torch import load_file
     from src.platform.runtime.native.engine import Conditioning, NativeEngineLoader, NativeGenerator
     from src.platform.runtime.native.kernels.operations import fp8_ops
@@ -48,7 +77,8 @@ def generate_variant(request, progress):
             encoder = load_text_encoder(Path(request["encoder"]), operations=fp8_ops, device="cpu", vision=True)
         clip = QwenImage21ClipTextEncoder(encoder, device="cuda")
         rgb = [Image.alpha_composite(Image.new("RGBA", im.size, "white"), im).convert("RGB") for im in images]
-        cond = clip.encode_prompt(request["prompt"], "", images=rgb, do_classifier_free_guidance=False).embeds
+        with child_phase("vision_text_ms", synchronize=torch):
+            cond = clip.encode_prompt(request["prompt"], "", images=rgb, do_classifier_free_guidance=False).embeds
         del encoder, clip, images
         gc.collect()
         torch.cuda.empty_cache()
@@ -66,11 +96,28 @@ def generate_variant(request, progress):
             vae = loader.load(root / "vae" / VAE, "vae")
         child_torch(torch, compute_dtype=getattr(dit, "compute_dtype", None),
                     vae_dtype=getattr(vae, "compute_dtype", None))
-        gen = NativeGenerator(dit, None, vae, make_device_plan(preferred="cuda"), vram_gb=budget)
+        generator = NativeGenerator
+        cache = request.get("referenceCache")
+        observations = ["unknown"] * len(rgb)
+        if cache and stat_key(root / "vae" / VAE) == tuple(cache["vaeStamp"]):
+            locations = (inspect.getfile(NativeGenerator), inspect.getfile(type(vae.module)))
+            identity = {"vae": cache["vaeSha256"], "dtype": str(vae.compute_dtype),
+                        "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
+                        "torch": str(torch.__version__), "cuda": torch.version.cuda, "pillow": pillow_version,
+                        "engine": [hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in locations]}
+            references = [(record["sha256"], image.size, hashlib.sha256(image.tobytes()).hexdigest())
+                          for record, image in zip(request["pictures"], rgb, strict=True)]
+            generator = reference_generator(NativeGenerator, ReferenceCache(cache["root"]), identity, references, observations)
+        gen = generator(dit, None, vae, make_device_plan(preferred="cuda"), vram_gb=budget)
         latents = []
         for i, image in enumerate(rgb, 1):
             progress(f"Qwen 编码参考图 {i}/{len(rgb)}", 25)
-            latents.append(gen.encode_image(np.array(image)))
+            if generator is not NativeGenerator:
+                gen.reference_index = i - 1
+            with child_phase("reference_vae_ms", synchronize=torch):
+                latents.append(gen.encode_image(np.array(image)))
+        if cache:
+            emit_child(reference_paths=observations)
         del rgb
         if latents:
             cond = dict(cond, ref_latents=latents)
@@ -85,4 +132,5 @@ def generate_variant(request, progress):
                              cfg_scale=1, sampler="euler", sigmas=torch.tensor(sigmas), noise=noise, hooks=[ProgressHook(report)])
         progress(f"Qwen 解码图片", 92)
         dit.offload()
-        return Image.fromarray(gen.decode(out)[0])
+        with child_phase("decode_ms", synchronize=torch):
+            return Image.fromarray(gen.decode(out)[0])

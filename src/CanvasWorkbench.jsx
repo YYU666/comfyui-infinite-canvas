@@ -1633,6 +1633,10 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       updateNode(id, { status: 'error', stage: '未提交', error: server.label || '等待生成执行器连接。' });
       return;
     }
+    if (node.data.qwenNativeProfile && !server.unifiedNative) {
+      updateNode(id, { status: 'error', stage: '未提交', error: 'RefMuse 原生图生图需要独立工作台。' });
+      return;
+    }
     if (server.unifiedNative && node.data.mode === 'qwenEdit') {
       const refs = getReferences(id);
       const previous = node.data;
@@ -2894,6 +2898,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'image', title: 'H3-Image · 文生图', imageModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP', ratio: '1:1' }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>H3-Image 文生图<small>H3-Image Community License · 地域限制：欧盟/英国/韩国/美国</small></span><Plus size={13} /></button>}
           {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: 'H3-Image · 多图编辑', qwenModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP' }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>H3-Image 多图编辑<small>H3-Image Community License · 含地域限制 · 图1决定比例</small></span><Plus size={13} /></button>}
           <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: '图生图', randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>{standalonePreview ? 'Qwen Standard 图生图' : '图生图'}<small>{standalonePreview ? '40 步 · 多图参考 · 模型自备' : 'Qwen Research License · 多图参考 · 标准 / Turbo'}</small></span><Plus size={13} /></button>
+          {(standalonePreview || server.unifiedNative) && <button onClick={() => addNode(...NODE_PRESETS.qwen_native_reference, addMenu.flow)}><i><WandSparkles size={17} /></i><span>RefMuse 原生图生图<small>Qwen 2.1 Standard · 整图参考编码复用</small></span><Plus size={13} /></button>}
           {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'imageUpscale', title: '图片高清', imageScale: 1.5, randomSeed: false }, addMenu.flow)}><i><Maximize2 size={17} /></i><span>图片高清<small>SeedVR2 · Apache-2.0 · 3B / 7B</small></span><Plus size={13} /></button>}
           {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'upscale', title: '视频高清二采', resolution: '720P', randomSeed: false }, addMenu.flow)}><i><Sparkles size={17} /></i><span>视频高清二采<small>H3 Community License + 放大器 Apache-2.0 · 含地域限制</small></span><Plus size={13} /></button>}
           <div className="add-menu-title">本地图片工具与素材</div>

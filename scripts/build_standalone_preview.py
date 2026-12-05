@@ -18,6 +18,8 @@ BASE = "dbd7a6da56892e6a0d81ba034cb9da75e427ad4e"
 PACKAGE = "Refmuse-0.1.0-standalone-preview-windows.zip"
 INTEGRATION_BASE = "83140f65aea951d75faecde9204a1e592b5f32e7"
 INTEGRATION_PACKAGE = "Refmuse-0.1.0-T04-review-only-windows.zip"
+NODE_CANDIDATE_BASE = "99667dcfb17fe453937c448bb17a993c658661f3"
+NODE_CANDIDATE_PACKAGE = "Refmuse-0.1.0-T04B-review-only-windows.zip"
 WORKER_BRIDGE = frozenset({
     "attrs", "jsonschema", "jsonschema-specifications", "referencing", "rpds-py", "typing-extensions",
 })
@@ -97,9 +99,11 @@ def verify_members(members):
             raise RuntimeError("Review potential private content in " + name)
 
 
-def build(output, *, integration_candidate=False):
+def build(output, *, integration_candidate=False, node_candidate=False):
     base = INTEGRATION_BASE if integration_candidate else BASE
     package_name = INTEGRATION_PACKAGE if integration_candidate else PACKAGE
+    if node_candidate:
+        base, package_name = NODE_CANDIDATE_BASE, NODE_CANDIDATE_PACKAGE
     if git("status", "--porcelain=v1"):
         raise RuntimeError("Package only a clean committed candidate.")
     head = git("rev-parse", "HEAD").decode().strip()
@@ -170,6 +174,8 @@ def build(output, *, integration_candidate=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / ".release" / "standalone")
-    parser.add_argument("--integration-candidate", action="store_true", help="Build the local T04 review archive, not the public release.")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--integration-candidate", action="store_true", help="Build the local T04 review archive, not the public release.")
+    profile.add_argument("--node-candidate", action="store_true", help="Build the local T04B review archive.")
     args = parser.parse_args()
-    build(args.output, integration_candidate=args.integration_candidate)
+    build(args.output, integration_candidate=args.integration_candidate, node_candidate=args.node_candidate)

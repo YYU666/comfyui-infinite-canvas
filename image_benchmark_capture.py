@@ -246,7 +246,7 @@ class Capture:
             if self.child.get("vae_compute_dtype") is not None:
                 self.recipe["settings"]["vae_compute_dtype"] = self.child["vae_compute_dtype"]
         phases = self.child.get("timing", {})
-        for key in ("preprocess_ms", "model_load_ms", "sample_ms"):
+        for key in ("preprocess_ms", "model_load_ms", "vision_text_ms", "reference_vae_ms", "sample_ms", "decode_ms"):
             self.timing[key] = phases.get(key)
         save = [value for value in (self.timing["save_verify_ms"], phases.get("save_verify_ms")) if value is not None]
         self.timing["save_verify_ms"] = round(sum(save), 3) if save else None
@@ -274,6 +274,8 @@ class Capture:
                         "timing": self.timing, "vram": self.vram, "output": self.output if status == "done" else None,
                         "fidelity": {"status": "unreviewed", "issues": []}},
         }
+        if status == "done" and "reference_paths" in self.child:
+            record["attempt"]["reference_paths"] = self.child["reference_paths"]
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             atomic_write_json(self.root / (run + ".json"), record)
