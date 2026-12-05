@@ -13,11 +13,13 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.1.0"
-BASE = "dbd7a6da56892e6a0d81ba034cb9da75e427ad4e"
-PACKAGE = "Refmuse-0.1.0-standalone-preview-windows.zip"
+VERSION = "0.1.1"
+BASE = "e67a9a96d07db4f2fea144568b1b70c2172d8d4a"
+PACKAGE = "Refmuse-0.1.1-standalone-preview-windows.zip"
+INTEGRATION_VERSION = "0.1.0"
 INTEGRATION_BASE = "83140f65aea951d75faecde9204a1e592b5f32e7"
 INTEGRATION_PACKAGE = "Refmuse-0.1.0-T04-review-only-windows.zip"
+NODE_CANDIDATE_VERSION = "0.1.0"
 NODE_CANDIDATE_BASE = "99667dcfb17fe453937c448bb17a993c658661f3"
 NODE_CANDIDATE_PACKAGE = "Refmuse-0.1.0-T04B-review-only-windows.zip"
 WORKER_BRIDGE = frozenset({
@@ -100,10 +102,11 @@ def verify_members(members):
 
 
 def build(output, *, integration_candidate=False, node_candidate=False):
+    expected = INTEGRATION_VERSION if integration_candidate else VERSION
     base = INTEGRATION_BASE if integration_candidate else BASE
     package_name = INTEGRATION_PACKAGE if integration_candidate else PACKAGE
     if node_candidate:
-        base, package_name = NODE_CANDIDATE_BASE, NODE_CANDIDATE_PACKAGE
+        expected, base, package_name = NODE_CANDIDATE_VERSION, NODE_CANDIDATE_BASE, NODE_CANDIDATE_PACKAGE
     if git("status", "--porcelain=v1"):
         raise RuntimeError("Package only a clean committed candidate.")
     head = git("rev-parse", "HEAD").decode().strip()
@@ -128,15 +131,16 @@ def build(output, *, integration_candidate=False, node_candidate=False):
     members["models/manifest.json"] = json_bytes({"files": rows})
     members["requirements-h3-worker-bridge.lock"] = worker_bridge_lock(members["requirements.lock"])
     version = json.loads(git("show", "HEAD:package.json"))["version"]
+    lock = json.loads(git("show", "HEAD:package-lock.json"))
     app = ast.parse(members["workbench_lifecycle.py"])
     app_version = next(ast.literal_eval(node.value) for node in app.body if isinstance(node, ast.Assign)
                        and any(isinstance(target, ast.Name) and target.id == "APP_VERSION" for target in node.targets))
-    if {version, app_version} != {VERSION}:
+    if {version, lock["version"], lock["packages"][""]["version"], app_version} != {expected}:
         raise RuntimeError("Mismatched preview versions.")
 
     dist = ROOT / "dist"
     marker = json.loads((dist / "standalone-preview.json").read_bytes())
-    if marker.get("version") != VERSION or marker.get("commit") != head or not marker.get("inventory"):
+    if marker.get("version") != expected or marker.get("commit") != head or not marker.get("inventory"):
         raise RuntimeError("Build the audited standalone UI from this commit.")
     dist_files = {path.relative_to(dist).as_posix(): path for path in dist.rglob("*") if path.is_file()}
     license_files = {name for row in marker["inventory"] for name in row["paths"]}
@@ -148,9 +152,9 @@ def build(output, *, integration_candidate=False, node_candidate=False):
             raise RuntimeError("Unexpected frontend file: " + name)
         members["dist/" + name] = path.read_bytes()
 
-    members["standalone-package.json"] = json_bytes({"version": VERSION, "base": base, "commit": head})
+    members["standalone-package.json"] = json_bytes({"version": expected, "base": base, "commit": head})
     verify_members(members)
-    manifest = {"version": VERSION, "base": base, "commit": head,
+    manifest = {"version": expected, "base": base, "commit": head,
                 "files": [{"path": name, "bytes": len(data), "sha256": sha(data)} for name, data in sorted(members.items())]}
     contents = {**members, "release-files.json": json_bytes(manifest)}
     output.mkdir(parents=True, exist_ok=True)
@@ -167,7 +171,7 @@ def build(output, *, integration_candidate=False, node_candidate=False):
     digest = sha(archive.read_bytes())
     (output / (package_name + ".sha256")).write_text(f"{digest}  {package_name}\n", encoding="ascii", newline="\n")
     (output / "release-files.json").write_bytes(contents["release-files.json"])
-    print(json.dumps({"name": package_name, "version": VERSION, "commit": head, "members": len(contents),
+    print(json.dumps({"name": package_name, "version": expected, "commit": head, "members": len(contents),
                       "bytes": archive.stat().st_size, "sha256": digest, "frontendPackages": len(marker["inventory"])}))
 
 

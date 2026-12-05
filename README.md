@@ -1,4 +1,4 @@
-# Refmuse 0.1.0 Windows 独立画布预览
+# Refmuse 0.1.1 Windows 独立画布预览
 
 本地项目画布、素材、图片调色及当前画布 Agent。浏览器通过本机独立端口访问。默认状态目录位于当前用户的 LocalAppData 下的 Refmuse/StandalonePreview-0.1，与 1.2 正式版分开。
 
