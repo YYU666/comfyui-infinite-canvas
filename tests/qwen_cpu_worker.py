@@ -62,6 +62,8 @@ class Sampler:
             while not Path("allow-output").exists() and time.monotonic() < deadline:
                 time.sleep(.015)
             assert Path("allow-output").exists()
+        if os.environ.get("REFMUSE_IMAGE_BENCHMARK_CHILD") == "1":
+            time.sleep(.06)
         for index in range(steps):
             hooks[0]((index + 1) / steps, index, steps)
         return noise
@@ -73,11 +75,14 @@ class Sampler:
 if __name__ == "__main__":
     module("torch", arange=np.arange, tensor=np.array, inference_mode=contextlib.nullcontext,
            float32=np.float32, Generator=CpuGenerator, randn=lambda shape, generator, dtype: generator.standard_normal(shape, dtype=dtype),
-           cuda=SimpleNamespace(mem_get_info=lambda: (8 * 2**30, 8 * 2**30), empty_cache=lambda: None))
+           __version__="fixture-torch", version=SimpleNamespace(cuda="fixture-cuda"),
+           cuda=SimpleNamespace(mem_get_info=lambda: (8 * 2**30, 8 * 2**30), empty_cache=lambda: None,
+                                is_initialized=lambda: True, max_memory_allocated=lambda: 1100,
+                                max_memory_reserved=lambda: 1300))
     module("safetensors.torch", load_file=lambda p: {})
     class Loader:
         def __init__(self, **kw): pass
-        def load(self, *args): return SimpleNamespace(module=object(), offload=lambda: None)
+        def load(self, *args): return SimpleNamespace(module=object(), offload=lambda: None, compute_dtype="fixture-bf16")
     module("src.platform.runtime.native.engine", NativeGenerator=Sampler, NativeEngineLoader=Loader, Conditioning=SimpleNamespace)
     module("src.platform.runtime.native.kernels.operations", fp8_ops=object())
     module("src.platform.runtime.native.lora", apply_loras=lambda *args, **kw: (1, 0))

@@ -1,6 +1,7 @@
 import { buildQwen21EditWorkflow } from './workbench-api.js';
 
 const PROJECT_PICTURE = /^(?:assets\/[a-f0-9]{64}\.(?:png|jpe?g|webp)|outputs\/(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)$/;
+export const QWEN_NATIVE_REFERENCE_PROFILE = 'reference-reuse-v1';
 
 export function isNativeQwenNode(data) {
   return data?.mode === 'qwenEdit' && (!data.qwenModel || data.qwenModel === 'standard');
@@ -36,11 +37,16 @@ export function prepareNativeQwen({ data, refs, mask, projectId, requestId, rand
   const seed = data.randomSeed ? (pending?.seed ?? Math.floor(random() * 2147483647)) : Number(data.seed ?? 42);
   if (!Number.isSafeInteger(seed) || seed < 0) throw new Error('Qwen 种子必须是非负整数。');
   const workflow = buildQwen21EditWorkflow({ ...data, seed, references });
+  if (data.qwenNativeProfile === QWEN_NATIVE_REFERENCE_PROFILE) {
+    workflow.save.inputs.filename_prefix = 'image/RefMuse_Qwen21Native';
+  }
   const inputs = workflow.encode.inputs;
   const ordered = references.map((_, index) => workflow[inputs['images.image_' + (index + 1)][0]].inputs.image);
   const marker = { id: pending?.id ?? requestId, seed, prompt: inputs.prompt, resolution: inputs.resolution,
-    references: ordered, loraStrength: workflow.realism?.inputs.strength_model ?? null };
+    references: ordered, loraStrength: workflow.realism?.inputs.strength_model ?? null,
+    ...(data.qwenNativeProfile === QWEN_NATIVE_REFERENCE_PROFILE ? { qwenNativeProfile: data.qwenNativeProfile } : {}) };
   if (pending && (pending.seed !== seed || pending.prompt !== marker.prompt || pending.resolution !== marker.resolution || pending.loraStrength !== marker.loraStrength ||
+      pending.qwenNativeProfile !== marker.qwenNativeProfile ||
       ordered.length !== pending.references.length || ordered.some((name, index) => name !== pending.references[index]))) {
     throw new Error('原提交尚待确认。请在后台队列核对原作业后再修改配方。');
   }

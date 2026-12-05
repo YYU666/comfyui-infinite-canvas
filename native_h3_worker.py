@@ -69,8 +69,17 @@ def main():
         if importlib.util.find_spec(name) is not None:
             raise RuntimeError("独立 Qwen 环境不能含 ComfyUI 模块。")
     request = json.loads(Path("request.json").read_bytes())
+    from image_benchmark_capture import child_phase, child_torch
     from native_variant_worker import generate_variant
-    save_result(request, generate_variant(request, progress))
+    try:
+        with child_phase("generation_ms"):
+            image = generate_variant(request, progress)
+        with child_phase("save_verify_ms"):
+            save_result(request, image)
+    finally:
+        torch = sys.modules.get("torch")
+        if torch is not None:
+            child_torch(torch)
 
 
 if __name__ == "__main__":

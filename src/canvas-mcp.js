@@ -1,4 +1,4 @@
-import { planNativeQwenModel } from './native-qwen.js';
+import { planNativeQwenModel, QWEN_NATIVE_REFERENCE_PROFILE } from './native-qwen.js';
 import { CHARACTER_SHEET_SETTING_KEYS, validateCharacterSheetSettings } from './character-sheet-settings.js';
 import { MOSS_POSE_DEFAULTS, validateMossPoseSettings } from './moss-pose.js';
 import { normalizeVideoSuperResolutionSettings } from './video-super-resolution.js';
@@ -66,6 +66,7 @@ export const NODE_PRESETS = {
   moss_image: ['generator', { mode: 'image', title: '文生图', imageModel: 'moss' }],
   identity_edit: ['generator', { mode: 'identityEdit', title: '母图编辑 V2', ratio: '16:9', refBoost: 4, groundingPx: 1024, refPosition: 'beside (right of target)' }],
   qwen_edit: ['generator', { mode: 'qwenEdit', title: '图生图', randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }],
+  qwen_native_reference: ['generator', { mode: 'qwenEdit', title: 'RefMuse 原生图生图', qwenModel: 'standard', qwenNativeProfile: QWEN_NATIVE_REFERENCE_PROFILE, randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }],
   qwen_turbo_edit: ['generator', { mode: 'qwenEdit', title: 'Qwen 2.1 Turbo INT8 · 图生图', qwenModel: 'turbo', randomSeed: false, seed: 281306, qwenRefResolution: 1024 }],
   realism_edit: ['generator', { mode: 'qwenEdit', title: '真人化 · 漫转真', prompt: '将图中的风格化人物转换为真实摄影中的真人，保留人物身份特征、发型发色、姿势、景别和构图；真实自然的皮肤纹理、五官结构与摄影光影，不要 CG、3D 渲染、插画或塑料皮肤。', imageLora: 'qwen21Realism', loraStrength: 0.8, randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }],
   character_sheet: ['generator', { mode: 'characterSheet', title: '角色四视图生成', randomSeed: false, seed: 281306, qwenSteps: 40, qwenRefResolution: 1536 }],

@@ -1,10 +1,12 @@
 """Queue substrate for the opt-in independent host. Model drivers are host-owned."""
+from contextlib import nullcontext
 import copy
 import json
 import re
 import threading
 import uuid
 
+from image_benchmark_capture import Capture, benchmark_root
 from gpu_lease import GpuLeases, job_owner, physical_device
 from workbench_lifecycle import runtime_dir, utc_now
 from workbench_queue import ACTIVE, TERMINAL, QueueManager, _public, compact_outputs
@@ -33,6 +35,7 @@ class UnifiedNativeQueue(QueueManager):
         self.device = device
         self._running = {}
         self._admitting = False
+        self._benchmark_root = benchmark_root(path or runtime_dir() / "unified-queue.json")
         self._closing = False
         super().__init__(path or runtime_dir() / "unified-queue.json", adapter=self.drivers,
                          concurrency=concurrency, poll_interval=poll_interval)
@@ -159,6 +162,8 @@ class UnifiedNativeQueue(QueueManager):
                 raise ValueError("作业状态已改变，未再次入队。")
             job.update(queueVersion=job.get("queueVersion", 0) + 1, status="queued", stage="后台队列等待中", executionId=None, leaseOwner=None, device=device,
                        cancelRequested=False, waitingForGpu=False, gpuHolder=None, startedAt=None, finishedAt=None, progress=0, error=None)
+            if self._benchmark_root and job["backend"] == "native-h3-image":
+                job["benchmarkQueuedAt"] = utc_now()
             self._changed_locked("job.retry", job)
             return _public(job)
 
@@ -175,7 +180,15 @@ class UnifiedNativeQueue(QueueManager):
             else:
                 job.update(status="cancelled", stage="已取消", finishedAt=utc_now(), waitingForGpu=False, gpuHolder=None)
                 self._changed_locked("job.cancelled", job)
+                capture = self._image_benchmark(job)
+                if capture:
+                    capture.finish(job)
             return _public(job)
+
+    def _image_benchmark(self, job):
+        if self._benchmark_root and job["backend"] == "native-h3-image":
+            return Capture(job, self._benchmark_root)
+        return None
 
     def _run(self):
         while not self._stop.is_set():
@@ -253,6 +266,9 @@ class UnifiedNativeQueue(QueueManager):
                 if current() or (job.get("executionId") == run_id and job["status"] == "running"):
                     self._running.pop(job["id"], None)
                     self._fail(job, exc)
+                    capture = self._image_benchmark(job)
+                    if capture:
+                        capture.finish(job)
         finally:
             if grant is not None:
                 grant.release()
@@ -272,8 +288,10 @@ class UnifiedNativeQueue(QueueManager):
                     self._changed_locked("job.progress", job)
         failure = release_failure = None
         outputs = None
+        capture = self._image_benchmark(job)
         try:
-            outputs = self.drivers[job["backend"]].run(copy.deepcopy(job), grant, cancel, report)
+            with capture.activate() if capture else nullcontext():
+                outputs = self.drivers[job["backend"]].run(copy.deepcopy(job), grant, cancel, report)
             if not cancel.is_set():
                 if not compact_outputs(outputs, native_project=job["projectId"],
                                        native3d_job=job["id"] if job["backend"] == "native3d" else None):
@@ -304,6 +322,8 @@ class UnifiedNativeQueue(QueueManager):
                     job.update(status="done", stage="生成完成", progress=100, finishedAt=utc_now(),
                                outputs=copy.deepcopy(outputs), history={"outputs": copy.deepcopy(outputs)})
                     self._changed_locked("job.done", job)
+                if capture:
+                    capture.finish(job)
 
     def begin_shutdown(self):
         with self._lock:

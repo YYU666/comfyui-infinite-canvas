@@ -1,4 +1,5 @@
 import { standalonePreview } from './standalone-preview.js';
+import { NODE_PRESETS } from './canvas-mcp.js';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle, ArrowDownToLine, Box, Check, ChevronRight, Clock3, Copy, FilePlus2, Film,
@@ -21,13 +22,18 @@ const TEMPLATES = [
   { id: 'text', name: '文生视频', description: '预置全能参考生成器，直接输入创意开始。', icon: Film, mode: 'reference', title: '全能参考' },
   { id: 'swap', name: '角色替换', description: '预置逐帧角色替换工作流，保留原视频音轨。', icon: WandSparkles, mode: 'swap', title: '精准角色替换' },
   { id: 'outfit', name: '换装四视图', description: '预置无抠图换装节点，适配多种角色图版面。', icon: ImageIcon, mode: 'outfitEdit', title: '无抠图换装' },
-  { id: 'image', name: '图生图', description: '预置本地生图节点，用于人物、场景和风格探索。', icon: Sparkles, mode: 'image', title: '本地生图' },
+  { id: 'image', name: '图生图', description: standalonePreview
+    ? '预置 Qwen Standard 图生图。连接本地图片作为参考，生成需配置独立执行器。'
+    : '预置本地生图节点，用于人物、场景和风格探索。', icon: Sparkles, mode: 'image', title: '本地生图' },
   { id: 'upscale', name: '图片高清', description: '预置独立高清节点，适用于低于 1K 的图片。', icon: SquareArrowOutUpRight, mode: 'imageUpscale', title: '图片高清' },
 ];
 
 function templateCanvas(template) {
   if (!template.mode) return { nodes: [], edges: [], viewport: { x: 0, y: 0, zoom: 1 } };
-  return { nodes: [{ id: 'main-generator', type: 'generator', position: { x: 160, y: 120 }, data: { title: template.title, mode: template.mode, prompt: '', status: 'idle', runs: [] } }], edges: [], viewport: { x: 0, y: 0, zoom: 0.9 } };
+  const generator = standalonePreview && template.id === 'image'
+    ? { ...NODE_PRESETS.qwen_edit[1], qwenModel: 'standard' }
+    : { title: template.title, mode: template.mode };
+  return { nodes: [{ id: 'main-generator', type: 'generator', position: { x: 160, y: 120 }, data: { ...generator, prompt: '', status: 'idle', runs: [] } }], edges: [], viewport: { x: 0, y: 0, zoom: 0.9 } };
 }
 
 const SECTIONS = [

@@ -6,6 +6,8 @@ import os
 import re
 from pathlib import Path
 
+from workbench_lifecycle import APP_VERSION, OFFICIAL_FORBIDDEN_PORTS
+
 HERE = Path(__file__).resolve().parent
 PREVIEW_FLAG = "REFMUSE_STANDALONE_PREVIEW"
 
@@ -28,10 +30,13 @@ def allow_api(method, path, query):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Start the Refmuse 0.1.0 standalone preview.")
+    parser = argparse.ArgumentParser(description=f"Start the Refmuse {APP_VERSION} standalone preview.")
     parser.add_argument("--state-dir", type=Path, help="Separate state root for an isolated preview instance.")
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--port", type=int, default=0, help="Loopback port; 0 lets Windows assign a port.")
     args = parser.parse_args()
+    if not 0 <= args.port <= 65535 or args.port in OFFICIAL_FORBIDDEN_PORTS | {8189, 8870}:
+        parser.error("Select an available preview port outside the protected workbench and ComfyUI ports.")
     default = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
     state = (args.state_dir or default / "Refmuse" / "StandalonePreview-0.1").resolve()
     dist = HERE / "dist"
@@ -46,7 +51,7 @@ def main():
         "H3_WORKBENCH_DATA_DIR": str(state / "media"),
         "H3_PROJECTS_ROOT": str(state / "projects"),
         "H3_WORKBENCH_DIST_DIR": str(dist),
-        "H3_WORKBENCH_PORT": "0",
+        "H3_WORKBENCH_PORT": str(args.port),
         "H3_COMFY_AUTOSTART": "0",
         "H3_COMFY_ROOT": str(state / "disabled-compatibility"),
         "H3_COMFY_URL": "http://127.0.0.1:0",

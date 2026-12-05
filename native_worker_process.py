@@ -1,9 +1,12 @@
 """Supervise one leased local model process until exit or acknowledged cancellation."""
+from contextlib import nullcontext
 import json
 import os
 import subprocess
 
 import psutil
+
+from image_benchmark_capture import CHILD_FLAG, MemorySampler, current as benchmark_capture
 
 
 def stop_worker(process, folder):
@@ -38,25 +41,37 @@ def run_worker(command, folder, grant, cancel, report, label, env):
     env = grant.worker_environment({**env, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
     if cancel.is_set():
         return False
+    capture = benchmark_capture()
+    if capture:
+        env[CHILD_FLAG] = "1"
+    else:
+        env.pop(CHILD_FLAG, None)
     with (folder / "worker.log").open("wb") as log:
         process = subprocess.Popen(command, cwd=folder, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                    env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         last = None
+        monitor = (MemorySampler(grant.device, process, worker_pid=lambda: grant.worker_pid(require_live=True))
+                   if capture and grant.device else None)
         try:
-            while process.poll() is None:
-                if cancel.wait(.1):
-                    return False
+            with monitor if monitor else nullcontext():
                 try:
-                    progress = json.loads((folder / "progress.json").read_bytes())
-                    stage = (str(progress["stage"])[:160], int(progress["progress"]))
-                except (OSError, KeyError, TypeError, ValueError):
-                    continue
-                if stage != last:
-                    report(*stage)
-                    last = stage
+                    while process.poll() is None:
+                        if cancel.wait(.1):
+                            return False
+                        try:
+                            progress = json.loads((folder / "progress.json").read_bytes())
+                            stage = (str(progress["stage"])[:160], int(progress["progress"]))
+                        except (OSError, KeyError, TypeError, ValueError):
+                            continue
+                        if stage != last:
+                            report(*stage)
+                            last = stage
+                finally:
+                    if process.poll() is None:
+                        stop_worker(process, folder)
         finally:
-            if process.poll() is None:
-                stop_worker(process, folder)
+            if capture:
+                capture.read_child(folder, grant, monitor)
     if cancel.is_set():
         return False
     if process.returncode:
