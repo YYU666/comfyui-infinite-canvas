@@ -1,4 +1,5 @@
 """The existing PotionUI Qwen 2.1 standard sampling implementation."""
+from contextlib import nullcontext
 import gc
 import hashlib
 import inspect
@@ -6,8 +7,9 @@ import math
 import os
 from pathlib import Path
 
-from image_benchmark_capture import child_phase, child_torch, emit_child, stat_key
-from native_qwen_recipe import REALISM, STANDARD, VAE, reference_size
+from image_benchmark_capture import CHILD_FLAG, child_phase, child_torch, emit_child, stat_key
+from native_qwen_convrot_cache import GIB, ConvRotStepProbe, experiment_budget
+from native_qwen_recipe import NATIVE_PROFILE, REALISM, STANDARD, VAE, reference_size
 from native_qwen_reference_cache import ReferenceCache, cache_key
 
 
@@ -127,9 +129,33 @@ def generate_variant(request, progress):
         noise = torch.randn(shape, generator=torch.Generator("cpu").manual_seed(request["seed"]), dtype=torch.float32)
         def report(fraction, index, total):
             progress(f"Qwen 采样 {index+1}/{total}", round(28+62*fraction))
-        with child_phase("sample_ms", synchronize=torch):
-            out = gen.sample(Conditioning(cond=cond), shape, seed=request["seed"], steps=steps,
-                             cfg_scale=1, sampler="euler", sigmas=torch.tensor(sigmas), noise=noise, hooks=[ProgressHook(report)])
+            if probe is not None and index + 1 < total:
+                probe.resume_step()
+
+        hooks = [ProgressHook(report)]
+        probe = None
+        operands = nullcontext()
+        limit = experiment_budget(request, os.environ, NATIVE_PROFILE, CHILD_FLAG)
+        if limit is not None:
+            from src.platform.runtime.native.kernels.fp8_linear import Fp8ScaledLinear
+
+            reserve = gen._run_cache_reserve_gb(shape, cond, None, 1)
+            reserve = gen._sampling_headroom_gb(shape, cond.get("ref_latents"), reserve)
+            device = torch.device("cuda", torch.cuda.current_device())
+            probe = ConvRotStepProbe(torch, dit, device, limit, math.ceil(max(4, reserve) * GIB),
+                                     lambda: torch.cuda.mem_get_info(device)[0],
+                                     event=lambda: torch.cuda.Event(enable_timing=True))
+            operands = probe.install(Fp8ScaledLinear)
+            hooks.append(probe)
+        sampled = False
+        try:
+            with child_phase("sample_ms", synchronize=torch), operands:
+                out = gen.sample(Conditioning(cond=cond), shape, seed=request["seed"], steps=steps,
+                                 cfg_scale=1, sampler="euler", sigmas=torch.tensor(sigmas), noise=noise, hooks=hooks)
+            sampled = True
+        finally:
+            if probe is not None:
+                emit_child(convrot_operand_cache=probe.receipt(sampled))
         progress(f"Qwen 解码图片", 92)
         dit.offload()
         with child_phase("decode_ms", synchronize=torch):

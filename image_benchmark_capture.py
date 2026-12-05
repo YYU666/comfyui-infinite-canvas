@@ -276,6 +276,8 @@ class Capture:
         }
         if status == "done" and "reference_paths" in self.child:
             record["attempt"]["reference_paths"] = self.child["reference_paths"]
+        if "convrot_operand_cache" in self.child:
+            record["attempt"]["convrot_operand_cache"] = self.child["convrot_operand_cache"]
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             atomic_write_json(self.root / (run + ".json"), record)
