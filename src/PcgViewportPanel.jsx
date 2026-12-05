@@ -1,3 +1,4 @@
+import { projectStepComparison, STEP_COMPARISON_VIEWBOX } from './pcg-step-comparison.js';
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createViewer } from '../pcg_demo_viewer/renderer.js';
 import { MAX_PREVIEW_BYTES, reconstructPreview } from '../pcg_demo_viewer/preview-stream.js';
@@ -67,16 +68,77 @@ async function readModelUpdate(base,request,signal) {
   }
 }
 
+const MAX_STEP_COMPARISON_BYTES = 2 * 1024 * 1024;
+
+function StepComparisonContent({ projectId, nodeId, revision, sceneHash }) {
+  const [result, setResult] = useState({status: 'loading'});
+  useEffect(() => {
+    const controller = new AbortController();
+    const {signal} = controller;
+    (async () => {
+      const response = await fetch('/api/pcg/scene-step-comparison', {
+        method: 'POST', credentials: 'same-origin', signal, headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({projectId, nodeId, revision, sceneHash}),
+      });
+      if (!response.ok) {
+        const error = await response.json().catch(() => null);
+        if (response.status === 404 && error?.code === 'SCENE_COMPARISON_UNAVAILABLE') {
+          if (!signal.aborted) setResult({status: 'empty'});
+          return;
+        }
+        throw new Error(error?.code);
+      }
+      try {
+        const header = response.headers.get('X-PCG-Step-Comparison');
+        const meta = header?.length <= 512 ? JSON.parse(header) : null;
+        if (!meta || meta.nodeId !== nodeId || meta.sceneHash !== sceneHash || meta.revision !== revision
+            || !Number.isSafeInteger(meta.beforeRevision) || meta.beforeRevision < 1 || meta.beforeRevision >= revision
+            || !Number.isSafeInteger(meta.bytes) || meta.bytes < 1 || meta.bytes > MAX_STEP_COMPARISON_BYTES
+            || !/^[a-f0-9]{64}$/.test(meta.sha256)) throw new Error('PCG step comparison identity differs.');
+        const buffer = await readArtifact(response, meta, signal);
+        const stages = projectStepComparison(buffer);
+        if (!signal.aborted) setResult({status: 'ready', beforeRevision: meta.beforeRevision, stages});
+      } catch (error) {
+        await response.body?.cancel().catch(() => {});
+        throw error;
+      }
+    })().catch(() => {
+      if (!signal.aborted) setResult({status: 'error'});
+    });
+    return () => controller.abort();
+  }, [projectId, nodeId, revision, sceneHash]);
+
+  if (result.status === 'empty') return <small>此工序还没有可对照的已保存重算结果。</small>;
+  if (result.status === 'loading') return <small role="status">正在读取两版工序几何…</small>;
+  if (result.status === 'error') return <small role="alert">暂时无法读取工序几何对照。</small>;
+  return <div className="pcg-step-comparison-pair" aria-label="同机位、同尺度的工序几何">
+    {result.stages.map((polygons, index) => <figure key={index}>
+      <figcaption>{index ? '重算后' : '重算前'} · r{index ? revision : result.beforeRevision}</figcaption>
+      <svg viewBox={STEP_COMPARISON_VIEWBOX} aria-hidden="true">
+        {polygons.map((points, face) => <polygon key={face} points={points}/>)}
+      </svg>
+    </figure>)}
+  </div>;
+}
+
+function StepComparison({ selection }) {
+  const [expanded, setExpanded] = useState(false);
+  return <details className="pcg-step-comparison" onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary>工序几何前后对照</summary>
+    {expanded && <StepComparisonContent {...selection}/>}
+  </details>;
+}
+
 /** Read-only, canvas-local PCG viewer. The parent owns graph, jobs and saved layout. */
-export default function PcgViewportPanel({state,translation,getNodeTitle,canPresent,onLayout,onClose,onRendered}){
+export default function PcgViewportPanel({state,translation,getNodeTitle,canPresent,onLayout,onClose,onRendered,inspector,plain,setPlain,allowSave,onSaveScene}){
   const panelRef=useRef(null),canvasRef=useRef(null),viewerRef=useRef(null),dragRef=useRef(null),sequence=useRef(0),callbacks=useRef({canPresent,onLayout,onClose,onRendered});
   callbacks.current={canPresent,onLayout,onClose,onRendered};
-  const fileInput=useRef(null);
+  const fileInput=useRef(null),pickStart=useRef(null);
+  const [sceneSave, setSceneSave] = useState(null);
   const [layout,setLayout]=useState(state?.layout||{x:16,y:16,width:480,height:360});
   const [display,setDisplay]=useState({status:'ready',error:null,identity:null,metrics:null});
   const [reloadNonce,setReloadNonce]=useState(0);
   const [shifted,setShifted]=useState(false);
-  const [plain,setPlain]=useState(null);
   const [tilePreviewArtifact,setTilePreviewArtifact]=useState(null);
   const tilePreviewId=useId();
   const [fileError,setFileError]=useState('');
@@ -160,6 +222,10 @@ export default function PcgViewportPanel({state,translation,getNodeTitle,canPres
       identity.generation===verified.generation&&identity.artifactId===verified.artifactId&&identity.sha256===verified.sha256;
     setShifted(record.viewer.setDisplayTranslation(matches?translation:null,identity));
   },[open,projectId,state?.nodeId,translation,identity,verified?.generation,verified?.artifactId,verified?.sha256]);
+  const highlightedPart=plain?null:inspector?.highlightedPart;
+  useLayoutEffect(()=>{
+    if(open)viewerRef.current?.viewer.setSelectedPart?.(highlightedPart?.instanceName,identity);
+  },[open,projectId,highlightedPart?.instanceName,identity]);
   useEffect(()=>{
     const record=viewerRef.current;
     if(!open||!record||record.contextLost||(!plain&&(!state?.desired||state.desired.generation!==generation)))return;
@@ -264,14 +330,22 @@ export default function PcgViewportPanel({state,translation,getNodeTitle,canPres
   return <section ref={panelRef} className="pcg-viewport-panel" data-pcg-viewport-panel="true" data-project-id={projectId} data-node-id={state.nodeId||''} data-stage={stage} data-status={display.status} data-artifact-id={artifactId} tabIndex={0} role="dialog" aria-label="PCG 模型预览" style={{left:layout.x,top:layout.y,width:layout.width,height:layout.height}} onClick={stop} onMouseDown={stop} onMouseUp={stop} onTouchStart={stop} onPointerDown={stop} onPointerMove={move} onPointerUp={finish} onPointerCancel={finish} onKeyDown={stop} onKeyUp={stop} onPaste={stop} onCopy={stop} onCut={stop} onWheel={stop} onDoubleClick={stop} onContextMenu={stop}>
     <header className="pcg-viewport-title" data-pcg-viewport-drag="true" data-terrain-preview={heightPreview?'true':undefined}
       onPointerDown={event=>begin(event,null)}>
-      <span>PCG 模型预览</span><span className="pcg-viewport-controls">
+      <span>PCG 模型预览{(!allowSave || currentDesired?.legacyReadOnly) && " · 只读"}</span><span className="pcg-viewport-controls">
         <input ref={fileInput} type="file" accept=".glb,model/gltf-binary" hidden onChange={event=>{
           const file=event.target.files?.[0];event.target.value='';
           if(!file)return;
           if(!/\.glb$/i.test(file.name)||file.size<20||file.size>16*1024*1024){setFileError('仅可查看 16 MiB 内的本地 GLB。');return;}
-          setFileError('');setPlain(file);
+          inspector?.pick?.(null);setFileError('');setPlain(file);
         }} />
         <button type="button" onClick={()=>{if(plain){setPlain(null);setFileError('');}else fileInput.current?.click();}}>{plain?'返回项目模型':'查看本地 GLB'}</button>
+        {allowSave && !plain && <button type="button" disabled={sceneSave?.busy || inspector?.status?.busy}
+          onClick={async () => {
+            setSceneSave({busy:true});
+            try { await onSaveScene(); setSceneSave(null); }
+            catch (error) { setSceneSave({error:error.message}); }
+          }}>保存选中部件为场景</button>}
+        {!plain && currentFrame && identity.sceneHash && !identity.recovery &&
+          <a href={currentDesired.url} download="pcg-scene.glb">下载场景 GLB</a>}
         <button type="button" onClick={()=>viewerRef.current?.viewer.resetCamera()}>重新取景</button>
         {heightPreview&&<button type="button" aria-expanded={tilePreviewOpen} aria-controls={tilePreviewOpen?tilePreviewId:undefined}
           onClick={()=>setTilePreviewArtifact(tilePreviewOpen?null:artifactId)}>分块定位</button>}
@@ -281,13 +355,56 @@ export default function PcgViewportPanel({state,translation,getNodeTitle,canPres
     <div className="pcg-viewport-body">
       <div className="pcg-viewport-surface">
         <canvas ref={canvasRef} data-pcg-viewport-canvas="true"
-          tabIndex={0} aria-label="PCG 三维地形，左拖旋转，滚轮缩放" />
+      data-pcg-selected-part={highlightedPart?.instanceName} data-pcg-selected-source={highlightedPart?.nodeId}
+      tabIndex={0} aria-label="PCG 三维模型，左拖旋转，滚轮缩放，单击部件查看工序"
+      onPointerDownCapture={event=>{if(event.button===0)pickStart.current=[event.clientX,event.clientY];}}
+      onPointerUpCapture={event=>{
+        const start=pickStart.current;pickStart.current=null;
+        if(!start||plain||!inspector?.available||inspector.status?.busy||!currentFrame||Math.hypot(event.clientX-start[0],event.clientY-start[1])>4)return;
+        const box=event.currentTarget.getBoundingClientRect();
+        inspector.pick?.(viewerRef.current?.viewer.pick((event.clientX-box.left)/box.width,(event.clientY-box.top)/box.height));
+      }} />
         {!artifactId&&!plain&&<span className="pcg-viewport-empty">{loading?'正在校验模型…':'等待实际模型产物'}</span>}
         {shifted&&<span className="pcg-viewport-temporary" role="status">临时位移 · 正式模型待校验</span>}
       </div>
       {tilePreviewOpen&&<TerrainTilePreview key={artifactId} preview={heightPreview}
         elevations={currentDesired.heightTileRanges} id={tilePreviewId}/>}
     </div>
+    {!plain&&(inspector?.available||inspector?.status||inspector?.selectionMissing)&&<aside className="pcg-process-inspector" aria-label="工序检查器">
+      {inspector.selected?<div className="pcg-step" data-pcg-step-node={inspector.selected.id}>
+        <dl className="pcg-step-summary">
+          <div><dt>选中部件</dt><dd><strong>{inspector.selected.partName}</strong></dd></div>
+          <div><dt>来源工序</dt><dd>{inspector.selected.title}</dd></div>
+          <div><dt>操作</dt><dd>{inspector.selected.action}</dd></div>
+        </dl>
+        {inspector.selected.editable&&<form key={inspector.selected.id+'|'+inspector.selected.parameter.value} onSubmit={event=>{
+          event.preventDefault();
+          const input=event.currentTarget.elements.namedItem('step-value');
+          inspector.apply(input.valueAsNumber);
+        }}>
+          <label>{inspector.selected.parameter.label} <input name="step-value" type="number" step={inspector.selected.parameter.step ?? "any"} required
+            min={inspector.selected.parameter.minimum} max={inspector.selected.parameter.maximum} defaultValue={inspector.selected.parameter.value} /></label>
+          <button type="submit" disabled={inspector.status?.busy}>保存并重算</button>
+          {inspector.canUndo&&<button type="button" onClick={inspector.undo}>撤销上次工序修改</button>}
+        </form>}
+        {!inspector.selected.editable && <small>{inspector.selected.readOnly ? "当前项目只读。" : "此工序暂不支持在预览中编辑。"}</small>}
+        <div className="pcg-step-impact">
+          <span>本模型影响 · {inspector.selected.impact.join('、')}</span>
+          <button type="button" aria-expanded={inspector.selected.detailsOpen} onClick={inspector.toggleDetails}>
+            {inspector.selected.detailsOpen?'收起节点图':'展开节点图'}
+          </button>
+        </div>
+        {inspector.selected.editable && state.desired?.sceneHash && <StepComparison
+          key={state.desired.sceneHash + '|' + inspector.selected.id}
+          selection={{projectId, nodeId: inspector.selected.id, revision: state.desired.graphRevision, sceneHash: state.desired.sceneHash}}/>}
+      </div>:inspector.selectionMissing?<span role="status">上次选中的部件在当前模型中不可定位。</span>
+        :inspector.available&&!inspector.status?.busy&&<span>点一个部件，查看工序</span>}
+      {(inspector.selected||inspector.status)&&<small className="pcg-step-status" role={inspector.status?(inspector.status.error?'alert':'status'):undefined}>
+        {inspector.status?.text}
+      </small>}
+      {inspector.retryLabel&&<button type="button" onClick={inspector.retry}>{inspector.retryLabel}</button>}
+    </aside>}
+    {!plain && sceneSave?.error && <small className="pcg-process-inspector" role="alert">{sceneSave.error}</small>}
     {!plain&&fileError&&<small className="pcg-process-inspector" role="alert">{fileError}</small>}
     {heightPreview&&<div className="pcg-viewport-gestures" role="note">
       源栅格 {heightPreview.sourceSize.join('×')} · {heightPreview.encoding==='uint16-le'?'uint16':'float32'} ·

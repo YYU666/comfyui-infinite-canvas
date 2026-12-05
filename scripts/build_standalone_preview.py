@@ -39,7 +39,7 @@ EXCLUDED_ENTRYPOINTS = {
     "workbench_update_helper.py", "agent_cli.py", "agent_mcp.py",
 }
 DOCS = {"README.md", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "RELEASE.md", "docs/PIXAL3D_PREVIEW.md"}
-DATA = {"native_h3_video_recipe.json", "pcg/registry.json", "models/manifest.json", "requirements.lock", "start-preview.cmd"}
+DATA = {"native_h3_video_recipe.json", "pcg/registry.json", "pcg/viewport-tools.json", "models/manifest.json", "requirements.lock", "start-preview.cmd"}
 SENSITIVE = re.compile(
     rb"(?:[A-Z]:[/\\]+Users[/\\]+(?!Public[/\\])|/home/[^/\s]+/|"
     rb"gh[pousr]_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{35,}|"

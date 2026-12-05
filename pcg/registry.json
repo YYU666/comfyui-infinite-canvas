@@ -318,6 +318,393 @@
         "REVISION_CONFLICT",
         "BUDGET_EXCEEDED"
       ]
+    },
+    {
+      "id": "refmuse.pcg.mirror",
+      "descriptorVersion": 1,
+      "pluginVersion": "1.0.0",
+      "operationVersion": 1,
+      "label": "镜像",
+      "category": "operator",
+      "description": "沿指定轴的偏移平面镜像网格，可选同时保留原件。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "axis": {
+            "type": "string",
+            "enum": [
+              "x",
+              "y",
+              "z"
+            ],
+            "default": "x"
+          },
+          "offset": {
+            "type": "number",
+            "minimum": -10000,
+            "maximum": 10000,
+            "default": 0
+          },
+          "keepOriginal": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "required": []
+      },
+      "inputs": [
+        {
+          "name": "geometry",
+          "type": "Geometry",
+          "required": true
+        }
+      ],
+      "outputs": [
+        {
+          "name": "geometry",
+          "type": "Geometry",
+          "required": true
+        }
+      ],
+      "budget": {
+        "timeoutMs": 30000,
+        "maxInputBytes": 33554432,
+        "maxOutputBytes": 33554432,
+        "maxItems": 100000
+      },
+      "permissions": [],
+      "readiness": {
+        "state": "ready",
+        "code": null
+      },
+      "examples": [
+        {
+          "parameters": {
+            "axis": "x",
+            "offset": 0,
+            "keepOriginal": false
+          }
+        }
+      ],
+      "errors": [
+        "INVALID_CONTRACT",
+        "VERSION_UNSUPPORTED",
+        "PORT_TYPE_MISMATCH",
+        "INPUT_UNAVAILABLE",
+        "BUDGET_EXCEEDED",
+        "EXPORT_PRECISION_LOSS"
+      ]
+    },
+    {
+      "id": "refmuse.pcg.linear_distribution",
+      "descriptorVersion": 1,
+      "pluginVersion": "1.0.0",
+      "operationVersion": 1,
+      "label": "线性均布",
+      "category": "operator",
+      "description": "在指定轴的开区间内等距复制网格。沿 X 或 Z 布置时，可同时按总高差逐级升降，保留原件朝向。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "axis": {
+            "type": "string",
+            "enum": [
+              "x",
+              "y",
+              "z"
+            ],
+            "default": "y"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 24,
+            "default": 3
+          },
+          "span": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 100,
+            "default": 1
+          },
+          "rise": {
+            "type": "number",
+            "minimum": -100,
+            "maximum": 100
+          }
+        },
+        "required": []
+      },
+      "inputs": [
+        {
+          "name": "geometry",
+          "type": "Geometry",
+          "required": true
+        }
+      ],
+      "outputs": [
+        {
+          "name": "geometry",
+          "type": "Geometry",
+          "required": true
+        }
+      ],
+      "budget": {
+        "timeoutMs": 30000,
+        "maxInputBytes": 33554432,
+        "maxOutputBytes": 33554432,
+        "maxItems": 100000
+      },
+      "permissions": [],
+      "readiness": {
+        "state": "ready",
+        "code": null
+      },
+      "examples": [
+        {
+          "parameters": {
+            "axis": "y",
+            "count": 3,
+            "span": 1.632
+          }
+        },
+        {
+          "parameters": {
+            "axis": "x",
+            "count": 3,
+            "span": 1.8,
+            "rise": 0.8
+          }
+        }
+      ],
+      "errors": [
+        "INVALID_CONTRACT",
+        "VERSION_UNSUPPORTED",
+        "PORT_TYPE_MISMATCH",
+        "INPUT_UNAVAILABLE",
+        "BUDGET_EXCEEDED",
+        "EXPORT_PRECISION_LOSS"
+      ]
+    },
+    {
+      "id": "refmuse.pcg.primitive",
+      "descriptorVersion": 1,
+      "pluginVersion": "1.0.0",
+      "operationVersion": 1,
+      "label": "基础体",
+      "category": "operator",
+      "description": "生成 box/sphere/cylinder/plane 网格。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "box",
+              "sphere",
+              "cylinder",
+              "plane"
+            ],
+            "default": "box"
+          },
+          "size": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": -1000000000000.0,
+              "maximum": 1000000000000.0
+            },
+            "default": [
+              1,
+              1,
+              1
+            ]
+          },
+          "subdivisions": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 6,
+            "default": 0
+          }
+        },
+        "required": []
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "geometry",
+          "type": "Geometry",
+          "required": true
+        }
+      ],
+      "budget": {
+        "timeoutMs": 30000,
+        "maxInputBytes": 33554432,
+        "maxOutputBytes": 33554432,
+        "maxItems": 100000
+      },
+      "permissions": [],
+      "readiness": {
+        "state": "ready",
+        "code": null
+      },
+      "examples": [
+        {
+          "parameters": {
+            "kind": "box",
+            "size": [
+              1,
+              1,
+              1
+            ],
+            "subdivisions": 0
+          }
+        }
+      ],
+      "errors": [
+        "INVALID_CONTRACT",
+        "VERSION_UNSUPPORTED",
+        "INPUT_UNAVAILABLE",
+        "REVISION_CONFLICT",
+        "BUDGET_EXCEEDED",
+        "ISOLATION_UNAVAILABLE",
+        "WORKER_TIMEOUT",
+        "WORKER_CRASH",
+        "WORKER_PROTOCOL",
+        "CANCELLED",
+        "FIELD_BINDING_MISMATCH",
+        "FIELD_DOMAIN_MISMATCH",
+        "INSUFFICIENT_PLACEMENT",
+        "EXPORT_PRECISION_LOSS"
+      ]
+    },
+    {
+      "id": "refmuse.pcg.transform",
+      "descriptorVersion": 1,
+      "pluginVersion": "1.0.0",
+      "operationVersion": 1,
+      "label": "变换",
+      "category": "operator",
+      "description": "对几何应用平移、弧度欧拉旋转、缩放。实例父缩放限均匀缩放。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "translation": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": -1000000000000.0,
+              "maximum": 1000000000000.0
+            },
+            "default": [
+              0,
+              0,
+              0
+            ]
+          },
+          "rotation": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": -1000000000000.0,
+              "maximum": 1000000000000.0
+            },
+            "default": [
+              0,
+              0,
+              0
+            ]
+          },
+          "scale": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "number",
+              "minimum": -1000000000000.0,
+              "maximum": 1000000000000.0
+            },
+            "default": [
+              1,
+              1,
+              1
+            ]
+          }
+        },
+        "required": []
+      },
+      "inputs": [
+        {
+          "name": "geometry",
+          "type": "Geometry",
+          "required": true
+        }
+      ],
+      "outputs": [
+        {
+          "name": "geometry",
+          "type": "Geometry",
+          "required": true
+        }
+      ],
+      "budget": {
+        "timeoutMs": 30000,
+        "maxInputBytes": 33554432,
+        "maxOutputBytes": 33554432,
+        "maxItems": 100000
+      },
+      "permissions": [],
+      "readiness": {
+        "state": "ready",
+        "code": null
+      },
+      "examples": [
+        {
+          "parameters": {
+            "translation": [
+              0,
+              0,
+              0
+            ],
+            "rotation": [
+              0,
+              0,
+              0
+            ],
+            "scale": [
+              1,
+              1,
+              1
+            ]
+          }
+        }
+      ],
+      "errors": [
+        "INVALID_CONTRACT",
+        "VERSION_UNSUPPORTED",
+        "INPUT_UNAVAILABLE",
+        "REVISION_CONFLICT",
+        "BUDGET_EXCEEDED",
+        "ISOLATION_UNAVAILABLE",
+        "WORKER_TIMEOUT",
+        "WORKER_CRASH",
+        "WORKER_PROTOCOL",
+        "CANCELLED",
+        "FIELD_BINDING_MISMATCH",
+        "FIELD_DOMAIN_MISMATCH",
+        "INSUFFICIENT_PLACEMENT",
+        "EXPORT_PRECISION_LOSS"
+      ]
     }
   ]
 }

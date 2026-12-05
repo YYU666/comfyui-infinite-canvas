@@ -1,3 +1,4 @@
+import { usePcgSceneInspector } from './use-pcg-scene-inspector.js';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import PcgViewportPanel from './PcgViewportPanel.jsx';
 import { createPcgViewportController } from './pcg-viewport-controller.js';
@@ -5,7 +6,7 @@ import { createPcgRuntime, pcgRequest, pcgTaskHandle } from './pcg-runtime.js';
 import { isPcgNode } from './pcg-registry.js';
 import { indexPcgCards, pcgCard } from './pcg-card.js';
 
-export function usePcgCanvas({ project, revisionRef, switchingRef, nodes, nodesRef, edges, edgesRef, persistProject, saveState }) {
+export function usePcgCanvas({ project, revisionRef, switchingRef, nodes, nodesRef, edges, edgesRef, persistProject, updateNode, focusNode, saveState }) {
   const latest = useRef(null), restored = useRef(new Set());
   const cardUi = useRef(new Map());
   const watchedJobs = useRef(new Set());
@@ -61,13 +62,17 @@ export function usePcgCanvas({ project, revisionRef, switchingRef, nodes, nodesR
   function latestNodes() { return nodesRef.current.filter(isPcgNode); }
   const panelState = viewport.current.snapshot();
   const cards = useMemo(() => indexPcgCards(nodes, edges), [nodes, edges]);
+  const setPcgCardExpanded = (id, expanded) => updateCard(id, { expanded });
+  const scene = usePcgSceneInspector({ project, revisionRef, switchingRef, nodesRef, edgesRef,
+    persistProject, updateNode, focusNode, runtime, viewport, panelState, cards, cardUi, setPcgCardExpanded });
   const pcgPreviewPanel = cards.size ? React.createElement(React.Fragment, null,
     !panelState.open && React.createElement('button', {
       className: 'pcg-preview-open nodrag nopan nowheel', type: 'button',
-      onClick: () => viewport.current.open(), 'aria-label': '打开 PCG 3D 预览',
+      onClick: () => viewport.current.open({ publishedPreview: true }), 'aria-label': '打开 PCG 3D 预览',
     }, 'PCG · 3D 预览'),
     React.createElement(PcgViewportPanel, {
-      state: panelState, translation: viewport.current.displayTranslation(),
+      state: panelState, inspector: scene.inspector, plain: scene.plainModel, setPlain: scene.setPlainModel,
+      allowSave: !project.readOnly, onSaveScene: saveSelectedScene, translation: viewport.current.displayTranslation(),
       canPresent: identity => viewport.current.canPresent(identity),
       getNodeTitle: id => nodesRef.current.find(node => node.id === id)?.data?.title,
       onLayout: layout => viewport.current.layout(layout),
@@ -93,7 +98,6 @@ export function usePcgCanvas({ project, revisionRef, switchingRef, nodes, nodesR
     cardUi.current.set(id, { ...cardUi.current.get(id), ...patch });
     refresh(value => value + 1);
   };
-  const setPcgCardExpanded = (id, expanded) => updateCard(id, { expanded });
   const showCardError = (id, error) => updateCard(id, { failure: {
     revision: revisionRef.current, jobId: runtime.current.getState(id).task?.jobId,
     error: { code: error.code || 'REQUEST_FAILED', message: error.message },
@@ -108,6 +112,24 @@ export function usePcgCanvas({ project, revisionRef, switchingRef, nodes, nodesR
       await runtime.current.runNode(id);
     } catch (error) { showCardError(id, error); }
     finally { updateCard(id, { busy: false }); }
+  }
+  async function saveSelectedScene() {
+    if (project.readOnly || switchingRef.current || scene.hasActiveSceneEdit()) throw Error('当前项目不可保存场景。');
+    await persistProject();
+    const revision = revisionRef.current;
+    const selected = nodesRef.current.filter(node => node.selected && isPcgNode(node));
+    if (!selected.length || selected.length > 8) throw Error('请在画布选择 1 至 8 个已运行的部件工序。');
+    const sources = selected.map(node => {
+      const { task } = runtime.current.getState(node.id);
+      const model = task?.result?.assets.find(asset => asset.format === 'glb' && asset.role === 'model');
+      if (!model || task.revision !== revision || task.stale || task.status !== 'succeeded') {
+        throw Error(node.data.title + ' 需要运行并生成当前版本的 GLB。');
+      }
+      return { name: node.id, handle: pcgTaskHandle(task), model: model.artifactId, artifacts: [model.artifactId] };
+    });
+    const args = { projectId: project.id, revision, sceneId: 'pcg-scene', sources };
+    const result = await pcgRequest('/scene-save', args);
+    await viewport.current.openScene({ revision, sceneHash: result.sceneHash }, () => Promise.resolve(result));
   }
   async function saveHeightPreview(id) {
     const task = runtime.current.getState(id).task;
@@ -155,7 +177,7 @@ export function usePcgCanvas({ project, revisionRef, switchingRef, nodes, nodesR
     try { await runtime.current.cancelNode(id); }
     catch (error) { showCardError(id, error); }
   }
-  return { pcgPreviewPanel, pcgViewport: viewport.current, pcg: runtime.current, getPcgCard, setPcgCardExpanded, runPcgCard, cancelPcgCard, saveHeightPreview, exportHeightRaster,
+  return { ...scene, pcgPreviewPanel, pcgViewport: viewport.current, pcg: runtime.current, getPcgCard, setPcgCardExpanded, runPcgCard, cancelPcgCard, saveHeightPreview, exportHeightRaster,
     getPcgState: id => runtime.current.getState(id),
     getPcgContext: () => ({ projectId: project.id, revision: revisionRef.current, readOnly: project.readOnly, switching: switchingRef.current }) };
 }

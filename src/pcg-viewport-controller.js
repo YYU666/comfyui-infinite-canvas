@@ -63,7 +63,7 @@ export function createPcgViewportController({getContext,getNode,getGraph,runtime
   let submittedGraph=null, displayedBasis=null, pendingTranslation=null;
   let state={contractVersion:1,projectId,open:saved.open===true,nodeId:typeof saved.nodeId==='string'?saved.nodeId:null,autoRun:saved.autoRun!==false,layout:{x:32,y:60,width:440,height:360,...saved.layout},generation:0,run:null,desired:null,displayed:null,error:null,stage:null,metrics:null,resources:null,graphRevision:getContext().revision,
     selection:readPartSelection(saved.selection),selectionMissing:false};
-  function current(){const context=getContext();if(disposed||context.projectId!==projectId)throw pcgError('PROJECT_MISMATCH','Preview belongs to a different or closed project.');if(context.readOnly||context.switching)throw pcgError('READ_ONLY','Current project is not writable.');return context;}
+  function current(writable=true){const context=getContext();if(disposed||context.projectId!==projectId)throw pcgError('PROJECT_MISMATCH','Preview belongs to a different or closed project.');if((context.readOnly&&writable)||context.switching)throw pcgError('READ_ONLY','Current project is not writable.');return context;}
   function matchesDesired(identity){
     return !disposed&&state.open&&identity?.projectId===projectId&&identity.generation===epoch&&identity.artifactId===state.desired?.artifactId;
   }
@@ -180,8 +180,10 @@ export function createPcgViewportController({getContext,getNode,getGraph,runtime
         !['pending','preflight','submitting','queued','running','succeeded'].includes(state.stage?.phase))return null;
       return pendingTranslation;
     },
-    open(){current();publish({open:true},true);void controller.restore();return controller.snapshot();},
-    close(){current();restoreScene=null;clearTimeout(timer);expectedRunId=null;submittedGraph=null;displayedBasis=null;pendingTranslation=null;epoch++;publish({open:false,generation:epoch,displayed:null,stage:null,...(state.desired?.sceneHash?{desired:null}:{})},true);void cancelOwned().catch(()=>{});return controller.snapshot();},
+    open({publishedPreview=false}={}){
+      current(false);publish({open:true},true);void controller.restore({publishedPreview});return controller.snapshot();
+    },
+    close(){current(false);restoreScene=null;clearTimeout(timer);expectedRunId=null;submittedGraph=null;displayedBasis=null;pendingTranslation=null;epoch++;publish({open:false,generation:epoch,displayed:null,stage:null,...(state.desired?.sceneHash?{desired:null}:{})},true);void cancelOwned().catch(()=>{});return controller.snapshot();},
     bind(nodeId,autoRun=true){
       current();restoreScene=null;pcgNodeDescriptor(getNode(nodeId));clearTimeout(timer);
       expectedRunId=null;submittedGraph=null;displayedBasis=null;pendingTranslation=null;epoch++;
@@ -207,10 +209,10 @@ export function createPcgViewportController({getContext,getNode,getGraph,runtime
       publish({selection,selectionMissing:false},true);
     },
     async openScene({revision, sceneHash, recoveryPreview=false}, fetchScene){
-      if(current().revision!==revision)throw pcgError('REVISION_CONFLICT','Read the current saved revision.');
+      if(current(false).revision!==revision)throw pcgError('REVISION_CONFLICT','Read the current saved revision.');
       const before=pcgGraphSignature(getGraph()), start=epoch, request=++sceneRequest;
       const result=await fetchScene();
-      if(request!==sceneRequest||start!==epoch||current().revision!==revision||pcgGraphSignature(getGraph())!==before)
+      if(request!==sceneRequest||start!==epoch||current(false).revision!==revision||pcgGraphSignature(getGraph())!==before)
         throw pcgError('REVISION_CONFLICT','Scene open was superseded by a graph or preview change.');
       const {model}=result;
       if((result.sceneHash!==sceneHash&&!(recoveryPreview&&result.recoveredFromSceneHash===sceneHash))
@@ -224,12 +226,12 @@ export function createPcgViewportController({getContext,getNode,getGraph,runtime
       signature=before;observedRevision=revision;
       restoreScene=(result.process||result.recovery)&&loadScene?result.sceneHash:null;
       publish({open:true,nodeId:model.nodeId,autoRun:false,generation,graphRevision:revision,run:null,error:null,
-        desired:{...model,generation,process:result.process??null,
+        desired:{...model,generation,process:result.process??null,legacyReadOnly:result.legacyReadOnly===true,
           ...(result.recovery?.priorProcess?{recoveryProcess:result.recovery.priorProcess}:{})},
         stage:{phase:result.recovery?'stale':'succeeded',nodeId:model.nodeId,revision}},Boolean(restoreScene));
       return result;
     },
-    layout(layout){current();for(const [k,v] of Object.entries(layout))if(!['x','y','width','height'].includes(k)||!Number.isFinite(v)||Math.abs(v)>100000)throw pcgError('INVALID_CONTRACT','Invalid viewport layout.');publish({layout:{...state.layout,...layout}},true);return controller.snapshot();},
+    layout(layout){current(false);for(const [k,v] of Object.entries(layout))if(!['x','y','width','height'].includes(k)||!Number.isFinite(v)||Math.abs(v)>100000)throw pcgError('INVALID_CONTRACT','Invalid viewport layout.');publish({layout:{...state.layout,...layout}},true);return controller.snapshot();},
     observeGraph(){
       if(disposed)return;
       const next=pcgGraphSignature(getGraph()),revision=getContext().revision,changed=next!==signature;
@@ -267,24 +269,24 @@ export function createPcgViewportController({getContext,getNode,getGraph,runtime
       }
     },
     sync,
-    async restore(){
+    async restore({publishedPreview=false}={}){
       if(disposed)return;
       try{
-        if(loadScene&&!state.desired&&!getContext().readOnly){
+        if(loadScene&&!state.desired){
           const args={projectId,revision:getContext().revision,recoveryPreview:true};
           if(state.open&&restoreScene){
             args.sceneHash=restoreScene;
             await controller.openScene(args,()=>loadScene(args));return;
           }
           if(getGraph().nodes.some(isPcgNode)){
-            const start=epoch, result=await loadScene(args);
+            const start=epoch, result=await loadScene(publishedPreview?{...args,publishedPreview:true}:args);
             if(disposed||start!==epoch||state.desired)return;
-            if(result.recovery){
+            if(result.recovery||(publishedPreview&&result.sceneHash)){
               await controller.openScene({...args,sceneHash:result.sceneHash},()=>Promise.resolve(result));return;
             }
           }
         }
-        if(!state.open||!state.nodeId)return;
+        if(!state.open||!state.nodeId||getContext().readOnly)return;
         await runtime.listTasks({projectId,nodeId:state.nodeId});sync();
       }catch(error){if(!disposed)publish({error:{code:error.code||'RESTORE_FAILED',message:error.message,phase:'restore',nodeId:state.nodeId}});}
     },

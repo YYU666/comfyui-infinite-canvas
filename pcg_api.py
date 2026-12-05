@@ -50,20 +50,33 @@ class PCGAPI:
         try:
             if method == 'GET' and path == '/api/pcg/registry':
                 handler.send_json(200, self.runtime.registry)
-            elif method == 'POST' and path in {'/api/pcg/scene-save', '/api/pcg/scene-open'}:
+            elif method == 'POST' and path in {'/api/pcg/scene-save', '/api/pcg/scene-open',
+                                               '/api/pcg/scene-checkpoint', '/api/pcg/scene-recover'}:
                 scene = SceneStore(self.runtime)
-                action = scene.save if path.endswith('/scene-save') else scene.open
+                action = {'scene-save': scene.save, 'scene-open': scene.open,
+                          'scene-checkpoint': scene.checkpoint, 'scene-recover': scene.recover}[path.rsplit('/', 1)[1]]
                 handler.send_json(200, action(self._json(handler)))
-            elif method == 'GET' and path.startswith('/api/pcg/scene-model/'):
+            elif method == 'GET' and path.startswith(('/api/pcg/scene-model/', '/api/pcg/scene-recovery-model/')):
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(handler.path).query, keep_blank_values=True, max_num_fields=2)
                 exact(query, {'projectId', 'revision'})
                 require(all(len(values) == 1 for values in query.values()), 'Duplicate scene query fields.', 'BAD_REQUEST')
                 store = SceneStore(self.runtime)
                 scene_hash = path.rsplit('/', 1)[1]
-                body = store.model(query['projectId'][0], int(query['revision'][0]), scene_hash)
+                read = store.recovery_model if path.startswith('/api/pcg/scene-recovery-model/') else store.model
+                body = read(query['projectId'][0], int(query['revision'][0]), scene_hash)
                 handler.send_response(200)
                 handler.send_header('Content-Type', 'model/gltf-binary')
                 handler.send_header('Content-Length', str(len(body)))
+                handler.send_header('Cache-Control', 'no-store')
+                handler.send_header('X-Content-Type-Options', 'nosniff')
+                handler.end_headers()
+                handler.wfile.write(body)
+            elif method == 'POST' and path == '/api/pcg/scene-step-comparison':
+                body, meta = SceneStore(self.runtime).step_comparison(self._json(handler))
+                handler.send_response(200)
+                handler.send_header('Content-Type', 'model/gltf-binary')
+                handler.send_header('Content-Length', str(len(body)))
+                handler.send_header('X-PCG-Step-Comparison', canonical(meta).decode('ascii'))
                 handler.send_header('Cache-Control', 'no-store')
                 handler.send_header('X-Content-Type-Options', 'nosniff')
                 handler.end_headers()

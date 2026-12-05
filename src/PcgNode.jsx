@@ -151,7 +151,7 @@ function HeightControls({ data, disabled, onParameters, onPng, heightSketchUrl }
   </form>;
 }
 
-export default function PcgNode({ data, state = {}, card, onExpand, onRun, onCancel,
+export default function PcgNode({ data, state = {}, card, onExpand, onRun, onCancel, sourceHighlighted, recovery, partLocator,
   onHeightParameters, onHeightPng, heightSketchUrl, onSaveHeightPreview, onExportHeightPack, onExportHeightPng, readOnly }) {
   const detailsId = useId();
   const [technical, setTechnical] = useState(false);
@@ -167,8 +167,14 @@ export default function PcgNode({ data, state = {}, card, onExpand, onRun, onCan
     && preview.status === 'succeeded' && preview.task?.result?.outputs?.raster;
   const blendRaster = data.descriptorId === 'refmuse.pcg.heightmap_blend' && !preview.stale
     && preview.status === 'succeeded' && preview.task?.result?.outputs?.raster;
-  return <section className="neo-node pcg-node pcg-card" data-pcg-version="1" data-pcg-status={card.status} aria-label={`PCG ${card.label}`}>
+  return <section className="neo-node pcg-node pcg-card" data-pcg-version="1" data-pcg-source={sourceHighlighted ? "true" : undefined} data-pcg-status={card.status} aria-label={`PCG ${card.label}`}>
     <header><strong>PCG · {card.label}</strong><span role="status">{statusLabels[card.status] || statusLabels.ready}</span></header>
+    {recovery&&<div className="pcg-card-old nodrag">
+      <p role="status">参数已保存，模型仍是旧版</p>
+      <div className="pcg-card-actions"><button type="button" disabled={recovery.busy||recovery.readOnly} onClick={recovery.resume}>
+        {recovery.busy?'正在恢复…':'恢复已完成的几何包'}
+      </button></div>
+    </div>}
     {card.oldResult && <p className="pcg-card-old">旧结果{card.displayed ? ` · 保留修订 ${card.displayed.revision}` : ' · 需重新运行'}</p>}
     {card.currentStep && <p role="status">{card.currentStep.label} · {step?.label || card.label} · {card.currentStep.nodeId}</p>}
     {card.issue && <div role={card.status === 'failed' ? 'alert' : undefined}><Issue issue={card.issue} /></div>}
@@ -195,6 +201,12 @@ export default function PcgNode({ data, state = {}, card, onExpand, onRun, onCan
       {blendRaster && <button type="button" onClick={onExportHeightPng} disabled={readOnly || !card.canRun}>
         下载线性 16 位 PNG
       </button>}
+      {partLocator && <button type="button" disabled={partLocator.disabled}
+        onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); }}
+        onClick={event => { event.stopPropagation(); partLocator.locate(); }}>
+        在视口定位部件
+      </button>}
+      {partLocator === null && <small>无可直接定位的部件</small>}
       <button type="button" aria-expanded={card.expanded} aria-controls={detailsId} onClick={() => onExpand(!card.expanded)}>
         {card.expanded ? '收起详情' : card.issue ? '展开失败原因' : card.group ? '展开步骤组' : '展开详情'}
       </button>

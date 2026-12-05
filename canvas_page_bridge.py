@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import re
 import threading
 import time
@@ -18,6 +19,11 @@ TOOLS = frozenset({"canvas_paint", "canvas_native3d_sync_task", "canvas_native3d
                    "canvas_start_video_analysis", "canvas_get_video_analysis", "canvas_cancel_video_analysis",
                    "canvas_set_video_presentation", "canvas_set_motion_canvas_preview", "canvas_native3d_plan_review", "canvas_native3d_plan_confirm", "canvas_native3d_viewer_close", "canvas_native3d_create_resolution", "canvas_native3d_capabilities"})
 LAUNCHER_TOOLS = frozenset({"canvas_get_state", "canvas_create_project", "canvas_open_project"})
+PCG_VIEWPORT_TOOLS = json.loads((Path(__file__).resolve().parent / 'pcg' / 'viewport-tools.json').read_text(encoding='utf-8'))
+TOOLS = TOOLS | frozenset(tool['name'] for tool in PCG_VIEWPORT_TOOLS['tools']) | frozenset(
+    'canvas_pcg_' + action for action in ('describe', 'create_node', 'set_parameters', 'preflight', 'run', 'wait', 'read',
+                                          'verify', 'cancel', 'export', 'list_tasks', 'card_read', 'card_details',
+                                          'scene_save', 'scene_open'))
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,100}")
 # A page-bridge wait holds the single command slot (heartbeats still run). Cap it
 # so a long read cannot stall later commands for the tool's 25 minute maximum.

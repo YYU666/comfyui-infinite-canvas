@@ -13,10 +13,17 @@ const findSource = (nodes, id) => nodes.find(node => node.id === id && node.data
 export function TerrainNodeMenu({ addNode, position }) {
   return <>
     <div className="add-menu-title">程序化地形 · CPU</div>
-    {PCG_REGISTRY.nodes.map(descriptor =>
+    {PCG_REGISTRY.nodes.filter(descriptor => descriptor.id.includes('.heightmap_')).map(descriptor =>
       <button key={descriptor.id} onClick={() => addNode('pcg', pcgNodeData(descriptor.id), position)}>
         <i><Layers3 size={17} /></i><span>{descriptor.label}<small>{descriptor.description}</small></span><Plus size={13} />
       </button>)}
+    <div role="group" aria-label="3D · 基础建模">
+      <div className="add-menu-title">3D · 基础建模</div>
+      {PCG_REGISTRY.nodes.filter(descriptor => !descriptor.id.includes('.heightmap_')).map(descriptor =>
+        <button key={descriptor.id} onClick={() => addNode('pcg', pcgNodeData(descriptor.id), position)}>
+          <i><Layers3 size={17} /></i><span>{descriptor.label}<small>{descriptor.description}</small></span><Plus size={13} />
+        </button>)}
+    </div>
   </>;
 }
 
@@ -26,6 +33,8 @@ export function TerrainCanvasNode({ actions, ...props }) {
   return <><PcgNode {...props} state={actions.getPcgState(props.id)} card={actions.getPcgCard(props.id)}
     onExpand={open => actions.setPcgCardExpanded(props.id, open)} onRun={() => actions.runPcgCard(props.id)}
     onCancel={() => actions.cancelPcgCard(props.id)}
+    partLocator={actions.getPcgPartLocator(props.id)} sourceHighlighted={actions.pcgSourceId === props.id}
+    recovery={actions.recovery?.nodeId === props.id ? actions.recovery : null}
     onHeightParameters={parameters => actions.setTerrainParameters(props.id, parameters)}
     onHeightPng={(file, info) => actions.attachHeightPng(props.id, file, info)}
     heightSketchUrl={/^assets\/[a-f0-9]{64}\.png$/.test(sketchPath) ? assetUrl(actions.projectId, sketchPath) : undefined}
@@ -39,7 +48,7 @@ export function TerrainCanvasNode({ actions, ...props }) {
 export function useTerrainCanvas({ project, projectRef, revisionRef, switchingRef, nodes, nodesRef,
   edges, edgesRef, setNodes, setEdges, persistProject, updateNode, saveCanvasAsset, saveState,
   focusNode, disconnectEdge, connectionPlan }) {
-  const pcgCanvas = usePcgCanvas({ project, revisionRef, switchingRef, nodes, nodesRef, edges, edgesRef, persistProject, saveState });
+  const pcgCanvas = usePcgCanvas({ project, revisionRef, switchingRef, nodes, nodesRef, edges, edgesRef, persistProject, updateNode, focusNode, saveState });
   const attachHeightPng = useCallback((id, file, info) => {
     if (project.readOnly || switchingRef.current || !findSource(nodesRef.current, id)) {
       throw new Error('高度图节点不可编辑。');

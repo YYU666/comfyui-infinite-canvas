@@ -13,6 +13,8 @@ import tempfile
 import urllib.parse
 
 from pcg_assets import MAX_ASSET_BYTES
+from pcg_runtime import HANDLE
+from pcg_legacy_scene import EDIT_SCOPES, load_registered_scene
 from pcg_contracts import PCGError, canonical, content_hash, exact, parse_json, require, safe_components, token
 from pcg_height_tile_stats import HEIGHT_TILE_STATS_PORT, MAX_RASTER_JSON_BYTES, MAX_STATS_BYTES, height_tile_ranges, verify_height_tile_ranges
 from pcg_scene_cache import CHECKSUM_BYTES, MAX_CACHE_BYTES, cache_slot, restore_scene_cache, store_scene_cache
@@ -135,10 +137,18 @@ class SceneStore:
     def _root(self, project):
         return self.runtime.store._project_path(project).parent / 'outputs' / 'pcg-scenes'
 
+    def _read_project(self, project, revision):
+        path = self.runtime.store._project_path(project)
+        safe_components(path)
+        document = self.runtime.store._read(path, migrate=False)
+        require(document.get('id') == project and document.get('revision') == revision,
+                'Saved scene project or revision changed.', 'REVISION_CONFLICT', 409)
+        return document
+
     def _manifest(self, project, scene, revision):
         token(project)
         require(type(revision) is int and revision > 0, 'Invalid scene revision.', 'INVALID_SCENE')
-        document = self.runtime._project(project, revision)
+        document = self._read_project(project, revision)
         directory, value = self._stored_manifest(project, scene)
         require(value['graphHash'] == graph_hash(document),
                 'Scene does not match the saved graph.', 'REVISION_CONFLICT', 409)
@@ -168,6 +178,19 @@ class SceneStore:
 
     def _open(self, project, revision, scene, *, warm_cache=True):
         directory, value, document = self._manifest(project, scene, revision)
+        if any(key in document.get('settings', {}) for key in EDIT_SCOPES) and any(
+                set(source.get('handle', {})) != HANDLE for source in value.get('sources', [])
+                if isinstance(source, dict)):
+            path = self.runtime.store._project_path(project)
+            _, _, receipt, older, parts, _ = load_registered_scene(path, project)
+            require(receipt['published'] == scene, 'Legacy scene differs from its registered publication.',
+                    'REVISION_CONFLICT', 409)
+            query = urllib.parse.urlencode({'projectId': project, 'revision': revision})
+            return {'scene': older, 'sceneHash': scene, 'legacyReadOnly': True,
+                    'process': {'sceneId': value['sceneId'], 'parts': parts},
+                    'model': {**value['model'], 'artifactId': 'pcgs_' + scene, 'sceneHash': scene,
+                              'projectId': project, 'nodeId': parts[0]['nodeId'], 'graphRevision': revision,
+                              'role': 'model', 'url': f'/api/pcg/scene-model/{scene}?{query}'}}
         result = self._describe(project, revision, scene, directory, value, document)
         if warm_cache and result['process']:
             try:
@@ -312,10 +335,13 @@ class SceneStore:
                           'url': f'/api/pcg/scene-model/{scene}?{query}', **terrain}}
 
     def open(self, payload):
-        exact(payload, {'projectId', 'revision'}, {'sceneHash', 'recoveryPreview'})
+        exact(payload, {'projectId', 'revision'}, {'sceneHash', 'recoveryPreview', 'publishedPreview'})
         project, revision, scene = payload['projectId'], payload['revision'], payload.get('sceneHash')
         require('recoveryPreview' not in payload or payload['recoveryPreview'] is True,
                 'Invalid recovery preview request.', 'INVALID_SCENE')
+        require('publishedPreview' not in payload or (payload['publishedPreview'] is True
+                and payload.get('recoveryPreview') is True and 'sceneHash' not in payload),
+                'Published preview discovery requires the current project.', 'INVALID_SCENE')
         if 'sceneHash' in payload:
             digest(scene)
         else:
@@ -326,6 +352,8 @@ class SceneStore:
                 if pending:
                     if pending['published']:
                         if scene is None:
+                            if payload.get('publishedPreview'):
+                                return self._open(project, revision, pending['published'])
                             return {'recovery': None}
                         return {**self._open(project, revision, pending['published']), 'recoveredFromSceneHash': scene}
                     scene = pending['baseSceneHash']
@@ -353,7 +381,8 @@ class SceneStore:
         with self.runtime.store._guard(self.runtime.store._project_path(project)):
             current_dir, current, _ = self._manifest(project, scene, revision)
             receipt = self._pending(project, revision, None)
-            require(receipt and receipt['published'] == scene and receipt['nodeId'] == node_id,
+            require(receipt and receipt['published'] == scene and receipt['nodeId'] == node_id
+                    and receipt['baseSceneHash'] != scene,
                     'No retained comparison for this step and scene.', 'SCENE_COMPARISON_UNAVAILABLE', 404)
             prior_dir, prior = self._stored_manifest(project, receipt['baseSceneHash'])
             before_revision = prior['sourceRevision']
@@ -479,8 +508,15 @@ class SceneStore:
         require(type(revision) is int and revision > 0, 'Invalid scene revision.', 'INVALID_SCENE')
         with self.runtime.store._guard(self.runtime.store._project_path(project)):
             document = self.runtime._project(project, revision)
-            return self._publish(project, revision, document, payload['sceneId'],
-                                 *self._collect(project, revision, payload['sources']))
+            result = self._publish(project, revision, document, payload['sceneId'],
+                                   *self._collect(project, revision, payload['sources']))
+            if result['process'] and 'heightPreview' not in result['model']:
+                scene = result['sceneHash']
+                self._write_pending(project, {'projectId': project, 'revision': revision,
+                    'graphHash': result['scene']['graphHash'], 'baseSceneHash': scene,
+                    'sceneId': payload['sceneId'], 'nodeId': result['model']['nodeId'],
+                    'sources': result['scene']['sources'], 'published': scene})
+            return result
 
     def _recovery_path(self, project):
         return self._root(project) / '.inspector-recovery.json'
@@ -491,22 +527,25 @@ class SceneStore:
             digest(base_scene)
         require(type(revision) is int and revision > 0, 'Invalid recovery revision.', 'INVALID_SCENE')
         path = self._recovery_path(project)
-        if not os.path.lexists(path):
-            return None
-        document = self.runtime._project(project, revision)
-        envelope = parse_json(read_file(path, limit=MAX_MANIFEST_BYTES))
-        exact(envelope, {'receipt', 'sha256'})
-        value = envelope['receipt']
-        exact(value, {'projectId', 'revision', 'graphHash', 'baseSceneHash', 'sceneId',
-                      'nodeId', 'sources', 'published'})
-        require(digest(envelope['sha256']) == content_hash(value),
-                'Geometry recovery record check failed.', 'ASSET_HASH_MISMATCH', 409)
-        if (value['projectId'] != project or value['revision'] != revision or
-                (base_scene is not None and value['baseSceneHash'] != base_scene) or
-                value['graphHash'] != graph_hash(document)):
-            return None
-        digest(value['baseSceneHash'])
-        return value
+        document = self._read_project(project, revision)
+        settings = document.get('settings', {})
+        registered = [settings[key] for key in EDIT_SCOPES if key in settings]
+        require(len(registered) <= 1, 'Ambiguous legacy scene publication.', 'INVALID_SCENE')
+        envelopes = ([parse_json(read_file(path, limit=MAX_MANIFEST_BYTES))]
+                     if os.path.lexists(path) else []) + registered
+        for envelope in envelopes:
+            exact(envelope, {'receipt', 'sha256'})
+            value = envelope['receipt']
+            exact(value, {'projectId', 'revision', 'graphHash', 'baseSceneHash', 'sceneId',
+                          'nodeId', 'sources', 'published'})
+            require(digest(envelope['sha256']) == content_hash(value),
+                    'Geometry recovery record check failed.', 'ASSET_HASH_MISMATCH', 409)
+            if (value['projectId'] == project and value['revision'] == revision
+                    and (base_scene is None or value['baseSceneHash'] == base_scene)
+                    and value['graphHash'] == graph_hash(document)):
+                digest(value['baseSceneHash'])
+                return value
+        return None
 
     def _write_pending(self, project, receipt):
         path = self._recovery_path(project)
@@ -525,10 +564,14 @@ class SceneStore:
         require(operation in ('refmuse.pcg.transform', 'refmuse.pcg.mirror', 'refmuse.pcg.linear_distribution') and
                 descriptor['descriptorVersion'] == descriptor['operationVersion'] == 1,
                 'This node does not support inspector recovery.', 'INVALID_SCENE')
-        if operation == 'refmuse.pcg.transform':
-            return
         _, _, previous = self.runtime._node(before, node_id)
         field = 'count'
+        if operation == 'refmuse.pcg.transform':
+            field = 'translation'
+            require(previous.get(field, [0, 0, 0])[1:] == parameters[field][1:],
+                    'The inspector may only change translation X.', 'INVALID_SCENE')
+        if operation == 'refmuse.pcg.linear_distribution' and parameters['axis'] == 'y':
+            require(3 <= parameters['count'] <= 5, 'Shelf count must be 3 to 5.', 'INVALID_SCENE')
         if operation == 'refmuse.pcg.mirror':
             inputs = [edge for edge in document['canvas']['edges'] if edge['target'] == node_id
                       and edge.get('targetHandle') == 'geometry']
@@ -618,6 +661,7 @@ class SceneStore:
         project, revision, base_scene = (payload[k] for k in ('projectId', 'revision', 'sceneHash'))
         path = self.runtime.store._project_path(project)
         with self.runtime.store._guard(path):
+            document = self.runtime._project(project, revision)
             receipt = self._pending(project, revision, base_scene)
             require(receipt, 'The saved graph or its recovery record has changed.',
                     'SCENE_RECOVERY_UNAVAILABLE', 409)
@@ -653,7 +697,6 @@ class SceneStore:
                     require(total <= MAX_PACKAGE_BYTES, 'Recovery exceeds byte budget.', 'BUDGET_EXCEEDED')
                     files[key] = body
                 models.append((source['name'], body))
-            document = self.runtime._project(project, revision)
             result = self._publish(project, revision, document, receipt['sceneId'],
                                    models, files, sources)
             self._write_pending(project, {**receipt, 'published': result['sceneHash']})

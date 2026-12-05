@@ -19,7 +19,8 @@ def allow_api(method, path, query):
                 "/api/native3d/capabilities", "/api/native3d/jobs", "/api/pcg/tasks", "/api/pcg/registry"},
         "POST": {"/api/ui-ready", "/api/shutdown", "/api/projects", "/api/queue",
                  *("/api/pcg/" + action for action in ("preflight", "run", "wait", "read", "verify",
-                    "cancel", "cancel-obsolete", "export", "scene-save", "scene-open", "model-update"))},
+                    "cancel", "cancel-obsolete", "export", "scene-save", "scene-open", "model-update",
+                    "scene-checkpoint", "scene-recover", "scene-step-comparison"))},
     }
     if path in exact.get(method, ()):
         return True
@@ -32,7 +33,7 @@ def allow_api(method, path, query):
     if method == "GET" and re.fullmatch(
             r"/api/native3d/jobs/n3d_[a-f0-9]{32}(?:/files/[^/]+)?", path):
         return True
-    if method == "GET" and path.startswith(("/api/pcg/tasks/", "/api/pcg/artifacts/", "/api/pcg/scene-model/")):
+    if method == "GET" and path.startswith(("/api/pcg/tasks/", "/api/pcg/artifacts/", "/api/pcg/scene-model/", "/api/pcg/scene-recovery-model/")):
         return True
     if path == "/api/thumbnails":
         return method == "GET" and bool(query.get("project"))

@@ -1,3 +1,4 @@
+import { createPcgTools } from './pcg-mcp.js';
 import { PCG_PRESETS, isPcgNode } from './pcg-registry.js';
 import { pcgAgentState, pcgTaskHandle } from './pcg-runtime.js';
 import { planNativeQwenModel, QWEN_NATIVE_REFERENCE_PROFILE } from './native-qwen.js';
@@ -854,11 +855,14 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
           const nodes = nodeId ? [getNode(nodeId)] : latest.current.nodesRef.current;
           const ids = new Set(nodes.map((node) => node.id));
           return {
+            projectId: latest.current.projectId,
+            revision: latest.current.actions.getPcgContext?.().revision,
             projectName: latest.current.projectName,
             server: latest.current.server,
             nodeCount: latest.current.nodesRef.current.length,
             nodes: nodes.map((node) => {
               const summary = nodeSummary(node, includePrompt, { nodes: latest.current.nodesRef.current, edges: latest.current.edgesRef.current });
+              if (isPcgNode(node)) return { ...summary, ...pcgAgentState(latest.current.actions.getPcgState?.(node.id)) };
               if (node.data.mode !== 'qwenEdit') return summary;
               const references = qwenCanvasReferences(node, latest.current.nodesRef.current, latest.current.edgesRef.current);
               return { ...summary, maskNodeId: latest.current.edgesRef.current.find((edge) => edge.target === node.id && edge.targetHandle === 'mask')?.source || null, referenceNodeIds: references.map((ref) => ref.id), referenceCount: references.length,
@@ -1287,6 +1291,11 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         catch (error) { return JSON.stringify({ ok: false, error: error.message, code: error.code, status: error.status, localChangesRetained: true }); }
       },
     });
+    tools.push(...createPcgTools(latest, {
+      summarize: nodeSummary,
+      waitForNode: id => waitFor(() => latest.current.nodesRef.current.find(node => node.id === id)),
+      connectionTool: tools.find(tool => tool.name === 'canvas_connect_nodes'),
+    }));
     tools.push(...createProjectPageTools({
       prepare: (id, name) => latest.current.actions.prepareProjectSwitch(id, name),
       commit: (target) => latest.current.actions.commitProjectSwitch(target),
@@ -1321,7 +1330,8 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
       tool.execute = async (args = {}, executionOptions) => {
         const compactPreview = tool.name === 'canvas_image_compact' && args?.dryRun !== false;
         const nativePreview = ['canvas_native3d_compact', 'canvas_tidy'].includes(tool.name) && (tool.name !== 'canvas_tidy' || args?.mode === 'native3d_compact') && args?.dryRun !== false;
-        const mutation = !nativePreview && !compactPreview && !['canvas_get_extension_publish_status', 'canvas_get_state', 'canvas_native3d_viewer_close', 'canvas_native3d_capabilities', 'canvas_get_video_analysis', 'canvas_wait_for_node', 'canvas_focus_node', 'canvas_inspect_node', 'canvas_open_reference_library'].includes(tool.name);
+        const pcgRead = tool.name.startsWith('canvas_pcg_') && tool.annotations?.readOnlyHint === true;
+        const mutation = !pcgRead && !nativePreview && !compactPreview && !['canvas_get_extension_publish_status', 'canvas_get_state', 'canvas_native3d_viewer_close', 'canvas_native3d_capabilities', 'canvas_get_video_analysis', 'canvas_wait_for_node', 'canvas_focus_node', 'canvas_inspect_node', 'canvas_open_reference_library'].includes(tool.name);
         if (mutation && latest.current.readOnly) return JSON.stringify({ ok: false, error: '当前画布为只读。' });
         const result = JSON.parse(await original(args, executionOptions));
         if (mutation && result.ok && !['canvas_paint', 'canvas_download_video', 'canvas_publish_extension', 'canvas_create_project', 'canvas_open_project', 'canvas_retry_save'].includes(tool.name)) {

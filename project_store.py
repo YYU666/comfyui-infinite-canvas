@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -246,6 +247,15 @@ def _safe_project_file(path):
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise StoreError("BAD_REQUEST", f"project.json 无法读取：{exc}") from exc
     return path, document
+
+
+def project_path_has_links(path):
+    """Check the lexical path, including Windows reparse points, before reading."""
+    for component in (path, *path.parents):
+        info = component.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            return True
+    return False
 
 
 class ProjectStore:
