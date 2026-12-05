@@ -380,6 +380,15 @@ class GpuGrant:
             pass
         return self.manager._clear(self.device, self.token, previous=row)
 
+    def worker_pid(self, *, require_live=False):
+        """The leased GPU child may differ from the Popen PID on Windows."""
+        with self.manager._row(self.device) as (_, row):
+            if row and row["token"] == self.token and row["owner"] == self.owner and row["phase"] == "worker":
+                worker = row.get("worker")
+                if worker and (not require_live or alive(worker)):
+                    return worker["pid"]
+        return None
+
     def worker_environment(self, env):
         return {**env, "CUDA_VISIBLE_DEVICES": "GPU-" + self.device[4:],
                 WORKER_LEASE_ENV: json.dumps({"root": str(self.manager.root), "device": self.device, "token": self.token})}

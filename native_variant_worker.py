@@ -4,6 +4,7 @@ import hashlib
 import math
 from pathlib import Path
 
+from image_benchmark_capture import child_phase, child_torch
 from native_qwen_recipe import REALISM, STANDARD, VAE, reference_size
 
 
@@ -28,21 +29,23 @@ def generate_variant(request, progress):
     from src.platform.runtime.native.text_encoders.loader import load_text_encoder
     from src.pipelines.pipes.model_loader.qwen_image21.qwen_image21_clip import QwenImage21ClipTextEncoder
 
-    images = []
-    for record in request.get("pictures", []):
-        with Path(record["path"]).open("rb") as f:
-            if hashlib.file_digest(f, "sha256").hexdigest() != record["sha256"]:
-                raise ValueError("提交后参考图已改变。")
-            f.seek(0)
-            with Image.open(f) as raw:
-                rgba = ImageOps.exif_transpose(raw).convert("RGBA")
-                images.append(rgba.resize(reference_size(*rgba.size, request["resolution"]), Image.Resampling.LANCZOS))
+    with child_phase("preprocess_ms"):
+        images = []
+        for record in request.get("pictures", []):
+            with Path(record["path"]).open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != record["sha256"]:
+                    raise ValueError("提交后参考图已改变。")
+                f.seek(0)
+                with Image.open(f) as raw:
+                    rgba = ImageOps.exif_transpose(raw).convert("RGBA")
+                    images.append(rgba.resize(reference_size(*rgba.size, request["resolution"]), Image.Resampling.LANCZOS))
     budget = max(1, torch.cuda.mem_get_info()[0] / 2**30 - 4)
     configure_text_encoder_placement("auto", vram_budget_gb=budget)
     root = Path(request["models"])
     progress("Qwen 正在编码提示词与参考图", 8)
     with torch.inference_mode():
-        encoder = load_text_encoder(Path(request["encoder"]), operations=fp8_ops, device="cpu", vision=True)
+        with child_phase("model_load_ms"):
+            encoder = load_text_encoder(Path(request["encoder"]), operations=fp8_ops, device="cpu", vision=True)
         clip = QwenImage21ClipTextEncoder(encoder, device="cuda")
         rgb = [Image.alpha_composite(Image.new("RGBA", im.size, "white"), im).convert("RGB") for im in images]
         cond = clip.encode_prompt(request["prompt"], "", images=rgb, do_classifier_free_guidance=False).embeds
@@ -50,16 +53,19 @@ def generate_variant(request, progress):
         gc.collect()
         torch.cuda.empty_cache()
         progress("Qwen 加载扩散权重与 VAE", 19)
-        loader = NativeEngineLoader(device="cuda", vram_gb=budget, fp8_quantize="off")
-        dit = loader.load(root / "diffusion_models" / STANDARD, "diffusion_model")
-        if request["loraStrength"]:
-            state = load_file(str(root / "loras" / REALISM))
-            count, rejected = apply_loras(dit.module, [(state, request["loraStrength"])], runtime_only=True)
-            if not count or rejected:
-                raise ValueError(f"Qwen LoRA 匹配不完整：已作用 {count} 层，未匹配 {len(rejected)} 项。")
-            progress(f"LoRA 已作用于 {count} 个权重", 23)
-            del state
-        vae = loader.load(root / "vae" / VAE, "vae")
+        with child_phase("model_load_ms"):
+            loader = NativeEngineLoader(device="cuda", vram_gb=budget, fp8_quantize="off")
+            dit = loader.load(root / "diffusion_models" / STANDARD, "diffusion_model")
+            if request["loraStrength"]:
+                state = load_file(str(root / "loras" / REALISM))
+                count, rejected = apply_loras(dit.module, [(state, request["loraStrength"])], runtime_only=True)
+                if not count or rejected:
+                    raise ValueError(f"Qwen LoRA 匹配不完整：已作用 {count} 层，未匹配 {len(rejected)} 项。")
+                progress(f"LoRA 已作用于 {count} 个权重", 23)
+                del state
+            vae = loader.load(root / "vae" / VAE, "vae")
+        child_torch(torch, compute_dtype=getattr(dit, "compute_dtype", None),
+                    vae_dtype=getattr(vae, "compute_dtype", None))
         gen = NativeGenerator(dit, None, vae, make_device_plan(preferred="cuda"), vram_gb=budget)
         latents = []
         for i, image in enumerate(rgb, 1):
@@ -74,8 +80,9 @@ def generate_variant(request, progress):
         noise = torch.randn(shape, generator=torch.Generator("cpu").manual_seed(request["seed"]), dtype=torch.float32)
         def report(fraction, index, total):
             progress(f"Qwen 采样 {index+1}/{total}", round(28+62*fraction))
-        out = gen.sample(Conditioning(cond=cond), shape, seed=request["seed"], steps=steps,
-                         cfg_scale=1, sampler="euler", sigmas=torch.tensor(sigmas), noise=noise, hooks=[ProgressHook(report)])
+        with child_phase("sample_ms", synchronize=torch):
+            out = gen.sample(Conditioning(cond=cond), shape, seed=request["seed"], steps=steps,
+                             cfg_scale=1, sampler="euler", sigmas=torch.tensor(sigmas), noise=noise, hooks=[ProgressHook(report)])
         progress(f"Qwen 解码图片", 92)
         dit.offload()
         return Image.fromarray(gen.decode(out)[0])

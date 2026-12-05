@@ -10,6 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 import native_image_receipt
+from image_benchmark_capture import current as benchmark_capture, timed_parent
 from gpu_lease import job_owner
 from native_worker_process import run_worker
 from native_qwen_recipe import ENCODER, REALISM, STANDARD, VAE, WEIGHT_BYTES, read_recipe, reference_size
@@ -191,33 +192,57 @@ class NativeImageAdapter:
                 raise ValueError("参考图的内容与项目保存的摘要不一致。")
             pictures.append({"path": str(path), "sha256": digest})
         recipe = native_image_receipt.make_recipe(job, options, run, references, pictures)
+        weights = self.weights()
+        capture = benchmark_capture()
+        if capture:
+            lora = options["loraStrength"]
+            files = {"dit": weights[STANDARD], "encoder": weights[ENCODER], "vae": weights[VAE]}
+            if lora:
+                files["lora"] = weights[REALISM]
+            hashes = capture.fingerprint(files)
+            capture.recipe = {
+                "operation": "edit", "model": "qwen-image-2.1-standard",
+                "weights": [{"role": role, "sha256": hashes[role]} for role in ("dit", "encoder", "vae")],
+                "loras": [{"sha256": hashes["lora"], "model_strength": lora, "text_strength": 0}] if lora else [],
+                "source_size": None, "scale": None, "output_size": [options["width"], options["height"]],
+                "settings": {"seed": options["seed"], "steps": options["steps"], "compute_dtype": None,
+                             "cfg": 1, "sampler": "euler", "scheduler": "simple", "denoise": 1,
+                             "reference_resolution": options["resolution"],
+                             "references": [picture["sha256"] for picture in pictures],
+                             "prompt_sha256": hashlib.sha256(options["prompt"].encode()).hexdigest(),
+                             "negative_sha256": hashlib.sha256(b"").hexdigest()},
+            }
         work.mkdir(parents=True, exist_ok=False)
-        request = dict(options, pictures=pictures, models=str(self.models), encoder=str(self.weights()[ENCODER]),
+        request = dict(options, pictures=pictures, models=str(self.models), encoder=str(weights[ENCODER]),
                        output=str(work / "result.png"), work=str(work), owner=owner, attempt=job["attempts"],
                        receiptRecipe=recipe)
         atomic_write_json(work / "request.json", request)
         command = [str(self.python), "-I", "-B", "-X", "utf8", str(self.worker), str(self.engine), str(os.getpid())]
         if not run_worker(command, work, grant, cancel, report, "Qwen", dict(os.environ)):
             return None
-        size = options["width"], options["height"]
-        manifest = work / "artifact.json"
-        artifact = json.loads(manifest.read_bytes())
-        if artifact.get("recipe") != recipe:
-            raise ValueError("成图回执与已冻结的输入或配方不符。")
-        digest = self._receipt_digest(manifest, owner, job["attempts"], size)
-        waiting = False
-        while not cancel.is_set():
-            try:
-                folder = self.store.native_output_folder(job["projectId"], writable=True)
-                return self._finish_image(work, folder, f"H3_Image_{run}.png", job["projectId"], size, digest, owner, cancel, options["prompt"])
-            except StoreError as error:
-                if error.code not in {"READ_ONLY", "LOCKED"}:
-                    raise
-                if not waiting:
-                    report("等待项目恢复可写以登记成图", 99)
-                    waiting = True
-                cancel.wait(.25)
-        return None
+        with timed_parent(capture, "save_verify_ms"):
+            size = options["width"], options["height"]
+            manifest = work / "artifact.json"
+            artifact = json.loads(manifest.read_bytes())
+            if artifact.get("recipe") != recipe:
+                raise ValueError("成图回执与已冻结的输入或配方不符。")
+            digest = self._receipt_digest(manifest, owner, job["attempts"], size)
+            waiting = False
+            while not cancel.is_set():
+                try:
+                    folder = self.store.native_output_folder(job["projectId"], writable=True)
+                    outputs = self._finish_image(work, folder, f"H3_Image_{run}.png", job["projectId"], size, digest, owner, cancel, options["prompt"])
+                    if capture and outputs:
+                        capture.output = {"size": list(size), "sha256": digest, "verified": True}
+                    return outputs
+                except StoreError as error:
+                    if error.code not in {"READ_ONLY", "LOCKED"}:
+                        raise
+                    if not waiting:
+                        report("等待项目恢复可写以登记成图", 99)
+                        waiting = True
+                    cancel.wait(.25)
+            return None
 
     @staticmethod
     def _receipt_digest(manifest, owner, attempt, size):
