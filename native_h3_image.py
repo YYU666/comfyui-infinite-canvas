@@ -14,6 +14,7 @@ from image_benchmark_capture import current as benchmark_capture, timed_parent
 from gpu_lease import job_owner
 from native_worker_process import run_worker
 from native_qwen_recipe import ENCODER, REALISM, STANDARD, VAE, WEIGHT_BYTES, read_recipe, reference_size
+from native_qwen_paint_mask import composite_paint_mask, saved_paint_mask, validate_mask
 from project_store import StoreError
 from workbench_lifecycle import atomic_write_json
 
@@ -40,7 +41,7 @@ def saved_references(canvas, node, project):
         if edge.get("target") != node["id"]:
             continue
         slot = edge.get("targetHandle")
-        if slot == "prompt":
+        if slot in ("prompt", "mask"):
             continue
         source = by_id.get(edge.get("source"))
         if slot not in slots or not source:
@@ -118,12 +119,17 @@ class NativeImageAdapter:
             data = node["data"] if node else {}
             marker = {"id": job.get("requestId"), "seed": options["seed"], "resolution": options["resolution"],
                       "references": options["referenceAssets"], "prompt": options["prompt"], "loraStrength": options["loraStrength"]}
+            if options.get("maskAsset"):
+                marker["maskAsset"] = options["maskAsset"]
             if (not re.fullmatch(r"[a-f0-9]{32}", str(marker["id"])) or data.get("nativeQwenRun") != marker
                     or data.get("mode") != "qwenEdit" or data.get("qwenModel", "standard") != "standard"
                     or data.get("qwenCacheDevice", "auto") != "auto" or data.get("qwenSteps", 40) not in (40, "40")
                     or data.get("shotId") or data.get("qwenMaskCrop") or data.get("qwenSourceCrop")):
                 raise ValueError("已保存的原节点、参考缓存或 40 步标准版配方与申请不符。")
             references = saved_references(doc, node, job["projectId"])
+            mask_asset = saved_paint_mask(doc, node, references)
+            if mask_asset != options.get("maskAsset"):
+                raise ValueError("已保存的局部遮罩与本次申请不符。")
             ids = [ref_id for ref_id, _ in references]
             if len(set(ids)) != len(ids):
                 raise ValueError("参考图片重复，请移除重复连线。")
@@ -163,6 +169,9 @@ class NativeImageAdapter:
                     if picture.format not in ("PNG", "JPEG", "WEBP") or picture.n_frames != 1 or picture.width * picture.height > 64 * 1024**2:
                         raise ValueError("参考图需要是有效的单帧图片。")
                     reference_size(*picture.size, options["resolution"])
+            if mask_asset:
+                validate_mask(self.store.asset_file(job["projectId"], mask_asset),
+                              self.store.asset_file(job["projectId"], references[0][1]))
         except (StoreError, OSError, TypeError) as error:
             raise ValueError(str(error)) from error
 
@@ -191,7 +200,12 @@ class NativeImageAdapter:
             if relative.startswith("assets/") and path.stem != digest:
                 raise ValueError("参考图的内容与项目保存的摘要不一致。")
             pictures.append({"path": str(path), "sha256": digest})
+        mask_asset = options.pop("maskAsset", None)
+        mask_path = self.store.asset_file(job["projectId"], mask_asset) if mask_asset else None
+        mask_digest = validate_mask(mask_path, pictures[0]["path"]) if mask_path else None
         recipe = native_image_receipt.make_recipe(job, options, run, references, pictures)
+        if mask_path:
+            recipe["paintMask"] = {"asset": mask_asset, "sha256": mask_digest}
         weights = self.weights()
         capture = benchmark_capture()
         if capture:
@@ -227,6 +241,13 @@ class NativeImageAdapter:
             if artifact.get("recipe") != recipe:
                 raise ValueError("成图回执与已冻结的输入或配方不符。")
             digest = self._receipt_digest(manifest, owner, job["attempts"], size)
+            if mask_path and not cancel.is_set():
+                if (validate_mask(mask_path, pictures[0]["path"]) != mask_digest
+                        or native_image_receipt.file_hash(Path(pictures[0]["path"])) != pictures[0]["sha256"]):
+                    raise ValueError("局部遮罩或图1在生成期间已变化。")
+                edited = work / "masked.png"
+                digest = composite_paint_mask(mask_path, pictures[0]["path"], work / "result.png", edited, size, digest)
+                os.replace(edited, work / "result.png")
             waiting = False
             while not cancel.is_set():
                 try:

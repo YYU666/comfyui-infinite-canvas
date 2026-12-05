@@ -2,7 +2,7 @@
 export const PAINT_GROUP_LOCKED = '请先解锁图层组';
 export const MAX_PAINT_GROUPS = 12;
 export const PAINT_GROUP_LIMIT = '已达 12 个图层组上限';
-export const LAYER_BLEND_MODES = ['normal', 'multiply', 'screen', 'add', 'overlay', 'soft-light'];
+export const LAYER_BLEND_MODES = ['normal', 'multiply', 'screen', 'add', 'overlay', 'soft-light', 'darken', 'lighten', 'difference', 'hard-light'];
 export const GROUP_BLEND_MODES = ['passthrough', ...LAYER_BLEND_MODES];
 
 const validId = id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(id);

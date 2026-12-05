@@ -160,6 +160,7 @@ export function createPaintSaveController({
 
   function save({ force = false } = {}) {
     if (readOnly?.()) return Promise.resolve(currentStatus(false));
+    if (pending) return pending;
     if (force) forced = true;
     if (!force && editRevision === persistedRevision) return Promise.resolve(currentStatus(false));
     return ensure();
@@ -265,6 +266,7 @@ function copyNodeData(data) {
   if (!data || typeof data !== 'object') return data;
   const copy = { ...data };
   if (data.paper) copy.paper = { ...data.paper };
+  if (data.localMask) copy.localMask = { ...data.localMask };
   if (Array.isArray(data.layers)) copy.layers = data.layers.map((layer) => ({ ...layer }));
   if (data.baseOverlay) copy.baseOverlay = { ...data.baseOverlay };
   return copy;

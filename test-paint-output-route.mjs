@@ -147,3 +147,14 @@ try {
 
 assert.ok(saves > 0);
 console.log('PAINT_OUTPUT_ROUTE_OK flatPreviewScoped=true generatorReference=true mcpPaintLimits=true');
+
+const seed = generator('seed', 'imageUpscale', { upscaleModel: 'seedvr2_3b' });
+const krea = generator('krea', 'image', { imageModel: 'krea2OfficialTurbo', resultUrl: flatUrl });
+const kreaResult = { ...image('krea-result'), data: {
+  ...image('krea-result').data, output: true, sourceGeneratorId: krea.id, url: flatUrl,
+} };
+const art = paint('art');
+const nativeNodes = [seed, krea, kreaResult, art];
+assert.equal(planCanvasConnection({ source: art.id, sourceHandle: 'ref', target: seed.id, targetHandle: 'guide' }, nativeNodes, []).source.data.assetPath, art.data.assetPath);
+assert.match(planCanvasConnection({ source: art.id, sourceHandle: 'ref', target: krea.id, targetHandle: 'guide' }, nativeNodes, []).error, /只接收文字/);
+assert.equal(planCanvasConnection({ source: krea.id, sourceHandle: 'image', target: art.id, targetHandle: 'base' }, nativeNodes, []).connection.source, kreaResult.id);

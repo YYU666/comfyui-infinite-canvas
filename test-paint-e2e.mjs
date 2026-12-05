@@ -33,7 +33,9 @@ const env = {
   H3_WORKBENCH_TEST_MODE: '1',
   PYTHONUTF8: '1',
 };
-const backend = spawn(python, ['-X', 'utf8', 'video_workbench_launcher.py'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
+// Calling the file directly redirects to the standalone preview and replaces the fixture state paths.
+const backend = spawn(python, ['-X', 'utf8', '-c', "from video_workbench_launcher import main; raise SystemExit(main(['--debug']))"],
+  { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
 let logs = '';
 backend.stderr.on('data', (chunk) => { logs = (logs + chunk).slice(-5000); });
 backend.stdout.on('data', (chunk) => { logs = (logs + chunk).slice(-5000); });
@@ -122,7 +124,7 @@ try {
     { id: 'paint-blend', source: 'paint1', target: 'blend', sourceHandle: 'ref', targetHandle: 'base' },
   ], viewport: { x: 20, y: 20, zoom: 0.85 } } });
   await mkdir(shots, { recursive: true });
-  browser = await chromium.launch({ headless: true });
+  browser = await chromium.launch({ headless: true, args: ['--disable-gpu', '--disable-webgl'] });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -174,8 +176,8 @@ try {
   await openPaintPanel(page, 'layers');
   const blendLabels = await page.getByTestId('paint-blend').locator('option').allTextContents();
   const blendValues = await page.getByTestId('paint-blend').locator('option').evaluateAll((options) => options.map((option) => option.value));
-  assert.deepEqual(blendLabels, ['正常', '正片叠底', '滤色', '添加', '叠加', '柔光']);
-  assert.deepEqual(blendValues, ['normal', 'multiply', 'screen', 'add', 'overlay', 'soft-light']);
+  assert.deepEqual(blendLabels, ['正常', '正片叠底', '滤色', '添加', '叠加', '柔光', '变暗', '变亮', '差值', '强光']);
+  assert.deepEqual(blendValues, ['normal', 'multiply', 'screen', 'add', 'overlay', 'soft-light', 'darken', 'lighten', 'difference', 'hard-light']);
   assert.equal(blendLabels.includes('multiply'), false);
   const openList = async (testId, place) => page.evaluate(({ id, place }) => {
     const select = document.querySelector(`[data-testid="${id}"]`);

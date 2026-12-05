@@ -123,7 +123,7 @@ def validate(body):
     }
     if (
         not isinstance(body, dict)
-        or set(body) != keys
+        or set(body) - {"paintMask"} != keys
         or type(body["schema"]) is not int
         or body["schema"] != 1
     ):
@@ -181,6 +181,12 @@ def validate(body):
         raise ValueError("无效 LoRA")
     if not isinstance(body["inputs"], list) or len(body["inputs"]) > 10:
         raise ValueError("无效参考列表")
+    if "paintMask" in body:
+        mask = body["paintMask"]
+        if (family != "standard" or not isinstance(mask, dict) or set(mask) != {"asset", "sha256"}
+                or not re.fullmatch(r"assets/[a-f0-9]{64}\.png", mask["asset"])
+                or not HEX.fullmatch(mask["sha256"]) or Path(mask["asset"]).stem != mask["sha256"]):
+            raise ValueError("无效局部遮罩")
     for ref in body["inputs"]:
         if (
             not isinstance(ref, dict)
@@ -297,14 +303,12 @@ def inspect(store, project, node_id):
 
         output = check("outputs/" + name, body["outputSha256"])
         inputs = [check(entry["asset"], entry["sha256"]) for entry in body["inputs"]]
-        status = (
-            "matched"
-            if output == "matched" and all(s == "matched" for s in inputs)
-            else "incomplete"
-            if "mismatch" not in (output, *inputs)
-            else "mismatch"
-        )
-        return dict(status=status, output=output, inputs=inputs, recipe=body)
+        mask = body.get("paintMask")
+        mask_status = check(mask["asset"], mask["sha256"]) if mask else None
+        states = [output, *inputs, *([mask_status] if mask else [])]
+        status = "matched" if all(state == "matched" for state in states) else "mismatch" if "mismatch" in states else "incomplete"
+        return dict(status=status, output=output, inputs=inputs, recipe=body,
+                    **({"paintMask": mask_status} if mask else {}))
     except (
         KeyError,
         TypeError,

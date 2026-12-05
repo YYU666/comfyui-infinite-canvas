@@ -66,6 +66,8 @@ export function planCanvasConnection(connection, nodes, edges, { readOnly = fals
   if (resolved.error) return resolved;
   const source = resolved.source;
   if (source.id === target.id) return fail('不能连接当前成品自身。');
+  if (source.type === 'paint' && connection.sourceHandle === 'mask' &&
+      (target.type !== 'generator' || connection.targetHandle !== 'mask')) return fail('局部遮罩只连接遮罩端口。');
   if (busy(target)) return fail('目标节点正在生成，请完成后再修改连接。');
   if (target.type === 'native3d' && target.data?.operation === 'image_to_3d' && source.type === 'paint') {
     if (target.data.nativeParameters?.multiView || connection.targetHandle !== 'image') return fail('校准视角端口只接普通图片。');
@@ -107,7 +109,9 @@ export function planCanvasConnection(connection, nodes, edges, { readOnly = fals
   if (source.type === 'prompt') {
     if (target.type !== 'generator' || !['reference', 'frames', 'text', 'swap', 'upscale'].includes(mode) || targetHandle !== 'prompt') return fail('提示词只连接视频生成的提示词端口。');
   } else if (isMaskNode(target)) {
-    if (source.type !== 'media' || source.data.kind !== 'image' || isMaskNode(source) || targetHandle !== 'guide') return fail('遮罩底图只接受图片。');
+    const sourceImage = source.type === 'paint' ? source.data.outputMode !== 'mask' :
+      source.type === 'media' && source.data.kind === 'image' && !isMaskNode(source);
+    if (!sourceImage || targetHandle !== 'guide') return fail('遮罩底图只接受图片。');
     if (edges.some((edge) => edge.source === target.id && edge.targetHandle === 'mask' && busy(nodes.find((node) => node.id === edge.target)))) return fail('生成期间不能更改遮罩底图。');
   } else if (source.type === 'paint') {
     const plan = planPaintGeneratorConnection(connection, source, target, nodes, edges);
