@@ -1,3 +1,5 @@
+import { TerrainCanvasNode, TerrainNodeMenu, useTerrainCanvas } from './TerrainCanvas.jsx';
+import { pcgNodeData } from './pcg-registry.js';
 import { standalonePreview } from './standalone-preview.js';
 import { prepareNativeQwen, isNativeQwenNode } from './native-qwen.js';
 import { KREA_TURBO, KREA_TURBO_LABEL, isNativeKreaTurbo, nativeKreaIssue, prepareNativeKreaTurbo, selectNativeKreaTurbo } from './native-krea-turbo.js';
@@ -618,7 +620,10 @@ function SpriteAtlasCanvasNode(props) {
   const actions = useContext(NodeContext);
   return <SpriteAtlasNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} toolbar={<NodeActions id={props.id} data={props.data} selected={props.selected} />} />;
 }
-const nodeTypes = { native3d: React.memo(Native3DNode), videoWhitePlate: React.memo(VideoPlateCanvasNode), videoLocalRepair: React.memo(VideoRepairCanvasNode), videoChromaKey: React.memo(VideoChromaCanvasNode), videoSpeed: React.memo(VideoRhythmCanvasNode), videoTimeRemap: React.memo(VideoRhythmCanvasNode), spriteAtlas: React.memo(SpriteAtlasCanvasNode), artDirector: React.memo(ArtDirectorCanvasNode), note: React.memo(NoteNode), media: React.memo(MediaNode), generator: React.memo(GeneratorNode), prompt: React.memo(PromptOptimizerNode), imageProcess: React.memo(ImageProcessCanvasNode), videoEdit: React.memo(VideoEditCanvasNode), paint: React.memo(PaintCanvasNode) };
+function PcgCanvasNode(props) {
+  return <TerrainCanvasNode {...props} actions={useContext(NodeContext)} />;
+}
+const nodeTypes = { pcg: React.memo(PcgCanvasNode), native3d: React.memo(Native3DNode), videoWhitePlate: React.memo(VideoPlateCanvasNode), videoLocalRepair: React.memo(VideoRepairCanvasNode), videoChromaKey: React.memo(VideoChromaCanvasNode), videoSpeed: React.memo(VideoRhythmCanvasNode), videoTimeRemap: React.memo(VideoRhythmCanvasNode), spriteAtlas: React.memo(SpriteAtlasCanvasNode), artDirector: React.memo(ArtDirectorCanvasNode), note: React.memo(NoteNode), media: React.memo(MediaNode), generator: React.memo(GeneratorNode), prompt: React.memo(PromptOptimizerNode), imageProcess: React.memo(ImageProcessCanvasNode), videoEdit: React.memo(VideoEditCanvasNode), paint: React.memo(PaintCanvasNode) };
 
 function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onReload }) {
   const saved = useMemo(() => {
@@ -854,7 +859,8 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     node.type === 'generator' && isActiveTaskStatus(node.data?.status) && node.data.queueJobId ? [node.data.queueJobId] : []
   ))));
   const seenQueueJobIdsRef = useRef(new Set());
-  const hasActiveTask = () => canvasHasActiveTask(nodesRef.current, {
+  const pcgRunRef = useRef(null);
+  const hasActiveTask = () => pcgRunRef.current?.hasActiveTask() || canvasHasActiveTask(nodesRef.current, {
     pureRefBusy: pureRefBusyRef.current,
     videoImportBusy: Boolean(videoImportBusyRef.current),
     localImageJobs: localImageJobsRef.current.size,
@@ -1702,6 +1708,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   }, [project.id]);
   const seedvr2Submitting = useRef(new Set());
   const generateNode = useCallback(async (id) => {
+    if (nodesRef.current.find(node => node.id === id)?.type === 'pcg') return pcgRunRef.current.runNode(id);
     if (['videoSpeed', 'videoTimeRemap'].includes(nodesRef.current.find(node => node.id === id)?.type)) return videoRhythmRunnerRef.current.run(id);
     if (['videoChromaKey'].includes(nodesRef.current.find(node => node.id === id)?.type)) return videoChromaRunnerRef.current.run(id);
     if (['videoLocalRepair'].includes(nodesRef.current.find(node => node.id === id)?.type)) return videoRepairRunnerRef.current.run(id);
@@ -2000,6 +2007,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   }, [clientId, getReferences, getQwenMask, project.id, project.readOnly, updateNode, runImageProcess, server, persistProject, syncSeedvr2Job]);
 
   const cancelNode = useCallback(async (id) => {
+    if (nodesRef.current.find(node => node.id === id)?.type === 'pcg') return pcgRunRef.current.cancelNode(id);
     if (nodesRef.current.find(node => node.id === id)?.type === 'videoLocalRepair') return videoRepairRunnerRef.current.cancel(id);
     const node = nodesRef.current.find((item) => item.id === id);
     if (node?.type === 'native3d') return nativeRunRef.current?.cancel(id);
@@ -2129,6 +2137,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     const id = uid(type);
     let data;
     if (type === 'generator') data = { ...DEFAULT_GENERATOR, ...extra };
+    else if (type === 'pcg') data = { ...pcgNodeData(extra.descriptorId, extra.parameters, extra), ...(typeof extra.title === 'string' ? { title: extra.title } : {}) };
     else if (type === 'native3d') data = { title: '3D模型', operation: 'analyze', status: 'idle', nativeParameters: {}, ...extra };
     else if (type === 'spriteAtlas') data = { title: '3D 角色转多方向图集', status: 'idle', spriteInputPath: '', spriteOptions: { ...DEFAULT_SPRITE_OPTIONS }, ...extra };
     else if (type === 'artDirector') data = { title: '电子主美 · 图解分析', status: 'idle', brief: '', preserve: '', referencePurposes: {}, ...extra };
@@ -2467,7 +2476,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     const { source, target, multiple, existing, resolvedFrom } = plan;
     if (clickConnection.current) clickConnection.current.connected = true;
     if (existing) { setConnectionNotice('此素材已连接。'); return { edgeId: existing.id, ...plan.connection }; }
-    const edge = { ...plan.connection, id: `edge-${source.id}-${target.id}-${plan.connection.targetHandle}-${Date.now()}` };
+    const edge = { ...plan.connection, ...(plan.edgeData ? { data: plan.edgeData } : {}), id: `edge-${source.id}-${target.id}-${plan.connection.targetHandle}-${Date.now()}` };
     if (target.data.mode === 'qwenEdit' && edge.targetHandle === 'references') {
       const nextRefs = [...qwenCanvasReferences(target, nodesRef.current, edgesRef.current), source];
       updateNode(target.id, { prompt: bindQwenPrompt(target.data.prompt || '', nextRefs), qwenReferenceOrder: nextRefs.map((ref) => ref.id), error: null });
@@ -2607,8 +2616,9 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   const focusNode = (id) => {
     const node = nodesRef.current.find((item) => item.id === id);
     if (!node) return;
-    setCenter(node.position.x + 180, node.position.y + 100, { zoom: 1, duration: 400 });
+    const moved = setCenter(node.position.x + 180, node.position.y + 100, { zoom: 1, duration: 400 });
     setPinOpen(false);
+    return moved;
   };
   const locateContent = () => {
     const selected = nodesRef.current.filter((node) => node.selected);
@@ -2808,7 +2818,10 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     await persistPaintProject();
     return id;
   }, [addNode, persistPaintProject, saveCanvasAsset]);
-  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, nativeVideoReady: supportsNativeVideo(server), nativeVideoReason: nativeVideoUnavailableReason(server), nativeQwen: server.nativeQwen, nativeKrea: server.nativeKrea, nativeSeedvr2: server.nativeSeedvr2, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
+  const terrain = useTerrainCanvas({ project, projectRef, revisionRef, switchingRef, nodes, nodesRef, edges,
+    edgesRef, setNodes, setEdges, persistProject, updateNode, saveCanvasAsset, saveState, focusNode, disconnectEdge, connectionPlan });
+  pcgRunRef.current = terrain.pcg;
+  const context = useMemo(() => ({ ...terrain, ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, nativeVideoReady: supportsNativeVideo(server), nativeVideoReason: nativeVideoUnavailableReason(server), nativeQwen: server.nativeQwen, nativeKrea: server.nativeKrea, nativeSeedvr2: server.nativeSeedvr2, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [terrain, openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
   const inspectNode = useCallback((nodeId, stage) => new Promise((resolve, reject) => {
     const node = nodesRef.current.find((item) => item.id === nodeId);
     if (!node) { reject(new Error('找不到要查看的节点。')); return; }
@@ -2849,7 +2862,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
 
   useCanvasMcp({
     nodesRef, edgesRef, projectName, projectId: project.id, readOnly: project.readOnly, server,
-    actions: { paintCommand, native3dSyncTask: id=>native3d.syncTask(id), native3dRetryLOD: id=>native3d.retryLOD(id), native3dRepairLOD: (id,settings)=>native3d.repairLOD(id,settings), native3dCreateResolution: (id,percent)=>native3d.createResolution(id,percent), native3dNextStep: (id,action)=>native3d.nextStep(id,action), native3dRetryStage: id => native3d.rerunResult(id), native3dStage: request => native3d.createStage(request), native3dUVPreview: id => native3d.refreshUVPreview(id), native3dDiagnosticPreview:id=>native3d.refreshDiagnosticPreview(id), native3dPlanReview:id=>native3d.openPlan(id), native3dViewerClose:()=>{native3d.closeViewer();return {closed:true};}, native3dPlanConfirm:(id,hash)=>native3d.confirmPlan(id,hash),
+    actions: { ...terrain, paintCommand, native3dSyncTask: id=>native3d.syncTask(id), native3dRetryLOD: id=>native3d.retryLOD(id), native3dRepairLOD: (id,settings)=>native3d.repairLOD(id,settings), native3dCreateResolution: (id,percent)=>native3d.createResolution(id,percent), native3dNextStep: (id,action)=>native3d.nextStep(id,action), native3dRetryStage: id => native3d.rerunResult(id), native3dStage: request => native3d.createStage(request), native3dUVPreview: id => native3d.refreshUVPreview(id), native3dDiagnosticPreview:id=>native3d.refreshDiagnosticPreview(id), native3dPlanReview:id=>native3d.openPlan(id), native3dViewerClose:()=>{native3d.closeViewer();return {closed:true};}, native3dPlanConfirm:(id,hash)=>native3d.confirmPlan(id,hash),
       linkNativeDiagnostic: request => {
         if (project.readOnly || switchingRef.current) throw new Error('当前画布不可编辑。');
         const result=linkNativeDiagnostic(nodesRef.current,edgesRef.current,request);
@@ -2974,10 +2987,10 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       <main className={`neo-canvas-wrap canvas-view-${viewTier}${connecting ? ' canvas-connecting' : ''}`} style={{ '--canvas-handle-size': `${Math.min(72, Math.max(24, 24 / (zoom / 100)))}px` }} inert={projectBusy || libraryModalOpen || paintEditorId ? true : undefined}
         onDragOver={(e) => e.preventDefault()}
         onPointerDownCapture={(event) => { if (event.button === 0 && !event.target.closest('.add-node-menu,.node-context-menu')) { setAddMenu(null); setNodeMenu(null); } }}
-        onContextMenuCapture={openContextMenu}
+        onContextMenuCapture={event => { if (!event.target.closest('[data-pcg-viewport-panel]')) openContextMenu(event); }}
         onDropCapture={event => { if ([...(event.dataTransfer.files || [])].some(file => /\.pur$/i.test(file.name))) { event.stopPropagation(); dropCanvasFiles(event); } }}
         onDrop={dropCanvasFiles}
-        onDoubleClickCapture={openAddMenu}>
+        onDoubleClickCapture={event => { if (!event.target.closest('[data-pcg-viewport-panel]')) openAddMenu(event); }}>
         <ReactFlow
           nodes={imageView.nodes} edges={imageView.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} onlyRenderVisibleElements
           nodesDraggable={!project.readOnly} nodesConnectable={!project.readOnly} edgesFocusable={!project.readOnly}
@@ -3013,6 +3026,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           {gridVisible && <Background variant={BackgroundVariant.Dots} gap={22} size={1.15} color="#3a3a3e" />}
           {miniMapVisible && <MiniMap pannable zoomable nodeColor={(node) => node.type === 'generator' ? '#9999a5' : node.data?.kind === 'audio' ? '#9c83a8' : '#65656d'} maskColor="#111113dc" />}
         </ReactFlow>
+        {terrain.pcgPreviewPanel}
         {connectionNotice && <div className="canvas-connection-notice" role="status">{connectionNotice}</div>}
         {!nodes.length && !project.readOnly && <button className="empty-canvas" onClick={(e) => setAddMenu({ x: e.clientX, y: e.clientY, flow: screenToFlowPosition({ x: e.clientX, y: e.clientY }) })}><Plus size={28} /><strong>双击画布开始创作</strong><span>或点击右下角添加节点</span></button>}
         <div className="canvas-bottom-left">
@@ -3084,6 +3098,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           <a href="https://docs.comfy.org/tutorials/3d/pixal3d" target="_blank" rel="noreferrer">Pixal3D 节点与权重配置</a>
           {Object.entries(NATIVE3D_PRESETS).filter(([key]) => !['model_lod_legacy','model_image_to_3d_mv'].includes(key)).map(([key, [type, settings]]) => <button key={key} onClick={() => addNode(type, settings, addMenu.flow)}><i><Layers3 size={17} /></i><span>{settings.title}</span><Plus size={13} /></button>)}
           </>}
+          <TerrainNodeMenu addNode={addNode} position={addMenu.flow} />
           <div className="add-menu-title">游戏美术 / 精灵图</div>
           {!standalonePreview && <button onClick={() => addNode(...NODE_PRESETS.sprite_atlas, addMenu.flow)}><i><Grid2X2 size={17} /></i><span>3D 角色转多方向图集<small>Blender CPU · 颜色 + 相机空间法线 + JSON</small></span><Plus size={13} /></button>}
           <div className="add-menu-title">本地模型节点</div>

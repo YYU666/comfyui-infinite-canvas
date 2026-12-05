@@ -32,6 +32,7 @@ from workflow_extensions import ExtensionStore
 from comfy_proxy import is_comfy_path, is_websocket_request, proxy_http, proxy_websocket
 from thumbnail_cache import ThumbnailCache
 from project_api import ProjectAPI
+from pcg_api import PCGAPI
 from video_rhythm_api import VideoRhythmAPI
 from video_rhythm_jobs import VideoRhythmJobs
 from video_chroma_api import VideoChromaAPI
@@ -254,6 +255,11 @@ def shutdown_workbench(server, *, preserve_comfy=False):
             server.native3d_jobs.close()
         except Exception:
             LOGGER.exception("关闭本地 3D 任务失败。")
+    if server is not None and getattr(server, "pcg_api", None):
+        try:
+            server.pcg_api.close()
+        except Exception:
+            LOGGER.exception("关闭 PCG 地形任务失败。")
     if server is not None and hasattr(server, "pureref_sessions"):
         try:
             server.pureref_sessions.close()
@@ -671,6 +677,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if not self.guard_request():
             return
         path = urllib.parse.urlparse(self.path).path
+        if getattr(self.server, "pcg_api", None) and self.server.pcg_api.handle(self, "GET", path):
+            return
         if getattr(self.server, "video_rhythm_api", None) and self.server.video_rhythm_api.handle_get(self, path): return
         if getattr(self.server, "video_chroma_api", None) and self.server.video_chroma_api.handle_get(self, path): return
         if getattr(self.server, "video_repair_api", None) and self.server.video_repair_api.handle_get(self, path): return
@@ -811,6 +819,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if not self.guard_request(write=True):
             return
         path = urllib.parse.urlparse(self.path).path
+        if getattr(self.server, "pcg_api", None) and self.server.pcg_api.handle(self, "POST", path):
+            return
         if getattr(self.server, "video_rhythm_api", None) and self.server.video_rhythm_api.handle_post(self, path): return
         if getattr(self.server, "video_chroma_api", None) and self.server.video_chroma_api.handle_post(self, path): return
         if getattr(self.server, "video_repair_api", None) and self.server.video_repair_api.handle_post(self, path): return
@@ -1006,6 +1016,8 @@ def native3d_busy(server):
 
 
 def validate_update_ready(server):
+    if getattr(server, "pcg_api", None) and server.pcg_api.active_count():
+        raise UpdateError("PCG 地形任务仍在运行，完成后才能升级。", status=409, code="QUEUE_BUSY")
     if native3d_busy(server):
         raise UpdateError("Native3D queue has active jobs.", status=409, code="NATIVE3D_BUSY")
     if getattr(server, "video_plate_api", None) and server.video_plate_api.jobs.active_count():
@@ -1049,6 +1061,8 @@ def validate_update_ready(server):
 
 
 def validate_settings_change(server, candidate):
+    if getattr(server, "pcg_api", None) and server.pcg_api.active_count():
+        raise SettingsError("PCG 地形任务仍在运行，完成后才能切换项目根目录。", status=409, code="QUEUE_BUSY")
     if getattr(server, "video_plate_api", None) and server.video_plate_api.jobs.active_count():
         raise SettingsError("视频处理仍在导出，请完成或取消后重试。", status=409, code="QUEUE_BUSY")
     if getattr(server, "video_repair_api", None) and server.video_repair_api.jobs.active_count():
@@ -1082,6 +1096,8 @@ def apply_server_settings(server):
         replacement = ProjectStore(projects_root, previous.owner_id, defaults)
         server.project_store = replacement
         server.project_api.store = replacement
+        if getattr(server, 'pcg_api', None):
+            server.pcg_api.store = replacement
         if getattr(server, 'pureref_sessions', None):
             server.pureref_sessions.store = replacement
         if getattr(server, 'sprite_atlas_api', None):
@@ -1245,6 +1261,7 @@ def main(argv=None):
             logging.getLogger().setLevel(server.settings.data["logLevel"])
             server.project_store = ProjectStore(server.settings.data["projectsRoot"], defaults=server.settings.data["defaults"])
             server.project_api = ProjectAPI(server.project_store)
+            server.pcg_api = PCGAPI(server.project_store)
             server.thumbnail_cache = ThumbnailCache(runtime_dir() / "thumbnails", server.project_store, COMFY_URL)
             configure_generation(server, enabled)
             if not server.standalone_preview:

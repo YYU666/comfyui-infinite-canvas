@@ -1,3 +1,4 @@
+import { isPcgNode, planPcgConnection } from './pcg-registry.js';
 import { ART_PORTS } from './art-director.js';
 import {nativeOutputNode} from './native3d-output.js';
 import { nativeModelConnection } from './native3d.js';
@@ -62,6 +63,7 @@ export function planCanvasConnection(connection, nodes, edges, { readOnly = fals
   const target = nodes.find((node) => node.id === connection.target);
   if (!requestedSource || !target) return fail('连接的节点已不存在。');
   if (requestedSource.id === target.id) return fail('不能连接节点自身。');
+  if (isPcgNode(requestedSource) || isPcgNode(target)) return planPcgConnection(connection, nodes, edges);
   const resolved = requestedSource.type === 'videoWhitePlate' && target.type === 'generator' ? resolvePlateAsset(requestedSource, nodes) : resolveConnectionSource(requestedSource, connection.sourceHandle, nodes, edges);
   if (resolved.error) return resolved;
   const source = resolved.source;

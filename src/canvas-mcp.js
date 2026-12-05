@@ -1,3 +1,5 @@
+import { PCG_PRESETS, isPcgNode } from './pcg-registry.js';
+import { pcgAgentState, pcgTaskHandle } from './pcg-runtime.js';
 import { planNativeQwenModel, QWEN_NATIVE_REFERENCE_PROFILE } from './native-qwen.js';
 import { KREA_TURBO, planNativeKreaTurbo } from './native-krea-turbo.js';
 
@@ -38,6 +40,7 @@ import {validPlanPreviews} from './native3d-runtime.js';
 import {nativeOutputNode} from './native3d-output.js';
 
 export const NODE_PRESETS = {
+  ...PCG_PRESETS,
   ...NATIVE3D_PRESETS,
 
   moss_pose: ['generator', { ...MOSS_POSE_DEFAULTS, mode: 'mossPose', title: 'MOSS 姿势控制' }],
@@ -299,10 +302,12 @@ function mediaLocation(data = {}) {
 }
 
 export function nodeSummary(node, includeContent = true, graph = {}) {
+  const terrain = isPcgNode(node) ? { descriptorId: node.data.descriptorId, parameters: node.data.parameters } : {};
   if (!node) return null;
   if (node.type === 'native3d') return native3dNodeSummary(node);
   const media = mediaLocation(node.data);
   return {
+    ...terrain,
     id: node.id,
     type: node.type,
     title: node.data.title || '',
@@ -454,6 +459,10 @@ function nativeVideoResultEdge(latest, source) {
 
 export async function generateNodeForMcp(latest, { nodeId, wait = false, timeoutMs = 300000 }, waitImpl = waitFor) {
   const initial = mcpNode(latest, nodeId);
+  if (isPcgNode(initial)) {
+    const result = await latest.current.actions.pcg.runNode(nodeId, { wait, timeoutMs });
+    return { node: nodeSummary(initial), jobId: result.task.jobId, task: pcgAgentState(result).task };
+  }
   if (['uploading', 'queued', 'running', 'finishing'].includes(initial.data.status)) throw new Error('节点已经在生成，请使用 canvas_wait_for_node 等待，避免重复提交。');
   if (initial.type === 'spriteAtlas') {
     const result = await latest.current.actions.generateNode(nodeId);
@@ -530,6 +539,13 @@ export async function generateNodeForMcp(latest, { nodeId, wait = false, timeout
 
 export async function waitForNodeForMcp(latest, { nodeId, jobId, timeoutMs = 300000 }, waitImpl = waitFor) {
   const initial = mcpNode(latest, nodeId);
+  if (isPcgNode(initial)) {
+    const task = latest.current.actions.getPcgState(nodeId).task;
+    if (!task || (jobId && jobId !== task.jobId)) throw new Error('当前节点没有匹配的地形任务。');
+    const result = await latest.current.actions.pcg.invoke('wait', { ...pcgTaskHandle(task), timeoutMs: Math.min(20000, timeoutMs) });
+    return { pending: ['queued', 'running'].includes(result.task.status), jobId: task.jobId,
+      node: nodeSummary(initial), task: pcgAgentState(result).task };
+  }
   if (isVideoEdit(initial) || isVideoRhythm(initial) || isVideoChroma(initial) || isVideoRepair(initial) || isVideoPlate(initial)) {
     const jobKey = isVideoEdit(initial) ? 'videoEditJobId' : isVideoRhythm(initial) ? 'rhythmJobId' : isVideoChroma(initial) ? 'chromaJobId' : isVideoRepair(initial) ? 'repairJobId' : 'plateJobId';
     try {
@@ -1029,6 +1045,12 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         }, ['nodeId']),
         execute: respond(async ({ nodeId, title, prompt, text, settings = {} }) => {
           const current = getNode(nodeId);
+          if (isPcgNode(current)) {
+            if (prompt !== undefined || text !== undefined || Object.keys(settings).some(key => key !== 'parameters')) {
+              throw new Error('地形节点支持标题与 settings.parameters。');
+            }
+            return latest.current.actions.updateTerrainNode(nodeId, settings.parameters, title);
+          }
           if (current.data.noteRole === 'videoDownload') {
             if (latest.current.actions.isVideoDownloadBusy?.() && ['queued', 'downloading'].includes(current.data.downloadStatus)) throw new Error('节点正在下载，请完成后再修改。');
           } else if (['uploading', 'queued', 'running', 'finishing'].includes(current.data.status)) throw new Error('节点正在生成，请先完成或取消后再修改。');
@@ -1141,14 +1163,16 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         inputSchema: schema({
           sourceId: nodeIdProperty,
           targetId: nodeIdProperty,
+          sourceHandle: { type: 'string', description: '地形节点须指定具体输出端口。' },
           targetHandle: { type: 'string', description: '目标端口。自定义工作流必须指定定义中的输入 id；内置节点通常留空自动判断。' },
         }, ['sourceId', 'targetId']),
-        execute: respond(async ({ sourceId, targetId, targetHandle }) => {
+        execute: respond(async ({ sourceId, targetId, sourceHandle: requestedPort, targetHandle }) => {
           const source = getNode(sourceId);
           const target = getNode(targetId);
+          const terrain = isPcgNode(source) || isPcgNode(target);
           const edges = latest.current.edgesRef.current;
-          const handle = target.data.mode === 'qwenEdit' && source.type !== 'prompt' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle) ? 'references' : targetHandle || (isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges));
-          const sourceHandle = (source.type === 'native3d' || (source.type === 'media' && source.data.kind === 'model')) ? (isNativePlanSource(source) ? 'plan' : 'model') : source.type === 'prompt' ? 'prompt' : source.data.mediaRole === 'mask' ? 'mask' : 'ref';
+          const handle = terrain ? targetHandle : target.data.mode === 'qwenEdit' && source.type !== 'prompt' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle) ? 'references' : targetHandle || (isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges));
+          const sourceHandle = terrain ? requestedPort : (source.type === 'native3d' || (source.type === 'media' && source.data.kind === 'model')) ? (isNativePlanSource(source) ? 'plan' : 'model') : source.type === 'prompt' ? 'prompt' : source.data.mediaRole === 'mask' ? 'mask' : 'ref';
           const connected = latest.current.actions.onConnect({ source: sourceId, target: targetId, sourceHandle, targetHandle: handle });
           if (connected?.error) throw new Error(connected.error);
           const edge = await waitFor(() => {

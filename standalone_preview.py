@@ -16,13 +16,17 @@ def allow_api(method, path, query):
     """Keep the public preview on local projects, the page bridge, and its queue."""
     exact = {
         "GET": {"/api/health", "/api/settings", "/api/projects", "/api/queue",
-                "/api/native3d/capabilities", "/api/native3d/jobs"},
-        "POST": {"/api/ui-ready", "/api/shutdown", "/api/projects", "/api/queue"},
+                "/api/native3d/capabilities", "/api/native3d/jobs", "/api/pcg/tasks", "/api/pcg/registry"},
+        "POST": {"/api/ui-ready", "/api/shutdown", "/api/projects", "/api/queue",
+                 *("/api/pcg/" + action for action in ("preflight", "run", "wait", "read", "verify",
+                    "cancel", "cancel-obsolete", "export", "scene-save", "scene-open", "model-update"))},
     }
     if path in exact.get(method, ()):
         return True
     if method == "GET" and re.fullmatch(
             r"/api/native3d/jobs/job_[a-f0-9]{32}(?:/files/(?:model|proxy)\.glb)?", path):
+        return True
+    if method == "GET" and path.startswith(("/api/pcg/tasks/", "/api/pcg/artifacts/", "/api/pcg/scene-model/")):
         return True
     if path == "/api/thumbnails":
         return method == "GET" and bool(query.get("project"))

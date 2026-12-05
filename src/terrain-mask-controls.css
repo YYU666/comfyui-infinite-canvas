@@ -1,0 +1,30 @@
+.terrain-mask-controls {
+  box-sizing: border-box;
+  width: 360px;
+  margin-top: 4px;
+  padding: 8px 11px;
+  border: 1px solid #76879d45;
+  border-radius: 8px;
+  background: var(--panel, #171a20);
+  color: #dae5ee;
+  font-size: 12px;
+}
+.terrain-mask-controls summary { cursor: pointer; }
+.terrain-mask-controls summary:focus-visible { outline: 2px solid #64b9ca; outline-offset: 2px; }
+.terrain-mask-content { display: grid; gap: 6px; margin-top: 6px; }
+.terrain-mask-content p, .terrain-mask-content figure { margin: 0; }
+.terrain-mask-content figcaption, .terrain-mask-content small { color: #b4c4d0; }
+.terrain-mask-content figure img { display: block; width: 100%; max-height: 110px; object-fit: contain; background: #10151a; }
+.terrain-mask-guide { position: relative; height: 80px; background: #0e1115; overflow: hidden; }
+.terrain-mask-guide span { position: absolute; box-sizing: border-box; }
+.terrain-mask-guide-feather { border: 1px dashed #a3b6c6; background: #565d62; }
+.terrain-mask-guide-region { background: #f1f4f7; }
+.terrain-mask-legend, .terrain-mask-buttons { display: flex; flex-wrap: wrap; gap: 6px 10px; }
+.terrain-mask-legend span { display: inline-flex; gap: 5px; align-items: center; }
+.terrain-mask-legend i { width: 10px; height: 10px; border: 1px solid #9eacb8; }
+.terrain-mask-black { background: #050505; }
+.terrain-mask-gray { background: #808080; }
+.terrain-mask-white { background: #fff; }
+
+.terrain-mask-draw { cursor: crosshair; touch-action: none; margin-top: 6px; }
+.terrain-mask-draw .terrain-mask-guide { pointer-events: none; aspect-ratio: 2 / 1; }

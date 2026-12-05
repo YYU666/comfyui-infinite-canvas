@@ -1,0 +1,323 @@
+{
+  "descriptorVersion": 1,
+  "namespace": "refmuse.pcg",
+  "pluginVersion": "1.0.0",
+  "nodes": [
+    {
+      "id": "refmuse.pcg.heightmap_source",
+      "descriptorVersion": 1,
+      "pluginVersion": "1.0.0",
+      "operationVersion": 1,
+      "label": "16 位高度图",
+      "category": "task",
+      "description": "内置山脊/盆地各 65×65，或读取每轴至多 505 像素的项目内线性 16 位灰度 PNG。保留完整栅格，列映射 +X，行映射 +Z。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "type": "string",
+            "enum": [
+              "ridge",
+              "basin",
+              "png"
+            ],
+            "default": "ridge"
+          },
+          "assetPath": {
+            "type": "string",
+            "default": "",
+            "maxLength": 75
+          }
+        },
+        "required": []
+      },
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "raster",
+          "type": "HeightRaster",
+          "required": true
+        }
+      ],
+      "budget": {
+        "timeoutMs": 30000,
+        "maxInputBytes": 262144,
+        "maxOutputBytes": 1048576,
+        "maxItems": 255025
+      },
+      "permissions": [],
+      "readiness": {
+        "state": "ready",
+        "code": null
+      },
+      "examples": [
+        {
+          "parameters": {}
+        }
+      ],
+      "errors": [
+        "INPUT_UNAVAILABLE",
+        "HEIGHTMAP_FORMAT",
+        "HEIGHTMAP_NOT_LINEAR",
+        "HEIGHTMAP_SIZE",
+        "ASSET_HASH_MISMATCH",
+        "INVALID_CONTRACT",
+        "REVISION_CONFLICT",
+        "BUDGET_EXCEEDED"
+      ]
+    },
+    {
+      "id": "refmuse.pcg.heightmap_region_mask",
+      "descriptorVersion": 1,
+      "pluginVersion": "1.0.0",
+      "operationVersion": 1,
+      "label": "地形区域遮罩",
+      "category": "task",
+      "description": "复用连接栅格的尺寸。按归一化 X/Z 矩形生成白区，向外按距离线性羽化至黑色。连接到高度混合的 mask。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "minX": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.3
+          },
+          "maxX": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.7
+          },
+          "minZ": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.3
+          },
+          "maxZ": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.7
+          },
+          "feather": {
+            "type": "number",
+            "minimum": 0.001,
+            "maximum": 1,
+            "default": 0.15
+          }
+        },
+        "required": []
+      },
+      "inputs": [
+        {
+          "name": "reference",
+          "type": "HeightRaster",
+          "required": true
+        }
+      ],
+      "outputs": [
+        {
+          "name": "raster",
+          "type": "HeightRaster",
+          "required": true
+        }
+      ],
+      "budget": {
+        "timeoutMs": 30000,
+        "maxInputBytes": 2097152,
+        "maxOutputBytes": 2097152,
+        "maxItems": 255025
+      },
+      "permissions": [],
+      "readiness": {
+        "state": "ready",
+        "code": null
+      },
+      "examples": [
+        {
+          "parameters": {}
+        }
+      ],
+      "errors": [
+        "HEIGHTMAP_MASK_BOUNDS",
+        "INVALID_CONTRACT",
+        "REVISION_CONFLICT",
+        "BUDGET_EXCEEDED"
+      ]
+    },
+    {
+      "id": "refmuse.pcg.heightmap_blend",
+      "descriptorVersion": 1,
+      "pluginVersion": "1.0.0",
+      "operationVersion": 1,
+      "label": "高度混合",
+      "category": "task",
+      "description": "在线性高度上混合等宽等高输入。可选 mask，以等尺寸线性灰度乘全局比例；黑色保留 A，白色沿用原比例。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mix": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.5
+          }
+        },
+        "required": []
+      },
+      "inputs": [
+        {
+          "name": "a",
+          "type": "HeightRaster",
+          "required": true
+        },
+        {
+          "name": "b",
+          "type": "HeightRaster",
+          "required": true
+        },
+        {
+          "name": "mask",
+          "type": "HeightRaster",
+          "required": false
+        }
+      ],
+      "outputs": [
+        {
+          "name": "raster",
+          "type": "HeightRaster",
+          "required": true
+        }
+      ],
+      "budget": {
+        "timeoutMs": 30000,
+        "maxInputBytes": 5242880,
+        "maxOutputBytes": 2097152,
+        "maxItems": 255025
+      },
+      "permissions": [],
+      "readiness": {
+        "state": "ready",
+        "code": null
+      },
+      "examples": [
+        {
+          "parameters": {}
+        }
+      ],
+      "errors": [
+        "HEIGHTMAP_GRID_MISMATCH",
+        "HEIGHTMAP_MASK_MISMATCH",
+        "INVALID_CONTRACT",
+        "REVISION_CONFLICT",
+        "BUDGET_EXCEEDED"
+      ]
+    },
+    {
+      "id": "refmuse.pcg.heightmap_mesh",
+      "descriptorVersion": 1,
+      "pluginVersion": "1.0.0",
+      "operationVersion": 1,
+      "label": "高度图地形",
+      "category": "task",
+      "description": "以 +Y 为高程轴生成每轴最多 129 格点的 GLB 预览，并导出完整高程格。可在米制映射前反转高低。2×2 和 4×4 模式保留瓦片共边。",
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "layout": {
+            "type": "string",
+            "enum": [
+              "single",
+              "2x2",
+              "4x4"
+            ],
+            "default": "single"
+          },
+          "invertHeight": {
+            "type": "boolean",
+            "default": false
+          },
+          "spanX": {
+            "type": "number",
+            "minimum": 0.25,
+            "maximum": 2000,
+            "default": 64
+          },
+          "spanZ": {
+            "type": "number",
+            "minimum": 0.25,
+            "maximum": 2000,
+            "default": 64
+          },
+          "heightMin": {
+            "type": "number",
+            "minimum": -2000,
+            "maximum": 2000,
+            "default": 0
+          },
+          "heightMax": {
+            "type": "number",
+            "minimum": -2000,
+            "maximum": 2000,
+            "default": 20
+          }
+        },
+        "required": []
+      },
+      "inputs": [
+        {
+          "name": "raster",
+          "type": "HeightRaster",
+          "required": true
+        }
+      ],
+      "outputs": [
+        {
+          "name": "geometry",
+          "type": "Geometry",
+          "required": true
+        },
+        {
+          "name": "previewInfo",
+          "type": "HeightPreviewInfo",
+          "required": true
+        },
+        {
+          "name": "raster",
+          "type": "HeightRaster",
+          "required": true
+        }
+      ],
+      "budget": {
+        "timeoutMs": 30000,
+        "maxInputBytes": 2097152,
+        "maxOutputBytes": 16777216,
+        "maxItems": 32768
+      },
+      "permissions": [],
+      "readiness": {
+        "state": "ready",
+        "code": null
+      },
+      "examples": [
+        {
+          "parameters": {}
+        }
+      ],
+      "errors": [
+        "HEIGHTMAP_SIZE",
+        "HEIGHTMAP_TILES",
+        "EXPORT_PRECISION_LOSS",
+        "INVALID_CONTRACT",
+        "REVISION_CONFLICT",
+        "BUDGET_EXCEEDED"
+      ]
+    }
+  ]
+}
