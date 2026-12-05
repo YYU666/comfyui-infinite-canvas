@@ -1,4 +1,4 @@
-import { normalizeFillSettings } from './paint-document.js';
+import { normalizeFillSettings, normalizePaintMask } from './paint-document.js';
 import { normalizeLayerGroups } from './paint-layer-groups.js';
 
 // Both editor entry points exchange editable layers. Only the desktop acknowledges disk writes.
@@ -22,12 +22,15 @@ const wireGroups = groups => groups.map(group => ({
 }));
 
 export function wirePaintDocument(doc, buffers, encode) {
-  const { title, paper, outputMode, baseOverlay, maskOverlayColor, swatches, activeLayerId, fillSettings, layerGroups } = doc;
+  const { title, paper, outputMode, baseOverlay, maskOverlayColor, swatches, activeLayerId, fillSettings, layerGroups, localMask } = doc;
   // encode takes its pixel copy synchronously before returning a promise.
   const layers = doc.layers.map(async ({ id, name, visible, opacity, blendMode, alphaLock, clippingMask }) =>
     ({ id, name, visible, opacity, blendMode, alphaLock, clippingMask, pngBase64: await encode(buffers.get(id)) }));
   return Promise.all(layers).then(layers => ({ title, paper, outputMode, baseOverlay, maskOverlayColor, swatches, activeLayerId, fillSettings, layers,
-    ...(layerGroups === undefined ? {} : { layerGroups: wireGroups(layerGroups) }) }));
+    ...(layerGroups === undefined ? {} : { layerGroups: wireGroups(layerGroups) }),
+    ...(localMask === undefined ? {} : { localMask: localMask ? {
+      layerId: localMask.layerId, inverted: localMask.inverted, feather: localMask.feather,
+    } : null }) }));
 }
 
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -79,6 +82,10 @@ export async function mergePaintDocuments(base, local, remote, combinePixels) {
   }
   const fillSettings = mergeFillSettings(base, local, remote);
   const merged = { ...result, layers: order.map(id => layers.find(layer => layer.id === id)) };
+  if ('localMask' in local || 'localMask' in remote) {
+    const mask = normalizePaintMask(equal(local.localMask, base.localMask) ? remote.localMask : local.localMask, merged.layers);
+    merged.localMask = mask ? { layerId: mask.layerId, inverted: mask.inverted, feather: mask.feather } : null;
+  }
   if (fillSettings) merged.fillSettings = normalizeFillSettings(fillSettings, merged.layers);
   else delete merged.fillSettings;
   const before = normalizeLayerGroups(base.layerGroups, base.layers);

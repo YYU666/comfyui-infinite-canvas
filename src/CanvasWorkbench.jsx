@@ -454,8 +454,9 @@ function BuiltinGeneratorNode({ id, data, selected }) {
     {nativeQwenReason && !data.error && <div className="generator-error" role="status">{nativeQwenReason}</div>}
     <ModelLicenseNotice data={data} />
     {mode === 'qwenEdit' && !h3Image && <div className="qwen-mask-row nodrag">
-      <span title="白色区域修改，黑色区域保留；遮罩不占参考图编号">局部遮罩：{mask ? (mask.data.url ? '已连接' : '待绘制') : '未连接'}</span>
-      {mask && <label className="qwen-mask-crop" title="裁切遮罩附近区域并放大重绘，最后回贴原图；图1在采样时对应局部画面"><input type="checkbox" aria-label="局部放大重绘" checked={Boolean(data.qwenMaskCrop)} disabled={readOnly || running} onChange={(event) => updateNode(id, { qwenMaskCrop: event.target.checked })} />局部放大重绘</label>}
+      <span title={nativeQwen && isNativeQwenNode(data) ? '原生 Qwen 整图采样后按遮罩回贴。白色使用生成结果，黑色保留图1。' : '白色区域修改，黑色区域保留；遮罩不占参考图编号'}>局部遮罩：{mask ? (mask.data.url ? '已连接' : '待绘制') : '未连接'}</span>
+      {mask?.data.url && <img className="paint-mask-preview" data-testid="paint-qwen-mask-preview" src={mask.data.url} alt="局部遮罩预览" />}
+      {mask && !(nativeQwen && isNativeQwenNode(data)) && <label className="qwen-mask-crop" title="裁切遮罩附近区域并放大重绘，最后回贴原图；图1在采样时对应局部画面"><input type="checkbox" aria-label="局部放大重绘" checked={Boolean(data.qwenMaskCrop)} disabled={readOnly || running} onChange={(event) => updateNode(id, { qwenMaskCrop: event.target.checked })} />局部放大重绘</label>}
       <button disabled={isFlux3 || readOnly || running || !refs[0]?.data.url} title={isFlux3 ? '局部遮罩请使用 Qwen 模型' : undefined} onClick={() => addQwenMask(id)}>{mask ? '定位遮罩' : '+ 添加遮罩'}</button>
     </div>}
     {data.error && <div className="generator-error">{data.error}</div>}
@@ -1067,7 +1068,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     const node = nodesRef.current.find((item) => item.id === id);
     const mode = node?.data.mode || 'reference';
     const projectId = projectRef.current.id;
-    if (mode === 'qwenEdit') return qwenCanvasReferences(node, nodesRef.current, edgesRef.current);
+    if (mode === 'qwenEdit') return qwenCanvasReferences(node, nodesRef.current, edgesRef.current, projectId);
     return edgesRef.current.filter((edge) => edge.target === id).map((edge) => {
       const source = nodesRef.current.find((item) => item.id === edge.source);
       if (source?.type === 'paint') return { ...source, data: paintReferenceData(source, edge.targetHandle, projectId) };
@@ -1076,7 +1077,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   }, []);
 
   const getMaskGuide = useCallback((id) => canvasMaskGuide(id, nodesRef.current, edgesRef.current), []);
-  const getQwenMask = useCallback((id) => qwenCanvasMask(id, nodesRef.current, edgesRef.current), []);
+  const getQwenMask = useCallback((id) => qwenCanvasMask(id, nodesRef.current, edgesRef.current, projectRef.current.id), []);
 
   const getMentionItems = useCallback((id) => {
     const target = nodesRef.current.find((node) => node.id === id);
@@ -1645,7 +1646,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       try {
         if (!server.nativeQwen) throw new Error('当前生成执行器未连接，请检查本机状态。');
         const prepared = prepareNativeQwen({
-          data: previous, refs, mask: getQwenMask(id), projectId: project.id,
+          data: previous, refs, mask: validateCanvasMask(node, nodesRef.current, edgesRef.current, project.id), projectId: project.id,
           requestId: crypto.randomUUID().replaceAll('-', ''),
         });
         if (!server.nativeQwen.ready) throw new Error('独立 Qwen 缺少配置或文件大小不符：' + server.nativeQwen.missing.join('、'));
@@ -2506,8 +2507,18 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
         const savedFlat = await saveCanvasAsset(flat, (result) => ({ ok: true, assetPath: result.asset.path, url: assetUrl(projectRef.current.id, result.asset.path) }), null);
         if (!savedFlat?.ok) throw new Error(savedFlat?.error?.message || '绘画输出保存失败。');
         if (ticket.superseded()) throw paintSaveSuperseded();
+        let localMask = null;
+        if (payload.data.localMask) {
+          const savedMask = payload.maskBlob === payload.flattened ? savedFlat :
+            await saveCanvasAsset(new File([payload.maskBlob], 'paint-mask.png', { type: 'image/png' }),
+              result => ({ ok: true, assetPath: result.asset.path }), null);
+          if (!savedMask?.ok) throw new Error(savedMask?.error?.message || '局部遮罩保存失败。');
+          if (ticket.superseded()) throw paintSaveSuperseded();
+          localMask = { ...payload.data.localMask, assetPath: savedMask.assetPath };
+        }
         const data = {
           ...payload.data,
+          localMask,
           layers: payload.data.layers.map((layer) => ({ ...layer, assetPath: layerAssets[layer.id]?.assetPath || '', url: layerAssets[layer.id]?.url || '' })),
           assetPath: savedFlat.assetPath,
           url: paintFlatAssetUrl(projectRef.current.id, savedFlat.assetPath) || '',

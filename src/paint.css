@@ -436,3 +436,19 @@
   .paint-studio-slider [data-testid="paint-quick-size-value"]::after { content: "px"; }
   .paint-studio-slider [data-testid="paint-quick-opacity-value"]::after { content: "%"; }
 }
+
+.paint-local-mask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-block: 8px;
+}
+.paint-local-mask input { inline-size: 4.5em; }
+.paint-node .paint-mask-port { top: 140px; right: 12px; left: auto; }
+
+.paint-mask-preview {
+  inline-size: 42px;
+  block-size: 28px;
+  object-fit: contain;
+}

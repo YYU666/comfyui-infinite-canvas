@@ -78,10 +78,18 @@ def _read(graph):
     op("decode", "VAEDecode", samples=["sample", 0], vae=["vae", 0])
     native = graph["save"]["inputs"].get("filename_prefix") == NATIVE_PREFIX
     op("save", "SaveImage", images=["decode", 0], filename_prefix=NATIVE_PREFIX if native else STANDARD_PREFIX)
+    mask_asset = None
+    if "paintMask" in graph:
+        mask_asset = graph["paintMask"]["asset"]
+        if not isinstance(mask_asset, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.png", mask_asset):
+            raise ValueError("局部遮罩必须是项目中的 PNG。")
+        expected["paintMask"] = {"asset": mask_asset}
     if json.dumps(expected, sort_keys=True) != json.dumps(graph, sort_keys=True):
         raise ValueError("独立 Qwen 尚不支持该连线、遮罩、裁切或缓存配置。")
     return dict(qwenVariant="standard", prompt=prompt, referenceAssets=pictures, resolution=resolution,
-                seed=seed, steps=steps, loraStrength=strength, **({"qwenNativeProfile": NATIVE_PROFILE} if native else {}))
+                seed=seed, steps=steps, loraStrength=strength,
+                **({"qwenNativeProfile": NATIVE_PROFILE} if native else {}),
+                **({"maskAsset": mask_asset} if mask_asset else {}))
 
 
 def reference_size(width, height, resolution):

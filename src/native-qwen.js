@@ -22,7 +22,9 @@ export function prepareNativeQwen({ data, refs, mask, projectId, requestId, rand
   if (data.shotId) throw new Error('统一模式暂不支持镜头 Take 归档。');
   if (data.qwenRefResolution != null && (!Number.isInteger(Number(data.qwenRefResolution)) || Number(data.qwenRefResolution) < 0 || Number(data.qwenRefResolution) > 4096)) throw new Error('Qwen 参考精度无效。');
   if (data.qwenCacheDevice === 'cpu') throw new Error('独立 Qwen 2.1 不兼容旧 CPU 参考缓存。原设置和成品已保留。');
-  if (mask || data.qwenMaskCrop || data.qwenSourceCrop) throw new Error('独立 Qwen 2.1 尚不支持遮罩和裁切。原设置已保留。');
+  if (data.qwenMaskCrop || data.qwenSourceCrop) throw new Error('独立 Qwen 2.1 暂不支持局部放大裁切。');
+  const maskAsset = mask?.data?.assetPath;
+  if (mask && !/^assets\/[a-f0-9]{64}\.png$/.test(maskAsset || '')) throw new Error('请先将局部遮罩保存为项目 PNG。');
   if (Number(data.qwenSteps ?? 40) !== 40) throw new Error('独立 Qwen 2.1 标准版仅支持 40 步。');
   if (data.imageLora === 'qwen21Realism' && !Number.isFinite(Number(data.loraStrength ?? .6))) throw new Error('Qwen LoRA 强度无效。');
   if (data.imageLora && !['none', 'qwen21Realism'].includes(data.imageLora)) throw new Error('该 LoRA 不适用于独立 Qwen 2.1。');
@@ -44,9 +46,11 @@ export function prepareNativeQwen({ data, refs, mask, projectId, requestId, rand
   const ordered = references.map((_, index) => workflow[inputs['images.image_' + (index + 1)][0]].inputs.image);
   const marker = { id: pending?.id ?? requestId, seed, prompt: inputs.prompt, resolution: inputs.resolution,
     references: ordered, loraStrength: workflow.realism?.inputs.strength_model ?? null,
-    ...(data.qwenNativeProfile === QWEN_NATIVE_REFERENCE_PROFILE ? { qwenNativeProfile: data.qwenNativeProfile } : {}) };
+    ...(data.qwenNativeProfile === QWEN_NATIVE_REFERENCE_PROFILE ? { qwenNativeProfile: data.qwenNativeProfile } : {}),
+    ...(maskAsset ? { maskAsset } : {}) };
+  if (maskAsset) workflow.paintMask = { asset: maskAsset };
   if (pending && (pending.seed !== seed || pending.prompt !== marker.prompt || pending.resolution !== marker.resolution || pending.loraStrength !== marker.loraStrength ||
-      pending.qwenNativeProfile !== marker.qwenNativeProfile ||
+      pending.qwenNativeProfile !== marker.qwenNativeProfile || pending.maskAsset !== maskAsset ||
       ordered.length !== pending.references.length || ordered.some((name, index) => name !== pending.references[index]))) {
     throw new Error('原提交尚待确认。请在后台队列核对原作业后再修改配方。');
   }

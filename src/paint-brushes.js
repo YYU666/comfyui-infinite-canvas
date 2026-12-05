@@ -185,7 +185,7 @@ export const BUILTIN_BRUSHES = [
 ];
 
 export function builtinBrushes() {
-  return BUILTIN_BRUSHES.map((brush) => ({ ...brush, params: { ...brush.params }, stamp: brush.stamp || null }));
+  return BUILTIN_BRUSHES.map((brush) => ({ ...brush, params: { ...brush.params }, stamp: brush.stamp ? { ...brush.stamp, alpha: brush.stamp.alpha.slice() } : null }));
 }
 
 export function brushState(entry) {

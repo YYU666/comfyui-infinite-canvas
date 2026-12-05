@@ -1,3 +1,5 @@
+import { paintReferenceData } from './paint-document.js';
+
 export const QWEN_REFERENCE_LIMIT = 10;
 const TOKEN = /\[\[qref:([^\]]+)\]\]/g;
 const NUMBER = /<(?:image|Picture\s+)([1-9]\d*)>|\b(?:Image|Picture)\s*([1-9]\d*)\b|图\s*([1-9]\d*)/gi;
@@ -17,11 +19,11 @@ export function orderQwenReferences(refs, order = []) {
     return (ai < 0 ? Infinity : ai) - (bi < 0 ? Infinity : bi);
   });
 }
-export function qwenCanvasReferences(node, nodes, edges) {
+export function qwenCanvasReferences(node, nodes, edges, projectId) {
   const refs = edges.filter((edge) => edge.target === node.id && ['guide', 'identity', 'references'].includes(edge.targetHandle))
     .map((edge) => {
       const source = nodes.find((item) => item.id === edge.source);
-      if (source?.type === 'paint') return { ...source, data: { kind: 'image', title: source.data.title || '绘画节点', url: source.data.url || '', assetPath: source.data.assetPath || '', slot: edge.targetHandle, paintSignature: source.data.paintSignature || '' } };
+      if (source?.type === 'paint') return { ...source, data: paintReferenceData(source, edge.targetHandle, projectId) };
       return source?.type === 'media' && source.data.kind === 'image' ? { ...source, data: { ...source.data, slot: edge.targetHandle } } : null;
     }).filter(Boolean);
   return orderQwenReferences(refs, node.data.qwenReferenceOrder);

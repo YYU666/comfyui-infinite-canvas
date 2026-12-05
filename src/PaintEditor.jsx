@@ -14,7 +14,7 @@ import {
   PaintBuffer, applyStroke, eraseStroke, fillPaintRegion, previewRect, scaleStamp,
   rectSelection, ellipseSelection, lassoSelection, magicWandSelection, combineSelection, invertSelection,
   fillColor, clearSelection, copySelection, moveSelectionPixels, translateBuffer,
-  captureRect, restoreRect, resizeBuffers, createBuffers, exportPaint, toMask,
+  captureRect, restoreRect, resizeBuffers, createBuffers, toMask,
   stampVisible, tintBuffer, hsvToRgb, rgbToHsv, colorToHex, parseColor, constrainPoint, rasterShape, previewComposite,
   transformBuffer, renderTransformedPixels, sampleColor, featherSelection, growSelection, createStrokeSession, strokeTo, finishStroke,
   selectionContains, opaqueBounds, clearBuffer, countInk, offsetSelection,
@@ -39,6 +39,8 @@ import { usePaintMaskHandoff } from './paint-mask-handoff.js';
 import { pickVisiblePaintLayers } from './paint-layer-pick.js';
 import PaintLayerPickOverlay from './paint-layer-pick-overlay.jsx';
 import { usePaintLayerPick } from './paint-layer-pick-selection.js';
+import { paintPng } from './paint-png.js';
+import { encodePaintForSave } from './paint-save-worker.js';
 import { paintSelectionMaskBuffer } from './paint-qwen-export.js';
 import { classifyPointerDown, coalescedPointerEvents, hoverShouldFinish, inputSourceLabel, isForeignPointer, isPalmTouch } from './paint-pointer.js';
 import { parseAbr } from './paint-abr-parser.js';
@@ -49,7 +51,7 @@ import {
 } from './paint-save.js';
 
 const GROUP_BLEND_LABELS = { passthrough: '穿透', ...LAYER_BLEND_MODE_LABELS };
-const GROUP_BLEND_SHORT = { passthrough: '通', normal: 'N', multiply: 'M', screen: 'S', add: '+', overlay: 'O', 'soft-light': 'L' };
+const GROUP_BLEND_SHORT = { passthrough: '通', normal: 'N', multiply: 'M', screen: 'S', add: '+', overlay: 'O', 'soft-light': 'L', darken: '暗', lighten: '亮', difference: '差', 'hard-light': '强' };
 
 const TOOLS = [
   ['brush', '画笔', 'B', Brush], ['eraser', '橡皮', 'E', Eraser], ['picker', '吸管', 'I', Pipette], ['smudge', '涂抹', 'S', Blend],
@@ -58,26 +60,38 @@ const TOOLS = [
 ];
 const OVERFLOW_TOOLS = new Set(['picker', 'bucket', 'geometry']);
 
-function loadImage(url) {
+function loadImage(url, signal) {
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const image = new window.Image();
+    const cleanup = () => {
+      image.onload = image.onerror = null;
+      signal?.removeEventListener('abort', abort);
+    };
+    const abort = () => {
+      cleanup();
+      image.removeAttribute('src');
+      reject(signal.reason);
+    };
     image.crossOrigin = 'anonymous';
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('图片读取失败'));
+    image.onload = () => { cleanup(); resolve(image); };
+    image.onerror = () => { cleanup(); reject(new Error('图片读取失败')); };
+    signal?.addEventListener('abort', abort, { once: true });
     image.src = url;
   });
 }
 
-async function imageToBuffer(url) {
-  const image = await loadImage(url);
+async function imageToBuffer(url, signal) {
+  const image = await loadImage(url, signal);
+  signal?.throwIfAborted();
   const canvas = document.createElement('canvas');
   canvas.width = image.naturalWidth;
   canvas.height = image.naturalHeight;
   const context = canvas.getContext('2d', { willReadFrequently: true });
   context.drawImage(image, 0, 0);
   const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
-  const buffer = new PaintBuffer(canvas.width, canvas.height);
-  buffer.data.set(pixels.data);
+  const buffer = Object.assign(Object.create(PaintBuffer.prototype), { width: pixels.width, height: pixels.height, data: pixels.data });
+  canvas.width = canvas.height = 0;
   return buffer;
 }
 
@@ -90,11 +104,7 @@ async function blobToBase64(blob) {
 }
 
 export function bufferToPngBlob(buffer) {
-  const canvas = document.createElement('canvas');
-  canvas.width = buffer.width;
-  canvas.height = buffer.height;
-  canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(buffer.data), buffer.width, buffer.height), 0, 0);
-  return new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('PNG 编码失败')), 'image/png'));
+  return paintPng(buffer, document.createElement('canvas'));
 }
 
 const blobToBase64FromBuffer = buffer => bufferToPngBlob(buffer).then(blobToBase64);
@@ -336,6 +346,7 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
   const readOnlyRef = useRef(readOnly);
   const directFillRef = useRef(() => {});
   const endDrawRef = useRef(null);
+  const encodeAbortRef = useRef(null);
   const mountedRef = useRef(true);
   const closeGuardRef = useRef(closeGuard);
   const showModalDialog = useCallback((dialog) => {
@@ -388,21 +399,19 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
       }),
       persist: async (snapshot) => {
         if (peer) return snapshot.channel.checkpoint(snapshot.sharedVersion);
-        const buffers = new Map();
-        for (const layer of snapshot.layers) {
-          if (!layer.buffer) throw new Error('图层像素缺失。');
-          buffers.set(layer.id, layer.buffer);
+        const encode = new AbortController();
+        encodeAbortRef.current = encode;
+        let images;
+        try {
+          images = await encodePaintForSave(snapshot, encode.signal);
+          encode.signal.throwIfAborted();
+        } finally {
+          encodeAbortRef.current = null;
         }
-        const flattened = await bufferToPngBlob(exportPaint(snapshot.data, buffers, {
-          base: snapshot.data.outputMode === 'composite' ? snapshot.base : null,
-        }));
-        const layers = [];
-        for (const layer of snapshot.layers) layers.push({ id: layer.id, blob: await bufferToPngBlob(layer.buffer) });
         await onSaveRef.current?.({
           revision: snapshot.revision,
           data: { ...snapshot.data, touched: true },
-          flattened,
-          layers,
+          ...images,
         });
         if (snapshot.channel) {
           try {
@@ -496,6 +505,10 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
     if (draft?.value !== undefined) {
       current = patchPaintLayerGroup(current, draft.id, { opacity: draft.value }).doc;
     }
+    if (current.localMask && current.localMask.layerId !== current.activeLayerId) {
+      current = { ...current, layers: current.layers.map(layer =>
+        layer.id === current.localMask.layerId ? { ...layer, visible: false } : layer) };
+    }
     const sizeChanged = canvas.width !== current.paper.width || canvas.height !== current.paper.height;
     if (sizeChanged) {
       canvas.width = current.paper.width;
@@ -522,7 +535,18 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
     context.drawImage(thumbnail, 0, 0, canvas.width, canvas.height);
   }, []);
 
-  useEffect(() => () => cancelAnimationFrame(groupOpacityFrame.current), []);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      cancelAnimationFrame(groupOpacityFrame.current);
+      cancelAnimationFrame(paintRaf.current);
+      cancelAnimationFrame(inputFrameRef.current);
+      encodeAbortRef.current?.abort();
+      if (canvas) canvas.width = canvas.height = 0;
+      const thumbnail = groupOpacityCanvas.current;
+      if (thumbnail) thumbnail.width = thumbnail.height = 0;
+    };
+  }, []);
 
   const updateInk = () => {
     const active = buffersRef.current.get(docRef.current.activeLayerId);
@@ -577,12 +601,14 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
     if (needLayers) readyRef.current = false;
     setLoadError('');
     setLoadingArt(true);
+    const load = new AbortController();
+    const decode = url => imageToBuffer(url, load.signal);
     const job = (async () => {
       try {
         let baseError = '';
         const [layers, base] = await Promise.all([
-          needLayers ? loadPaintLayers(initial, projectId, imageToBuffer) : null,
-          baseImage?.url ? imageToBuffer(baseImage.url).catch(() => {
+          needLayers ? loadPaintLayers(initial, projectId, decode) : null,
+          baseImage?.url ? decode(baseImage.url).catch(() => {
             baseError = '参考底图读取失败。';
             return null;
           }) : null,
@@ -616,10 +642,10 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
       }
     })();
     loadPromiseRef.current = job;
-    return () => { cancelled = true; };
+    return () => { cancelled = true; load.abort(); };
   }, [initial, projectId, baseImage?.url, loadAttempt, redraw]);
 
-  useEffect(() => { redraw(); }, [doc.layers, doc.paper, doc.outputMode, doc.baseOverlay, redraw]);
+  useEffect(() => { redraw(); }, [doc.layers, doc.paper, doc.outputMode, doc.baseOverlay, doc.localMask?.layerId, doc.activeLayerId, redraw]);
 
   useEffect(() => {
     if (loadingArt) return undefined;
@@ -661,15 +687,19 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
       setDoc(next);
     }
     markEdited();
-    updateInk();
+    if (!entry.layerId || entry.layerId === docRef.current.activeLayerId) {
+      let delta = 0;
+      for (let index = 3; index < entry.after.length; index += 4) {
+        delta += Number(entry.after[index] > 0) - Number(entry.before[index] > 0);
+      }
+      setInk(value => value + delta);
+    }
     if (notifyCompanion) publishLan({ type: 'stroke', clientId: 'desktop', layerId: entry.layerId || docRef.current.activeLayerId });
   };
 
   const commitDoc = (next) => {
     if (!readyRef.current || !next || next === docRef.current) return;
-    docRef.current = next;
-    setDoc(next);
-    markEdited();
+    replaceDoc(next);
   };
   const commitFillSettings = (patch) => {
     const current = docRef.current;
@@ -702,7 +732,9 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
 
   const replaceDoc = (next, bufferPatch) => {
     if (!readyRef.current) return;
+    if (isPaintPixelSession(drawRef.current)) endDrawRef.current?.(null);
     const beforeDoc = docRef.current;
+    if (next.localMask && !next.layers.some(layer => layer.id === next.localMask.layerId)) next = { ...next, localMask: null };
     if (next.layers.length !== beforeDoc.layers.length ||
         next.layers.some(layer => !beforeDoc.layers.some(previous => previous.id === layer.id))) {
       setExtraLayers([]);
@@ -720,7 +752,10 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
     setDoc(next);
     markEdited();
     updateInk();
-    redraw();
+    if (bufferPatch) {
+      for (const id of bufferPatch.keys()) refreshThumb(id);
+      redraw();
+    }
   };
 
   const restoreHistoryGroupSelection = (next) => {
@@ -736,13 +771,22 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
 
   const undo = () => {
     if (!readyRef.current || readOnly) return;
+    if (isPaintPixelSession(drawRef.current)) endDrawRef.current?.(null);
+    if (transformRef.current) {
+      transformRef.current = null;
+      setTransform(null);
+      return;
+    }
     const entry = undoHistory(historyRef.current);
     if (!entry) return;
     if (entry.type === 'doc') {
       restoreHistoryGroupSelection(entry.beforeDoc);
       if (entry.bufferPatch) {
         for (const id of entry.bufferPatch.keys()) buffersRef.current.delete(id);
-        for (const [id, buffer] of entry.beforeBuffers) if (buffer) buffersRef.current.set(id, buffer);
+        for (const [id, buffer] of entry.beforeBuffers) {
+          if (buffer) buffersRef.current.set(id, buffer);
+          refreshThumb(id);
+        }
       }
       docRef.current = entry.beforeDoc;
       setDoc(entry.beforeDoc);
@@ -758,6 +802,8 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
   };
   const redo = () => {
     if (!readyRef.current || readOnly) return;
+    if (isPaintPixelSession(drawRef.current)) endDrawRef.current?.(null);
+    if (transformRef.current) return;
     const entry = redoHistory(historyRef.current);
     if (!entry) return;
     if (entry.type === 'doc') {
@@ -765,6 +811,7 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
       if (entry.bufferPatch) for (const [id, buffer] of entry.bufferPatch) {
         if (buffer) buffersRef.current.set(id, buffer);
         else buffersRef.current.delete(id);
+        refreshThumb(id);
       }
       docRef.current = entry.afterDoc;
       setDoc(entry.afterDoc);
@@ -1022,12 +1069,18 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
     return () => { cancel = true; };
   }, []);
 
+  const decodeBrushFile = async file => {
+    const url = URL.createObjectURL(file);
+    try { return await pngStamp(url); }
+    finally { URL.revokeObjectURL(url); }
+  };
+
   const importBrushFile = async (file) => {
     if (!file) return;
     if (file.size > 50 * 1024 * 1024) { setMessage('笔刷文件超过 50 MiB，已拒绝解析。'); return; }
     try {
       const parsed = file.name.toLowerCase().endsWith('.png')
-        ? { ok: true, stamps: [{ ...(await pngStamp(URL.createObjectURL(file))), name: file.name.replace(/\.png$/i, '') || '导入笔尖' }], message: '成功导入 1 个笔尖图案，已接入统一压感笔刷引擎；PS 私有双重画笔/湿边参数已忽略' }
+        ? { ok: true, stamps: [{ ...(await decodeBrushFile(file)), name: file.name.replace(/\.png$/i, '') || '导入笔尖' }], message: '成功导入 1 个笔尖图案，已接入统一压感笔刷引擎；PS 私有双重画笔/湿边参数已忽略' }
         : parseAbr(new Uint8Array(await file.arrayBuffer()));
       if (!parsed.ok) { setMessage(parsed.error); return; }
       const saved = [];
@@ -1889,7 +1942,10 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
       maskSourceRevision.current === revision &&
       (layerPickActiveRef.current ? layerPickApi.current.mask : selectionRef.current) === source;
     try {
-      const composite = previewComposite(docRef.current, buffersRef.current, { base: baseRef.current, guides: false });
+      const current = docRef.current;
+      const artwork = current.localMask ? { ...current, layers: current.layers.map(layer =>
+        layer.id === current.localMask.layerId ? { ...layer, visible: false } : layer) } : current;
+      const composite = previewComposite(artwork, buffersRef.current, { base: baseRef.current, guides: false });
       const [blob, sourceBlob] = await Promise.all([
         bufferToPngBlob(paintSelectionMaskBuffer(source)),
         bufferToPngBlob(composite),
@@ -2979,6 +3035,34 @@ export default function PaintEditor({ commandRef, node, projectId, baseImage, sw
       <label className="paint-check"><input type="checkbox" disabled={readOnly || activeLayerLocked} checked={activeLayer().alphaLock} onChange={(event) => commitDoc(patchLayer(doc, doc.activeLayerId, { alphaLock: event.target.checked }).doc)} />锁定透明像素</label>
       <label className="paint-check"><input type="checkbox" disabled={readOnly || activeLayerLocked} checked={activeLayer().clippingMask} onChange={(event) => commitDoc(patchLayer(doc, doc.activeLayerId, { clippingMask: event.target.checked }).doc)} />剪贴蒙版</label>
       </>}
+      {!pickedGroup && <div className="paint-local-mask">
+        <button type="button" data-testid="paint-local-mask-layer" aria-pressed={doc.localMask?.layerId === doc.activeLayerId}
+          disabled={readOnly || activeLayerLocked}
+          onClick={() => commitDoc({ ...docRef.current, localMask: doc.localMask?.layerId === doc.activeLayerId ? null :
+            { layerId: doc.activeLayerId, inverted: false, feather: 0, assetPath: '' } })}>
+          {doc.localMask?.layerId === doc.activeLayerId ? '取消局部遮罩图层' : '设为局部遮罩图层'}
+        </button>
+        {doc.localMask?.layerId === doc.activeLayerId && <>
+          <button type="button" data-testid="paint-local-mask-invert" aria-pressed={doc.localMask.inverted}
+            disabled={readOnly || activeLayerLocked} onClick={() => {
+              const current = docRef.current;
+              commitDoc({ ...current, localMask: { ...current.localMask, inverted: !current.localMask.inverted } });
+            }}>反转遮罩</button>
+          <label>遮罩羽化（像素）<input type="number" min="0" max="20" data-testid="paint-local-mask-feather"
+            disabled={readOnly || activeLayerLocked} value={doc.localMask.feather}
+            onChange={event => {
+              const current = docRef.current;
+              const feather = Math.max(0, Math.min(20, Number(event.target.value) || 0));
+              commitDoc({ ...current, localMask: { ...current.localMask, feather } });
+            }} /></label>
+          <button type="button" data-testid="paint-local-mask-clear" disabled={readOnly || activeLayerLocked}
+            onClick={() => {
+              const current = docRef.current;
+              replaceDoc({ ...current, localMask: { ...current.localMask, inverted: false } },
+                new Map([[current.activeLayerId, new PaintBuffer(current.paper.width, current.paper.height)]]));
+            }}>清空遮罩</button>
+        </>}
+      </div>}
       <div className="paint-layer-ops" data-testid="paint-layer-ops">
         <button type="button" aria-label="向下合并" title={activeLayerIndex <= 0 ? '下方没有图层' : '向下合并（Ctrl + E）'}
           data-testid="paint-merge-down" disabled={mergeLayerDisabled} onClick={mergeActiveDown}><ArrowDown size={15} /></button>
@@ -3086,13 +3170,16 @@ function LayerThumb({ buffer, version, loading }) {
     const canvas = ref.current;
     if (!canvas || !buffer || loading) return;
     const size = 36;
-    const source = document.createElement('canvas');
-    source.width = buffer.width;
-    source.height = buffer.height;
-    source.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(buffer.data), buffer.width, buffer.height), 0, 0);
     const context = canvas.getContext('2d');
-    context.clearRect(0, 0, size, size);
-    context.drawImage(source, 0, 0, size, size);
+    const pixels = context.createImageData(size, size);
+    for (let y = 0; y < size; y += 1) {
+      const row = Math.floor((y + 0.5) * buffer.height / size) * buffer.width;
+      for (let x = 0; x < size; x += 1) {
+        const from = (row + Math.floor((x + 0.5) * buffer.width / size)) * 4;
+        pixels.data.set(buffer.data.subarray(from, from + 4), (y * size + x) * 4);
+      }
+    }
+    context.putImageData(pixels, 0, 0);
   }, [buffer, version, loading]);
   return <canvas ref={ref} className="paint-layer-thumb" width={36} height={36} aria-hidden="true" />;
 }

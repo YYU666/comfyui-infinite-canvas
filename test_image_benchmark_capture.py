@@ -1,5 +1,6 @@
 """CPU evidence for the shipped Qwen runner and host-side sampler ownership."""
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,8 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+from PIL import Image
 
 import image_benchmark_capture as bench
 from native_h3_image import NativeImageAdapter
@@ -245,6 +248,39 @@ class WorkerCapture(unittest.TestCase):
         self.assertEqual(initial["recipe"], later["recipe"])
         self.assertNotEqual(initial["attempt"]["worker_instance"], later["attempt"]["worker_instance"])
         self.assertTrue(all(not monitor.thread.is_alive() for monitor in self.monitors))
+
+    def test_paint_mask_roundtrip_through_cpu_fixture_and_output_receipt(self):
+        self.open_queue(enabled=False)
+        self.qwen_driver()
+        request = self.qwen_request("change the shapes")
+        project = request["projectId"]
+        mask = Image.new("L", (96, 96))
+        mask.paste(255, (48, 0, 96, 96))
+        encoded = io.BytesIO()
+        mask.save(encoded, format="PNG")
+        encoded.seek(0)
+        asset = self.store.put_asset(project, "mask.png", encoded, "image/png")["asset"]["path"]
+        doc = self.store.get(project)
+        artwork, *_, target = doc["canvas"]["nodes"]
+        artwork["type"] = "paint"
+        artwork["data"]["localMask"] = {"assetPath": asset}
+        target["data"]["nativeQwenRun"]["maskAsset"] = asset
+        doc["canvas"]["edges"].append(dict(id="mask", source=artwork["id"], sourceHandle="mask",
+                                          target=target["id"], targetHandle="mask"))
+        self.store.save(project, doc, doc["revision"])
+        request["workflow"]["paintMask"] = {"asset": asset}
+        queued = self.queue.enqueue(request)
+        self.queue.start()
+        job = self.terminal(SimpleNamespace(queue_manager=self.queue), queued["id"])
+        self.assertEqual(job["status"], "done", job)
+        folder = self.store.native_output_folder(project)
+        path = folder / ("H3_Image_" + job["executionId"] + ".png")
+        with Image.open(path) as image:
+            self.assertEqual(image.getpixel((0, 0)), (255, 0, 0, 255))
+            self.assertEqual(image.getpixel((95, 0)), (32, 76, 119, 255))
+        receipt = json.loads(path.with_suffix(".png.receipt.json").read_bytes())
+        self.assertEqual(receipt["paintMask"], {"asset": asset, "sha256": Path(asset).stem})
+        self.assertEqual(receipt["outputSha256"], sha256(path.read_bytes()).hexdigest())
 
     def test_qwen_unknown_monitor_is_reported_as_missing(self):
         def unavailable(device, pid):

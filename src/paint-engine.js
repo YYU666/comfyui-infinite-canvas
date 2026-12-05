@@ -340,6 +340,10 @@ function blendChannel(mode, source, dest) {
   if (mode === 'screen') return 1 - (1 - source) * (1 - dest);
   if (mode === 'add') return Math.min(1, source + dest);
   if (mode === 'overlay') return dest <= 0.5 ? 2 * source * dest : 1 - 2 * (1 - source) * (1 - dest);
+  if (mode === 'darken') return Math.min(source, dest);
+  if (mode === 'lighten') return Math.max(source, dest);
+  if (mode === 'difference') return Math.abs(dest - source);
+  if (mode === 'hard-light') return blendChannel('overlay', dest, source);
   if (mode === 'soft-light') {
     if (source <= 0.5) return dest - (1 - 2 * source) * dest * (1 - dest);
     const lifted = dest <= 0.25 ? ((16 * dest - 12) * dest + 4) * dest : Math.sqrt(dest);
@@ -1502,14 +1506,10 @@ export function compositeLayers(width, height, layers, buffers, { includeHidden 
     if ((layer.opacity ?? 100) <= 0) return;
     const source = buffers.get(layer.id);
     if (!source) return;
-    let pixels = source;
-    if (layer.clippingMask) {
-      const baseIndex = clipBaseIndex(layers, index);
-      const base = baseIndex >= 0 ? buffers.get(layers[baseIndex].id) : null;
-      if (!base) return;
-      pixels = maskByAlpha(source, base);
-    }
-    blendBuffer(output, pixels, normalizeBlend(layer.blendMode), (layer.opacity ?? 100) / 100);
+    const baseIndex = layer.clippingMask ? clipBaseIndex(layers, index) : -1;
+    const clip = baseIndex >= 0 ? buffers.get(layers[baseIndex].id) : null;
+    if (layer.clippingMask && !clip) return;
+    blendBuffer(output, source, normalizeBlend(layer.blendMode), (layer.opacity ?? 100) / 100, clip);
   });
   return output;
 }
@@ -1545,7 +1545,7 @@ function maskByAlpha(source, base) {
   return next;
 }
 
-function blendBuffer(dest, source, mode, opacity) {
+function blendBuffer(dest, source, mode, opacity, clip = null) {
   const next = [0, 0, 0, 0];
   const width = Math.min(dest.width, source.width);
   const height = Math.min(dest.height, source.height);
@@ -1553,7 +1553,9 @@ function blendBuffer(dest, source, mode, opacity) {
     for (let x = 0; x < width; x += 1) {
       const to = (y * dest.width + x) * 4;
       const from = (y * source.width + x) * 4;
-      if (!blendScalar(next, mode, source.data[from], source.data[from + 1], source.data[from + 2], source.data[from + 3], dest.data[to], dest.data[to + 1], dest.data[to + 2], dest.data[to + 3], opacity)) continue;
+      let alpha = source.data[from + 3];
+      if (clip && from + 3 < clip.data.length) alpha = clampByte(alpha * clip.data[from + 3] / 255);
+      if (!blendScalar(next, mode, source.data[from], source.data[from + 1], source.data[from + 2], alpha, dest.data[to], dest.data[to + 1], dest.data[to + 2], dest.data[to + 3], opacity)) continue;
       dest.data[to] = next[0]; dest.data[to + 1] = next[1]; dest.data[to + 2] = next[2]; dest.data[to + 3] = next[3];
     }
   }
@@ -1596,8 +1598,54 @@ export function toMask(buffer) {
   return mask;
 }
 
+export function renderPaintMask(buffer, mask, output = new PaintBuffer(buffer.width, buffer.height)) {
+  const { width, height, data } = buffer;
+  const radius = mask.feather;
+  const write = (index, coverage) => {
+    const offset = index * 4;
+    const value = mask.inverted ? 255 - coverage : coverage;
+    output.data[offset] = output.data[offset + 1] = output.data[offset + 2] = value;
+    output.data[offset + 3] = 255;
+  };
+  if (!radius) {
+    for (let index = 0; index < width * height; index++) write(index, data[index * 4 + 3]);
+    return output;
+  }
+  // A sliding separable blur uses one byte per pixel and constant work per pixel.
+  const rows = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    const start = y * width;
+    let sum = 0;
+    for (let x = 0; x < Math.min(radius, width); x++) sum += data[(start + x) * 4 + 3];
+    for (let x = 0; x < width; x++) {
+      if (x + radius < width) sum += data[(start + x + radius) * 4 + 3];
+      if (x - radius - 1 >= 0) sum -= data[(start + x - radius - 1) * 4 + 3];
+      rows[start + x] = clampByte(sum / (Math.min(width - 1, x + radius) - Math.max(0, x - radius) + 1));
+    }
+  }
+  const sums = new Int32Array(width);
+  for (let y = 0; y < Math.min(radius, height); y++) {
+    for (let x = 0; x < width; x++) sums[x] += rows[y * width + x];
+  }
+  for (let y = 0; y < height; y++) {
+    const added = y + radius < height ? (y + radius) * width : -1;
+    const removed = y - radius - 1 >= 0 ? (y - radius - 1) * width : -1;
+    const count = Math.min(height - 1, y + radius) - Math.max(0, y - radius) + 1;
+    for (let x = 0; x < width; x++) {
+      if (added >= 0) sums[x] += rows[added + x];
+      if (removed >= 0) sums[x] -= rows[removed + x];
+      write(y * width + x, clampByte(sums[x] / count));
+    }
+  }
+  return output;
+}
+
 export function exportPaint(data, buffers, { base = null } = {}) {
   const doc = normalizePaintData(data);
+  if (doc.localMask) {
+    doc.layers = doc.layers.map(layer => layer.id === doc.localMask.layerId ? { ...layer, visible: false } : layer);
+  }
+  if (doc.outputMode === 'mask' && doc.localMask) return renderPaintMask(buffers.get(doc.localMask.layerId), doc.localMask);
   const paint = compositePaintDocument(doc, buffers);
   if (doc.outputMode === 'mask') return toMask(paint);
   if (doc.outputMode === 'transparent') return paint;
