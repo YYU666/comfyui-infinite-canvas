@@ -5,12 +5,15 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { chromium } from '../test-browser.mjs';
 import { PROJECT_SESSION_KEY } from '../src/project-session.js';
+import { KREA_TURBO } from '../src/native-krea-turbo.js';
 
 const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const read = async () => JSON.parse((await input.next()).value);
 const { project, health, mode, job } = await read();
 const origin = 'https://h3-fixture.test';
-const image = mode.startsWith('browser-qwen');
+const krea = mode.startsWith('browser-krea');
+const image = krea || mode.startsWith('browser-qwen');
+const imageReopen = image && mode.endsWith('-reopen');
 const pixal = mode.startsWith('browser-3d-pixal');
 const sourceId = pixal ? 'surface' : image ? 'generator' : 'g';
 const dist = path.resolve(process.env.H3_TEST_DIST_DIR);
@@ -119,7 +122,7 @@ try {
     throw new Error('Timed out waiting for current canvas: ' + JSON.stringify(state));
   }
   await waitForCanvas(({ server }) => server?.backendOnline === true && server.unifiedNative === true
-    && (!image || server.nativeQwen?.ready === true));
+    && (!image || (krea ? server.nativeKrea?.ready === true : server.nativeQwen?.ready === true)));
   if (pixal) {
     const invoke = (name,args) => page.evaluate(async ({name,args}) => JSON.parse(await window.tools.get(name).execute(args)),{name,args});
     const ports=['image','viewRight','viewRear','viewLeft','viewLid','viewBase'];
@@ -206,7 +209,7 @@ try {
     }
     assert.deepEqual(forbidden,[]);
     assert.deepEqual(errors,[]);
-  } else if (mode === 'browser-qwen-reopen') {
+  } else if (imageReopen) {
     enqueued = job.id;
   } else if (mode === 'browser-h3-dependencies') {
     const reason = health.executors['native-h3-video'].reason;
@@ -227,6 +230,12 @@ try {
     assert.deepEqual(errors, []);
     result = { visibleReason: reason, buttonDisabled: true, agentRejected: true, submitted, forbidden };
   } else if (mode.includes('-agent')) {
+    if (krea && !mode.endsWith('-reject')) {
+      const choice = await page.evaluate(async ({ nodeId, model }) =>
+        JSON.parse(await window.tools.get('canvas_pick_image_model').execute({ nodeId, model })),
+        { nodeId: sourceId, model: KREA_TURBO });
+      assert.equal(choice.ok, true, JSON.stringify(choice));
+    }
     const response = await page.evaluate(async nodeId =>
       JSON.parse(await window.tools.get('canvas_generate_node').execute({ nodeId, wait: false })), sourceId);
     if (mode.endsWith('-reject')) {
@@ -239,6 +248,10 @@ try {
     }
   } else {
     await page.locator('[data-id="' + sourceId + '"] .generator-subline').click();
+    if (krea) {
+      await page.locator('.creator-toolbar:visible').getByLabel('生图模型').selectOption(KREA_TURBO);
+      await page.getByText('官方权重校验通过 · 仅文生图 · 768 × 768', { exact: true }).waitFor();
+    }
     await page.locator('.creator-toolbar:visible button.node-generate').click({ timeout: 10000 });
   }
   if (result) {
@@ -263,7 +276,7 @@ try {
     }
     const card = saved.canvas.nodes.find(isResult);
     assert.ok(card, JSON.stringify({ errors, stages: [...stages], submitted, source: saved.canvas.nodes[0].data }));
-    assert.equal(submitted, mode === 'browser-qwen-reopen' ? 0 : 1);
+    assert.equal(submitted, imageReopen ? 0 : 1);
     if (image) {
       const snapshot = (await rpc('snapshot')).data;
       for (let i = 0; i < 2; i++) {

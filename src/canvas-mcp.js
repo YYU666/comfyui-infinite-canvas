@@ -1,4 +1,11 @@
 import { planNativeQwenModel, QWEN_NATIVE_REFERENCE_PROFILE } from './native-qwen.js';
+import { KREA_TURBO, planNativeKreaTurbo } from './native-krea-turbo.js';
+
+function planNativeImageModel(data, model, server) {
+  return data.mode === 'image'
+    ? planNativeKreaTurbo(data, model, server.nativeKrea)
+    : planNativeQwenModel(data, model, server.nativeQwen);
+}
 import { CHARACTER_SHEET_SETTING_KEYS, validateCharacterSheetSettings } from './character-sheet-settings.js';
 import { MOSS_POSE_DEFAULTS, validateMossPoseSettings } from './moss-pose.js';
 import { normalizeVideoSuperResolutionSettings } from './video-super-resolution.js';
@@ -63,6 +70,7 @@ export const NODE_PRESETS = {
   h3_image: ['generator', { mode: 'image', title: 'H3-Image · 文生图', imageModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP', ratio: '1:1' }],
   h3_image_edit: ['generator', { mode: 'qwenEdit', title: 'H3-Image · 多图编辑', qwenModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP' }],
   krea_image: ['generator', { mode: 'image', title: '文生图', imageModel: 'krea2' }],
+  krea_turbo: ['generator', { mode: 'image', title: 'Krea 2 Turbo', imageModel: KREA_TURBO, ratio: '1:1', imageLora: 'none', modelLockedByUser: true, randomSeed: true }],
   moss_image: ['generator', { mode: 'image', title: '文生图', imageModel: 'moss' }],
   identity_edit: ['generator', { mode: 'identityEdit', title: '母图编辑 V2', ratio: '16:9', refBoost: 4, groundingPx: 1024, refPosition: 'beside (right of target)' }],
   qwen_edit: ['generator', { mode: 'qwenEdit', title: '图生图', randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }],
@@ -1057,8 +1065,8 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
           const activeField = current.data.mode === 'image' ? 'imageModel' : current.data.mode === 'qwenEdit' ? 'qwenModel' : null;
           if (activeField && Object.hasOwn(settings, activeField)) {
             const server = latest.current.server;
-            const decision = server?.comfyEnabled === false
-              ? planNativeQwenModel(current.data, settings[activeField], server.nativeQwen)
+            const decision = (server?.comfyEnabled === false || settings[activeField] === KREA_TURBO)
+              ? planNativeImageModel(current.data, settings[activeField], server)
               : planImageModelPick({ ...imagePickInput(current, prompt ?? current.data.prompt), requestedModel: settings[activeField], install: await readCanvasModelInstall(server), data: { ...current.data, modelLockedByUser: false } });
             if (!decision.ok) throw new Error(decision.error);
             Object.assign(patch, decision.patch);
@@ -1076,15 +1084,15 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         description: '为文生图或图生图节点自动选择已安装且兼容的模型，并写入现有 imageModel 或 qwenModel。用户点名或该节点已手动锁定时不改下拉。点名的模型未安装时返回缺项，不会换成别的模型。',
         inputSchema: schema({
           nodeId: nodeIdProperty,
-          model: { type: 'string', description: '可选。点名 krea2、moss、h3_image、flux3_klein、standard 或 turbo；未安装时失败且不替换。' },
+          model: { type: 'string', description: '可选。点名 krea2OfficialTurbo、krea2、moss、h3_image、flux3_klein、standard 或 turbo；未安装时失败且不替换。' },
           prompt: { type: 'string', description: '可选。只用于判断任务类型，不改节点提示词。省略时用节点上的提示词。' },
         }, ['nodeId']),
         execute: respond(async ({ nodeId, model, prompt }) => {
           const node = getNode(nodeId);
           if (!['image', 'qwenEdit'].includes(node.data.mode)) throw new Error('自动选模只用于文生图或图生图节点。');
           const server = latest.current.server;
-          const decision = server?.comfyEnabled === false
-            ? planNativeQwenModel(node.data, model, server.nativeQwen)
+          const decision = (server?.comfyEnabled === false || model === KREA_TURBO)
+            ? planNativeImageModel(node.data, model, server)
             : planImageModelPick({ ...imagePickInput(node, prompt === undefined ? node.data.prompt || '' : prompt), requestedModel: model, install: await readCanvasModelInstall(server) });
           if (!decision.ok) throw new Error(decision.error);
           if (decision.patch && Object.keys(decision.patch).length) {

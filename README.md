@@ -46,6 +46,19 @@ Qwen 所需的三份基础权重按原目录放置。扩展 LoRA 可留空。本
 - text_encoders/qwen3vl_8b_int8_convrot.safetensors
 - vae/qwen_image_2.1_vae_bf16.safetensors
 
+### Krea 2 Turbo 本地预览
+
+在按上表配置独立图像 Worker 的 Python 和引擎路径后，准备已有的官方 Turbo FP8 底模、Qwen3-VL 4B FP8 编码器及 Qwen Image VAE。使用 Krea 2 Community License 和各文件适用的条款。包内提供权重校验命令，使用已有文件并生成本机回执。[模型来源](https://huggingface.co/Comfy-Org/Krea-2)
+
+~~~powershell
+.\.venv-preview\Scripts\python.exe .\native_krea_turbo.py --models "$KreaModels" --proof "$KreaProof"
+$env:REFMUSE_KREA2_TURBO = '1'
+$env:REFMUSE_KREA2_TURBO_MODELS = $KreaModels
+$env:REFMUSE_KREA2_TURBO_PROOF = $KreaProof
+~~~
+
+`$KreaModels` 和 `$KreaProof` 使用绝对路径。重新启动预览后，从画布添加 **Krea 2 Turbo**。该节点使用 768 × 768、8 步的文生图配方，输出 RGB PNG。
+
 ~~~powershell
 & $env:REFMUSE_H3_VIDEO_PYTHON -I -m pip install --require-hashes --only-binary=:all: --index-url https://pypi.org/simple -r requirements-h3-worker-bridge.lock
 & $env:REFMUSE_H3_VIDEO_PYTHON -I -B -X utf8 .\native_h3_video_worker.py --probe-dependencies

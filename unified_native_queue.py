@@ -43,7 +43,9 @@ class UnifiedNativeQueue(QueueManager):
     def capabilities(self):
         return {name: {"registered": driver is not None,
                        **({"recipe": driver.recipe_id} if getattr(driver, "recipe_id", None) else {}),
-                       "reason": None if driver is not None else self.unavailable.get(name, f"尚未接入本地执行器 {name}")}
+                       "reason": None if driver is not None else self.unavailable.get(name, f"尚未接入本地执行器 {name}"),
+                       **(driver.image_capabilities() if name == "native-h3-image"
+                          and hasattr(driver, "image_capabilities") else {})}
                 for name, driver in self.drivers.items()}
 
     def gpu_allocation(self):

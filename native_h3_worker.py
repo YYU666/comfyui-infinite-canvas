@@ -70,7 +70,11 @@ def main():
             raise RuntimeError("独立 Qwen 环境不能含 ComfyUI 模块。")
     request = json.loads(Path("request.json").read_bytes())
     from image_benchmark_capture import child_phase, child_torch
-    from native_variant_worker import generate_variant
+    from native_krea_turbo import MODEL
+    if request.get("imageFamily") == MODEL:
+        from native_krea_turbo_worker import generate as generate_variant
+    else:
+        from native_variant_worker import generate_variant
     try:
         with child_phase("generation_ms"):
             image = generate_variant(request, progress)

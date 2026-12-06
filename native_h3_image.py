@@ -10,6 +10,7 @@ from pathlib import Path
 from PIL import Image
 
 import native_image_receipt
+import native_krea_turbo as krea
 from image_benchmark_capture import cached_sha256, current as benchmark_capture, stat_key, timed_parent
 from gpu_lease import job_owner
 from native_worker_process import run_worker
@@ -23,10 +24,15 @@ CONFIG = ("REFMUSE_H3_IMAGE_PYTHON", "REFMUSE_H3_IMAGE_ENGINE", "REFMUSE_H3_IMAG
 
 def configured_native_image(store, scratch, *, comfy_enabled, native3d_only, env=None):
     env = os.environ if env is None else env
-    if comfy_enabled or native3d_only or env.get("REFMUSE_QWEN_IMAGE") != "1":
+    qwen_enabled = env.get("REFMUSE_QWEN_IMAGE") == "1"
+    krea_enabled = env.get("REFMUSE_KREA2_TURBO") == "1"
+    if comfy_enabled or native3d_only or not (qwen_enabled or krea_enabled):
         return None
     return NativeImageAdapter(store, *(env.get(key) for key in CONFIG), scratch,
-                              text_root=env.get("REFMUSE_H3_IMAGE_TEXT_ENCODERS"))
+                              text_root=env.get("REFMUSE_H3_IMAGE_TEXT_ENCODERS"),
+                              qwen_enabled=qwen_enabled,
+                              krea_models=env.get("REFMUSE_KREA2_TURBO_MODELS", "") if krea_enabled else None,
+                              krea_proof=env.get("REFMUSE_KREA2_TURBO_PROOF"))
 
 
 def saved_references(canvas, node, project):
@@ -64,13 +70,30 @@ class NativeImageAdapter:
     requires_gpu = True
     worker = Path(__file__).with_name("native_h3_worker.py")
 
-    def __init__(self, store, worker_python, engine_root, models_root, scratch, *, text_root=None):
+    def __init__(self, store, worker_python, engine_root, models_root, scratch, *, text_root=None,
+                 qwen_enabled=True, krea_models=None, krea_proof=None):
         self.store = store
         self.python, self.engine, self.models, self.text_root = (
             Path(value) if value and Path(value).is_absolute() else None
             for value in (worker_python, engine_root, models_root, text_root))
         self.invalid_text_root = bool(text_root and not self.text_root)
         self.scratch = Path(scratch)
+        self.qwen_enabled = qwen_enabled
+        self.krea = krea.Admission(krea_models, krea_proof, self.engine, self.python) if krea_models is not None else None
+
+    def image_capabilities(self):
+        missing = self.missing() if self.qwen_enabled else ["未启用独立 Qwen 标准版"]
+        return {"standard": {"ready": not missing, "missing": missing},
+                **({"kreaTurbo": self.krea.capability()} if self.krea is not None else {})}
+
+    def read_workflow(self, workflow):
+        if krea.KEY in workflow:
+            if self.krea is None:
+                raise ValueError("未启用独立官方 Krea 2 Turbo。")
+            return krea.read_workflow(workflow)
+        if not self.qwen_enabled:
+            raise ValueError("未启用独立 Qwen 标准版。")
+        return read_recipe(workflow)
 
     def weights(self):
         if self.models is None:
@@ -108,15 +131,22 @@ class NativeImageAdapter:
         return missing
 
     def preflight(self, job):
-        options = read_recipe(job["workflow"])
-        missing = self.missing(realism=bool(options["loraStrength"]))
-        if missing:
-            raise ValueError("独立 Qwen 缺少配置或文件大小不符：" + "、".join(missing))
+        options = self.read_workflow(job["workflow"])
+        official = options.get("imageFamily") == krea.MODEL
+        if official:
+            self.krea.requested()
+        else:
+            missing = self.missing(realism=bool(options["loraStrength"]))
+            if missing:
+                raise ValueError("独立 Qwen 缺少配置或文件大小不符：" + "、".join(missing))
         try:
             self.store.native_output_folder(job["projectId"], check_writable=True)
             doc = self.store.get(job["projectId"])["canvas"]
             node = next((n for n in doc["nodes"] if n["id"] == job["nodeId"] and n["type"] == "generator"), None)
             data = node["data"] if node else {}
+            if official:
+                krea.validate_saved_node(job, doc, data, options)
+                return
             marker = {"id": job.get("requestId"), "seed": options["seed"], "resolution": options["resolution"],
                       "references": options["referenceAssets"], "prompt": options["prompt"], "loraStrength": options["loraStrength"]}
             profile = options.get("qwenNativeProfile")
@@ -184,7 +214,8 @@ class NativeImageAdapter:
         owner = dict(job_owner(self.backend_id, job), run=run, attempt=job["attempts"])
         if not grant or owner != grant.owner or not re.fullmatch(r"[a-f0-9]{32}", run):
             raise ValueError("Qwen 作业与队列租约不符。")
-        options = read_recipe(job["workflow"])
+        options = self.read_workflow(job["workflow"])
+        official = options.get("imageFamily") == krea.MODEL
         references = options.pop("referenceAssets")
         work = self.scratch / run
         pictures = []
@@ -210,30 +241,41 @@ class NativeImageAdapter:
         recipe = native_image_receipt.make_recipe(job, options, run, references, pictures)
         if mask_path:
             recipe["paintMask"] = {"asset": mask_asset, "sha256": mask_digest}
-        weights = self.weights()
+        if official:
+            krea.verify_engine(self.engine, self.python)
+            model_assets = self.krea.requested()
+        else:
+            weights = self.weights()
         capture = benchmark_capture()
         if capture:
-            lora = options["loraStrength"]
-            files = {"dit": weights[STANDARD], "encoder": weights[ENCODER], "vae": weights[VAE]}
+            lora = options.get("loraStrength")
+            files = ({role: Path(asset["path"]) for role, asset in model_assets.items()} if official else
+                     {"dit": weights[STANDARD], "encoder": weights[ENCODER], "vae": weights[VAE]})
             if lora:
                 files["lora"] = weights[REALISM]
             hashes = capture.fingerprint(files)
+            if official and any(hashes[role] != asset["sha256"] for role, asset in model_assets.items()):
+                raise ValueError("官方 Krea 权重的实际 SHA-256 与锁定配方不符。")
             capture.recipe = {
-                "operation": "edit", "model": "qwen-image-2.1-standard",
+                "operation": "text-to-image" if official else "edit",
+                "model": "krea-2-official-turbo-fp8" if official else "qwen-image-2.1-standard",
                 "weights": [{"role": role, "sha256": hashes[role]} for role in ("dit", "encoder", "vae")],
                 "loras": [{"sha256": hashes["lora"], "model_strength": lora, "text_strength": 0}] if lora else [],
                 "source_size": None, "scale": None, "output_size": [options["width"], options["height"]],
                 "settings": {"seed": options["seed"], "steps": options["steps"], "compute_dtype": None,
-                             "cfg": 1, "sampler": "euler", "scheduler": "simple", "denoise": 1,
-                             "reference_resolution": options["resolution"],
+                             "cfg": 1, "sampler": "euler", "scheduler": krea.SCHEDULE if official else "simple", "denoise": 1,
+                             "reference_resolution": options.get("resolution"),
                              "references": [picture["sha256"] for picture in pictures],
                              "prompt_sha256": hashlib.sha256(options["prompt"].encode()).hexdigest(),
                              "negative_sha256": hashlib.sha256(b"").hexdigest()},
             }
         work.mkdir(parents=True, exist_ok=False)
-        request = dict(options, pictures=pictures, models=str(self.models), encoder=str(weights[ENCODER]),
-                       output=str(work / "result.png"), work=str(work), owner=owner, attempt=job["attempts"],
-                       receiptRecipe=recipe)
+        request = dict(options, pictures=pictures, output=str(work / "result.png"), work=str(work),
+                       owner=owner, attempt=job["attempts"], receiptRecipe=recipe)
+        if official:
+            request["modelAssets"] = model_assets
+        else:
+            request.update(models=str(self.models), encoder=str(weights[ENCODER]))
         if options.get("qwenNativeProfile") == NATIVE_PROFILE:
             vae_file = weights[VAE].resolve(strict=True)
             stamp = stat_key(vae_file)
@@ -243,7 +285,7 @@ class NativeImageAdapter:
             }
         atomic_write_json(work / "request.json", request)
         command = [str(self.python), "-I", "-B", "-X", "utf8", str(self.worker), str(self.engine), str(os.getpid())]
-        if not run_worker(command, work, grant, cancel, report, "Qwen", dict(os.environ)):
+        if not run_worker(command, work, grant, cancel, report, "Krea 2 Turbo" if official else "Qwen", dict(os.environ)):
             return None
         with timed_parent(capture, "save_verify_ms"):
             size = options["width"], options["height"]

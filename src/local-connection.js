@@ -51,7 +51,8 @@ async function probeReadiness({ fetchImpl = fetch, signal } = {}) {
     const image = health.executors?.['native-h3-image'];
     const ready = image?.registered === true && image.recipe === 'qwen21-standard-edit-40-v1';
     return { online: false, backendOnline: true, unifiedNative: true, comfyEnabled: false,
-      nativeQwen: { ready, missing: ready ? [] : [image?.reason || '未配置独立 Qwen 标准版执行器'] },
+      nativeQwen: image?.standard || { ready, missing: ready ? [] : [image?.reason || '未配置独立 Qwen 标准版执行器'] },
+      nativeKrea: image?.kreaTurbo,
       state: 'unified_native', label: '独立工作台已连接', executors: health.executors || {}, metrics: { ...EMPTY_METRICS } };
   }
   if (health.native3dOnly === true) {

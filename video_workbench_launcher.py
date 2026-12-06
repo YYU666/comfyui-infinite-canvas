@@ -1132,15 +1132,17 @@ def configure_generation(server, enabled, *, drivers=None, leases=None, device=N
             if locations and not missing:
                 drivers[VideoAdapter.backend_id] = VideoAdapter(server.project_store, runtime_dir() / "h3-video-jobs", *locations)
         image_reason = None
-        if "native-h3-image" not in drivers and os.environ.get("REFMUSE_QWEN_IMAGE") == "1":
+        if ("native-h3-image" not in drivers and
+                (os.environ.get("REFMUSE_QWEN_IMAGE") == "1" or os.environ.get("REFMUSE_KREA2_TURBO") == "1")):
             from native_h3_image import configured_native_image
             candidate = configured_native_image(server.project_store, runtime_dir() / "qwen-image-jobs",
                                                 comfy_enabled=False, native3d_only=False)
-            lacks = candidate.missing()
-            if lacks:
-                image_reason = "独立 Qwen 配置或权重缺失：" + "、".join(lacks)
-            else:
-                drivers[candidate.backend_id] = candidate
+            if candidate:
+                lacks = candidate.missing() if candidate.qwen_enabled else []
+                if candidate.krea is not None or not lacks:
+                    drivers[candidate.backend_id] = candidate
+                else:
+                    image_reason = "独立 Qwen 配置或权重缺失：" + "、".join(lacks)
         from native3d_pixal_executor import PixalExecutor, PixalReadback
         if PixalExecutor.backend_id not in drivers:
             drivers[PixalExecutor.backend_id] = PixalExecutor(runtime_dir() / "unified-3d-attempts", server.project_store)

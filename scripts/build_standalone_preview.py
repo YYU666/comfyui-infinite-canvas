@@ -22,6 +22,8 @@ INTEGRATION_PACKAGE = "Refmuse-0.1.0-T04-review-only-windows.zip"
 NODE_CANDIDATE_VERSION = "0.1.0"
 NODE_CANDIDATE_BASE = "99667dcfb17fe453937c448bb17a993c658661f3"
 NODE_CANDIDATE_PACKAGE = "Refmuse-0.1.0-T04B-review-only-windows.zip"
+KREA_CANDIDATE_BASE = "5ff9c6dd1cf6b8ad3ec9b30a0a5801616169ae16"
+KREA_CANDIDATE_PACKAGE = "Refmuse-0.1.1-T07-review-only-windows.zip"
 WORKER_BRIDGE = frozenset({
     "attrs", "jsonschema", "jsonschema-specifications", "referencing", "rpds-py", "typing-extensions",
 })
@@ -101,12 +103,14 @@ def verify_members(members):
             raise RuntimeError("Review potential private content in " + name)
 
 
-def build(output, *, integration_candidate=False, node_candidate=False):
+def build(output, *, integration_candidate=False, node_candidate=False, krea_candidate=False):
     expected = INTEGRATION_VERSION if integration_candidate else VERSION
     base = INTEGRATION_BASE if integration_candidate else BASE
     package_name = INTEGRATION_PACKAGE if integration_candidate else PACKAGE
     if node_candidate:
         expected, base, package_name = NODE_CANDIDATE_VERSION, NODE_CANDIDATE_BASE, NODE_CANDIDATE_PACKAGE
+    if krea_candidate:
+        base, package_name = KREA_CANDIDATE_BASE, KREA_CANDIDATE_PACKAGE
     if git("status", "--porcelain=v1"):
         raise RuntimeError("Package only a clean committed candidate.")
     head = git("rev-parse", "HEAD").decode().strip()
@@ -181,5 +185,7 @@ if __name__ == "__main__":
     profile = parser.add_mutually_exclusive_group()
     profile.add_argument("--integration-candidate", action="store_true", help="Build the local T04 review archive, not the public release.")
     profile.add_argument("--node-candidate", action="store_true", help="Build the local T04B review archive.")
+    profile.add_argument("--krea-candidate", action="store_true", help="Build the local T07 review archive.")
     args = parser.parse_args()
-    build(args.output, integration_candidate=args.integration_candidate, node_candidate=args.node_candidate)
+    build(args.output, integration_candidate=args.integration_candidate, node_candidate=args.node_candidate,
+          krea_candidate=args.krea_candidate)

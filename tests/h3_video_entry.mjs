@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { parse } from '@babel/parser';
 import { submitNativeVideo, supportsNativeVideo } from '../src/native-h3-video.js';
+import { isNativeKreaTurbo, nativeKreaIssue, prepareNativeKreaTurbo } from '../src/native-krea-turbo.js';
 import { registerCanvasMcp, describeNodeModels } from '../src/canvas-mcp.js';
 import { persistentCanvas } from '../src/auto-save.js';
 import { hydrateProjectMedia } from '../src/canvas-thumbnails.js';
@@ -52,7 +53,7 @@ const ctx = { describeNodeModels, project, server, nodesRef, edgesRef, setNodes,
   mediaWritesRef: { current: new Set() }, generationAttemptsRef: { current: {
     begin: () => 1, cancel: () => 2, assert: () => {}, isCurrent: () => true } },
   localImageJobsRef: { current: new Map() }, clientId: 'contract-page',
-  flushSync: fn => fn(), submitNativeVideo, cancelGeneration,
+  flushSync: fn => fn(), submitNativeVideo, cancelGeneration, isNativeKreaTurbo, prepareNativeKreaTurbo,
   completedJobsRef: { current: new Set() }, extractVideos, selectCompletedVideo, isH3Image: () => false,
   findFreePosition: () => ({ x: 540, y: 0 }), uid: () => 'media-' + job?.executionId,
   resolveCanvasCompletion, addEdge: (edge, edges) => edges.concat(edge) };
@@ -89,7 +90,8 @@ if (mode === 'finish') {
     const el = find(ast, n => n.type === 'JSXOpeningElement' && n.attributes.some(
       a => a.name?.name === 'className' && a.value?.value === 'send-button node-generate'));
     const disabled = bind(el.attributes.find(a => a.name?.name === 'disabled').value.expression,
-      { serverOnline: false, nativeVideoReady: supportsNativeVideo(server), nativeQwen: null, mode: node.data.mode });
+      { serverOnline: false, nativeVideoReady: supportsNativeVideo(server), nativeQwen: null, mode: node.data.mode,
+        officialKrea: isNativeKreaTurbo(node.data), kreaIssue: nativeKreaIssue(server.nativeKrea) });
     assert.equal(disabled, false);
     await bind(el.attributes.find(a => a.name?.name === 'onClick').value.expression, { generateNode, id: node.id })();
   }
