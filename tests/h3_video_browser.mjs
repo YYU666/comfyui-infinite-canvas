@@ -5,13 +5,17 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { chromium } from '../test-browser.mjs';
 import { PROJECT_SESSION_KEY } from '../src/project-session.js';
+import { KREA_TURBO } from '../src/native-krea-turbo.js';
 
 const input = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
 const read = async () => JSON.parse((await input.next()).value);
 const { project, health, mode, job } = await read();
 const origin = 'https://h3-fixture.test';
-const image = mode.startsWith('browser-qwen');
+const krea = mode.startsWith('browser-krea');
+const image = krea || mode.startsWith('browser-qwen');
+const imageReopen = image && mode.endsWith('-reopen');
 const pixal = mode.startsWith('browser-3d-pixal');
+const legacyHost = mode === 'browser-h3-legacy-host';
 const sourceId = pixal ? 'surface' : image ? 'generator' : 'g';
 const dist = path.resolve(process.env.H3_TEST_DIST_DIR);
 let last = Promise.resolve();
@@ -57,6 +61,12 @@ try {
     if (pixal && req.method()==='PUT' && p.includes('/assets/')) {
       const {code,data}=await rpc('upload',p,req.postDataBuffer().toString('base64'),Number(req.headers()['if-match']),req.headers()['content-type']);
       return json(data,code);
+    }
+    if (mode === 'browser-3d-pixal-cpu-preflight' && p === '/api/native3d/processing/jobs' && req.method() === 'POST') {
+      submitted++;
+      const { code, data } = await rpc('native-post', p, req.postDataJSON());
+      assert.equal(code, 422);
+      return json(data, code);
     }
     if (pixal && p.startsWith('/api/native3d/') && !p.includes('/files/')) {
       const {code,data}=await rpc('native',p+url.search);
@@ -118,8 +128,9 @@ try {
     } while (Date.now() < end);
     throw new Error('Timed out waiting for current canvas: ' + JSON.stringify(state));
   }
-  await waitForCanvas(({ server }) => server?.backendOnline === true && server.unifiedNative === true
-    && (!image || server.nativeQwen?.ready === true));
+  await waitForCanvas(({ server }) => legacyHost ? server?.label === '请连接独立工作台服务'
+    : server?.backendOnline === true && server.unifiedNative === true
+      && (!image || (krea ? server.nativeKrea?.ready === true : server.nativeQwen?.ready === true)));
   if (pixal) {
     const invoke = (name,args) => page.evaluate(async ({name,args}) => JSON.parse(await window.tools.get(name).execute(args)),{name,args});
     const ports=['image','viewRight','viewRear','viewLeft','viewLid','viewBase'];
@@ -139,7 +150,13 @@ try {
       await new Promise(resolve=>setTimeout(resolve,60));
     }
     assert.ok(caps.capabilities?.unifiedNative,JSON.stringify(caps));
-    if (mode==='browser-3d-pixal-reopen') {
+    if (mode === 'browser-3d-pixal-cpu-preflight') {
+      await card.getByRole('button', {name:'分析模型', exact:true}).click();
+      const warning = card.locator('.native3d-error').filter({hasText:/材质 2 个.*primitive 2 个/}).first();
+      await warning.waitFor();
+      assert.equal(submitted, 1);
+      result = {submitted, warning:await warning.innerText(), forbidden};
+    } else if (mode==='browser-3d-pixal-reopen') {
       await waitForCanvas(state=>state.nodes[0].nativeJobId===job.failedJob&&state.nodes[0].status==='failed');
       const archived=page.locator('[data-id="legacy-pixal"] .native3d-node');
       await archived.getByText('历史单视角节点 · 可查看已有结果').waitFor({state:'attached'});
@@ -206,10 +223,20 @@ try {
     }
     assert.deepEqual(forbidden,[]);
     assert.deepEqual(errors,[]);
-  } else if (mode === 'browser-qwen-reopen') {
+  } else if (imageReopen) {
     enqueued = job.id;
-  } else if (mode === 'browser-h3-dependencies') {
-    const reason = health.executors['native-h3-video'].reason;
+  } else if (legacyHost) {
+    const response = await page.evaluate(async nodeId =>
+      JSON.parse(await window.tools.get('canvas_generate_node').execute({ nodeId, wait: false })), sourceId);
+    assert.equal(response.ok, false, JSON.stringify(response));
+    assert.match(response.error, /请连接独立工作台服务/);
+    assert.equal(submitted, 0);
+    assert.deepEqual(forbidden, []);
+    result = { submitted, forbidden };
+  } else if (mode === 'browser-h3-dependencies' || mode === 'browser-pi-h3-missing') {
+    const slot = health.executors['native-h3-video'];
+    const reason = mode === 'browser-h3-dependencies' ? slot.reason
+      : slot.recipes[project.canvas.nodes.find(node => node.id === sourceId).data.nativeVideoRecipe].reason;
     const source = page.getByTestId('rf__node-' + sourceId);
     await source.getByRole('status').waitFor();
     assert.equal(await source.getByRole('status').innerText(), reason);
@@ -221,12 +248,18 @@ try {
     const response = await page.evaluate(async nodeId =>
       JSON.parse(await window.tools.get('canvas_generate_node').execute({ nodeId, wait: false })), sourceId);
     assert.equal(response.ok, false, JSON.stringify(response));
-    assert.match(JSON.stringify(response), /jsonschema/);
+    assert.ok(response.error?.includes(reason), JSON.stringify(response));
     assert.equal(submitted, 0);
     assert.deepEqual(forbidden, []);
     assert.deepEqual(errors, []);
     result = { visibleReason: reason, buttonDisabled: true, agentRejected: true, submitted, forbidden };
   } else if (mode.includes('-agent')) {
+    if (krea && !mode.endsWith('-reject')) {
+      const choice = await page.evaluate(async ({ nodeId, model }) =>
+        JSON.parse(await window.tools.get('canvas_pick_image_model').execute({ nodeId, model })),
+        { nodeId: sourceId, model: KREA_TURBO });
+      assert.equal(choice.ok, true, JSON.stringify(choice));
+    }
     const response = await page.evaluate(async nodeId =>
       JSON.parse(await window.tools.get('canvas_generate_node').execute({ nodeId, wait: false })), sourceId);
     if (mode.endsWith('-reject')) {
@@ -239,6 +272,10 @@ try {
     }
   } else {
     await page.locator('[data-id="' + sourceId + '"] .generator-subline').click();
+    if (krea) {
+      await page.locator('.creator-toolbar:visible').getByLabel('生图模型').selectOption(KREA_TURBO);
+      await page.getByText('官方权重校验通过 · 仅文生图 · 768 × 768', { exact: true }).waitFor();
+    }
     await page.locator('.creator-toolbar:visible button.node-generate').click({ timeout: 10000 });
   }
   if (result) {
@@ -263,7 +300,7 @@ try {
     }
     const card = saved.canvas.nodes.find(isResult);
     assert.ok(card, JSON.stringify({ errors, stages: [...stages], submitted, source: saved.canvas.nodes[0].data }));
-    assert.equal(submitted, mode === 'browser-qwen-reopen' ? 0 : 1);
+    assert.equal(submitted, imageReopen ? 0 : 1);
     if (image) {
       const snapshot = (await rpc('snapshot')).data;
       for (let i = 0; i < 2; i++) {

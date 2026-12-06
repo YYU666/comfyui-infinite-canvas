@@ -7,6 +7,7 @@ import { normalizeVideoEditDocument, defaultVideoEditDocument, VIDEO_EDIT_VIDEO_
 import { probeVideoAsset, analyzeVideoInput } from './video-edit-runtime';
 import VideoPresentationEditor from './VideoPresentationEditor';
 import OpenMotionPanel from './OpenMotionPanel';
+import { standalonePreview } from './standalone-preview.js';
 import { normalizeMotionCanvasPreview } from './motion-canvas-pilot';
 
 const MotionCanvasPilot = lazy(() => import('./MotionCanvasPilot'));
@@ -201,7 +202,7 @@ export default function VideoEditorPanel({ id, data, state, actions, onClose }) 
         <button aria-pressed={view === 'timeline'} onClick={() => setView('timeline')}>剪辑</button>
         <button aria-pressed={view === 'presentation'} onClick={() => setView('presentation')}>演示轨{presentation.length > 0 && ` · ${presentation.length} 页`}</button>
         <button aria-pressed={view === 'motion-canvas'} onClick={() => setView('motion-canvas')}>Motion Canvas</button>
-        <button aria-pressed={view === 'openmotion'} onClick={() => setView('openmotion')}>OpenMotion{data.openMotion?.resultAssetPath ? ' · 已回传' : ''}</button>
+        {!standalonePreview && <button aria-pressed={view === 'openmotion'} onClick={() => setView('openmotion')}>OpenMotion{data.openMotion?.resultAssetPath ? ' · 已回传' : ''}</button>}
         {state.resultUrl && <button aria-pressed={view === 'playback'} onClick={() => setView('playback')}>播放成片</button>}
       </nav><span />
         <button onClick={undo} title="撤销 (Ctrl+Z)" disabled={locked}><Undo2 size={14} /></button><button onClick={redo} title="重做 (Ctrl+Shift+Z)" disabled={locked}><Redo2 size={14} /></button>
@@ -213,7 +214,7 @@ export default function VideoEditorPanel({ id, data, state, actions, onClose }) 
           <MotionCanvasPilot plan={motionPreview} url={motionUrl} />
         </Suspense> :
         <p className="motion-canvas-pilot-message">{motionPreview ? '预览的源素材已更换，请让 Agent 重新按旁白安排动效。' : '连接视频后，请让 Agent 按口播生成 Motion Canvas 同步预览。'}</p>)}
-      {view === 'openmotion' && <OpenMotionPanel id={id} data={data} actions={actions} locked={locked} />}
+      {!standalonePreview && view === 'openmotion' && <OpenMotionPanel id={id} data={data} actions={actions} locked={locked} />}
       {view === 'playback' && <main className="video-edit-playback">
         <video controls playsInline preload="metadata" src={state.resultUrl} />
         {data.editResultDocument !== JSON.stringify(data.editDocument) && <small>当前播放上次导出的成片。</small>}
@@ -237,7 +238,7 @@ export default function VideoEditorPanel({ id, data, state, actions, onClose }) 
           {VIDEO_EDIT_VIDEO_PORTS.some((slot) => state.inputs[slot]) && <>
             <h4>自动剪辑</h4>
             <label>检测内容<select disabled={locked} value={cutMode} onChange={(event) => { setCutMode(event.target.value); setSuggestion(null); setAnalysisError(''); }}>
-              <option value="black">黑场</option><option value="silence">静音</option><option value="transcript">语音转写</option>
+              <option value="black">黑场</option><option value="silence">静音</option>{!standalonePreview && <option value="transcript">语音转写</option>}
             </select></label>
             <small>{{
               black: '检测至少 1.2 秒的黑场，剪除时会同步剪掉对应原声。',

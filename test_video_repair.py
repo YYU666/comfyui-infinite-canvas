@@ -20,6 +20,31 @@ class RepairTests(TestCase):
         for bad in [{**SETTINGS, 'path': '../forbidden'}, {**SETTINGS, 'start': -1}, {**SETTINGS, 'end': 0}, {**SETTINGS, 'rect': {'x': .9, 'y': .9, 'width': .2, 'height': .2}}]:
             with self.assertRaises(RepairDocumentError): normalize_repair_document(bad)
 
+    def test_native_video_resolves_without_import_but_unregistered_asset_does_not(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = ProjectStore(root / 'projects', 'repair-path-test')
+        self.addCleanup(store.close)
+        project_id = store.create('Repair paths')['id']
+        outputs = store.native_output_folder(project_id)
+        source = outputs / f"H3_Video_{'a' * 32}.mp4"
+        source.write_bytes(b'fixture')
+        jobs = VideoRepairJobs(root / 'jobs', store)
+        self.addCleanup(jobs.close)
+        request = {'projectId': project_id, 'nodeId': 'repair', 'settings': SETTINGS}
+        relative = f'outputs/{source.name}'
+        self.assertFalse(store.get(project_id)['assets'])
+        self.assertEqual(jobs._request({**request, 'source': relative})[1], source)
+        for relative, code in (
+            (f"outputs/H3_Video_{'b' * 32}.mp4", 'NOT_FOUND'),
+            (f"outputs/H3_Video_{'a' * 32}.webm", 'BAD_REQUEST'),
+            (f'outputs/../{source.name}', 'BAD_REQUEST'),
+            (f"assets/{'a' * 64}.mp4", 'BAD_REQUEST'),
+        ):
+            with self.subTest(relative=relative):
+                with self.assertRaises(StoreError) as error:
+                    jobs._request({**request, 'source': relative})
+                self.assertEqual(error.exception.code, code)
+
     def test_real_cpu_export_preview_audio_and_versioned_jobs(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)

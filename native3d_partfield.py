@@ -10,7 +10,9 @@ import subprocess
 import sys
 import os
 from contextlib import contextmanager
+from tempfile import TemporaryDirectory
 import numpy as np
+from native3d_worker_process import OwnedProcess
 
 CHECKPOINT_SHA='463efc8a3afd3913142aa025e0125c00f16ef452b8de6a132ebe32bbe7877ee4'
 ADAPTER_SHA='baa102f37faf5ac13909f05a8bc57a449cee5f3424deaf5ec5781ff1834a96e3'
@@ -85,6 +87,25 @@ def verify_samples(high,path,receipt,high_sha):
     if not all(np.isfinite(data[key]).all() for key in data.files):raise ValueError('Nonfinite high sample cache')
     return {key:data[key].copy() for key in data.files}
 
+INFERENCE_TIMEOUT = 900
+CLUSTER_TIMEOUT = 180
+WORKER_TIMEOUT_EXIT = 75
+
+
+def _run_worker(command, log_path, timeout, label):
+    with log_path.open('w', encoding='utf-8') as log:
+        try:
+            with OwnedProcess(command, stdout=log, stderr=subprocess.STDOUT,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as worker:
+                code = worker.process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f'{label} timed out after {timeout}s; private job log retained') from exc
+    if code == WORKER_TIMEOUT_EXIT:
+        raise TimeoutError(f'{label} timed out after {timeout}s; private job log retained')
+    if code:
+        raise RuntimeError(f'{label} failed (exit {code}); private job log retained')
+
+
 def infer_features(samples,output,*,gpu_authorized=False,config=None):
     if not gpu_authorized:raise ValueError('PartField GPU resource reservation required')
     ready=readiness(config)
@@ -93,10 +114,17 @@ def infer_features(samples,output,*,gpu_authorized=False,config=None):
     if sha(paths['checkpointPath'])!=CHECKPOINT_SHA:raise ValueError('PartField checkpoint identity changed')
     runtime_config=Path(output).parent/'partfield-runtime.json'
     runtime_config.write_text(canonical({k:str(v) for k,v in paths.items()}),encoding='utf-8')
-    command=[str(paths['pythonExecutable']),'-u',str(Path(__file__).resolve()),'--infer',str(Path(samples).resolve()),str(Path(output).resolve()),str(runtime_config.resolve())]
-    with _gpu_reservation(),(Path(output).parent/'partfield-worker.log').open('w',encoding='utf-8') as log:
-        result=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=900,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    if result.returncode:raise RuntimeError('PartField worker failed; private job log retained')
+    output = Path(output)
+    with _gpu_reservation(), TemporaryDirectory(prefix='partfield-infer-', dir=output.parent) as staging:
+        candidate = Path(staging) / 'features.npy'
+        command = [str(paths['pythonExecutable']), '-u', str(Path(__file__).resolve()), '--infer',
+                   str(Path(samples).resolve()), str(candidate.resolve()), str(runtime_config.resolve())]
+        _run_worker(command, output.parent / 'partfield-worker.log', INFERENCE_TIMEOUT, 'PartField inference')
+        values = np.load(candidate, allow_pickle=False)
+        if values.shape != (32768, 448) or not np.isfinite(values).all():
+            raise ValueError('Invalid PartField inference')
+        candidate.replace(output)
+
 
 def _check_gpu_idle():
     """Advisory headroom check; never claims exclusive GPU/Comfy reservation."""
@@ -197,13 +225,18 @@ def _gpu_reservation():
 def cluster_features(features,output,count,config):
     if count not in (4,8,12):raise ValueError('Unsupported partition count')
     paths=_paths(config)
-    command=[str(paths['pythonExecutable']),'-u',str(Path(__file__).resolve()),'--cluster',str(Path(features).resolve()),str(Path(output).resolve()),str(count)]
-    with (Path(output).parent/'partfield-cluster.log').open('w',encoding='utf-8') as log:
-        result=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=180,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-    if result.returncode:raise RuntimeError('PartField CPU clustering failed; private job log retained')
-    labels=np.load(output,allow_pickle=False)
-    if labels.shape!=(32768,) or not np.issubdtype(labels.dtype,np.integer) or labels.min()<0 or labels.max()>=count:raise ValueError('Invalid high partition cache')
+    output = Path(output)
+    with TemporaryDirectory(prefix='partfield-cluster-', dir=output.parent) as staging:
+        candidate = Path(staging) / 'labels.npy'
+        command = [str(paths['pythonExecutable']), '-u', str(Path(__file__).resolve()), '--cluster',
+                   str(Path(features).resolve()), str(candidate.resolve()), str(count)]
+        _run_worker(command, output.parent / 'partfield-cluster.log', CLUSTER_TIMEOUT, 'PartField CPU clustering')
+        labels = np.load(candidate, allow_pickle=False)
+        if labels.shape != (32768,) or not np.issubdtype(labels.dtype, np.integer) or labels.min() < 0 or labels.max() >= count:
+            raise ValueError('Invalid high partition cache')
+        candidate.replace(output)
     return labels.astype(np.int32)
+
 
 def high_evidence(high,high_sha,cache_root,*,gpu_authorized=False,verified_cache=None,progress=None,config=None):
     """Return verified samples/features. verified_cache is trusted server config only."""
@@ -252,7 +285,7 @@ def _worker(samples,output,config_path):
     import partfield_adapter
     partfield_adapter.SOURCE=runtime/'source';partfield_adapter.CHECKPOINT=paths['checkpointPath']
     sys.path.insert(0,str(runtime/'source'))
-    private_cache=Path(output).parent/'runtime-cache';private_cache.mkdir(exist_ok=True)
+    private_cache=Path(config_path).parent/'runtime-cache';private_cache.mkdir(exist_ok=True)
     for key in ('TEMP','TMP','TORCH_HOME','HF_HOME','PIP_CACHE_DIR'):os.environ[key]=str(private_cache)
     load_model=partfield_adapter.load_model
     _check_gpu_idle()
@@ -261,7 +294,10 @@ def _worker(samples,output,config_path):
     started=time.monotonic();process=psutil.Process()
     def monitor():
         while True:
-            if time.monotonic()-started>900 or process.memory_info().rss>12*1024**3:os._exit(74)
+            if time.monotonic() - started > INFERENCE_TIMEOUT:
+                os._exit(WORKER_TIMEOUT_EXIT)
+            if process.memory_info().rss > 12 * 1024**3:
+                os._exit(74)
             time.sleep(.25)
     threading.Thread(target=monitor,daemon=True).start()
     torch.set_num_threads(8);torch.manual_seed(0);np.random.seed(0)

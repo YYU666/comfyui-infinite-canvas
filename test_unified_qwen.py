@@ -180,12 +180,25 @@ class QwenBoundary(VideoFixture):
         self.assertTrue(process.is_running())
         self.assertIsNone(self.q.get(video_id)["executionId"])
         self.assertFalse(self.driver.scratch.exists())
+
+        video_entries = {}
+        clean_attempt = self.driver._clean_attempt
+
+        def capture_video_entry(attempt):
+            try:
+                video_entries[attempt.name] = json.loads((attempt / "entered.json").read_bytes())
+            finally:
+                clean_attempt(attempt)
+
+        self.enterContext(patch.object(self.driver, "_clean_attempt", side_effect=capture_video_entry))
         allowed = time.monotonic()
         (folder / "allow-exit").touch()
         self.wait_job(image_id, "cancelled")
         success = self.wait_job(video_id, "done")
-        video_entered = json.loads((self.driver.scratch / success["executionId"] / "entered.json").read_bytes())
+        video_run = success["executionId"]
+        video_entered = video_entries[video_run]
         self.assertGreaterEqual(video_entered["at"], allowed)
+        self.assertFalse((self.driver.scratch / video_run / "entered.json").exists())
         self.assertFalse(process.is_running())
         self.entry("finish", success, project_id=self.id)
         self.assertEqual(self.entry("cold", project_id=self.id)["videoReceipt"]["owner"]["jobId"], video_id)

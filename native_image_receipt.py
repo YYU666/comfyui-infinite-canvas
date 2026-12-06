@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from native_qwen_recipe import PROJECT_IMAGE
+import native_krea_turbo as krea
 
 HEX = re.compile(r"[0-9a-f]{64}")
 RUN = re.compile(r"[0-9a-f]{32}")
@@ -17,6 +18,7 @@ OUTPUT = re.compile(r"(?:H3_Image|Qwen21_Image)_([a-f0-9]{32})\.png")
 MAX_BYTES = 16384
 # Keep the on-disk v1 vocabulary independent of future runner defaults.
 V1_WEIGHTS = {
+    krea.MODEL: [Path(name).name for name, _, _ in krea.FILES.values()],
     "h3_image": [
         "minimax_h3_image_pruned_int8_convrot.safetensors",
         "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
@@ -59,6 +61,13 @@ def make_recipe(job, opts, run, refs, pictures):
     """Project only known fields from the frozen, validated workflow before dispatch."""
     graph = job["workflow"]
     variant = opts.get("qwenVariant")
+    if opts.get("imageFamily") == krea.MODEL:
+        return dict(schema=1, executor="native-krea2-turbo", family=krea.MODEL,
+                    node=job["nodeId"], job=job["id"], run=run, seed=opts["seed"], steps=krea.STEPS,
+                    sampler="euler", schedule=krea.SCHEDULE, cfg=krea.CFG, width=opts["width"], height=opts["height"],
+                    promptSha256=hashlib.sha256(opts["prompt"].encode()).hexdigest(), workflowSha256=digest(graph),
+                    weights=V1_WEIGHTS[krea.MODEL], weightsSha256=[sha for _, _, sha in krea.FILES.values()],
+                    sigmasSha256=krea.SIGMAS_SHA256, lora=None, inputs=[])
     if opts.get("imageFamily") == "krea2" or not graph:
         return None
     recipe = dict(
@@ -121,9 +130,12 @@ def validate(body):
         "inputs",
         "outputSha256",
     }
+    official = isinstance(body, dict) and body.get("family") == krea.MODEL
+    if official:
+        keys.update(("weightsSha256", "sigmasSha256"))
     if (
         not isinstance(body, dict)
-        or set(body) != keys
+        or set(body) - {"paintMask"} != keys
         or type(body["schema"]) is not int
         or body["schema"] != 1
     ):
@@ -131,10 +143,14 @@ def validate(body):
     family = body["family"]
     if family not in V1_WEIGHTS:
         raise ValueError("未知模型")
-    if body["weights"] != V1_WEIGHTS[family] or body["executor"] != (
-        "native-h3-image" if family == "h3_image" else "native-qwen21"
-    ):
+    executor = {krea.MODEL: "native-krea2-turbo", "h3_image": "native-h3-image"}.get(family, "native-qwen21")
+    if body["weights"] != V1_WEIGHTS[family] or body["executor"] != executor:
         raise ValueError("模型与执行器不一致")
+    if official and (body["weightsSha256"] != [sha for _, _, sha in krea.FILES.values()]
+                     or body["sigmasSha256"] != krea.SIGMAS_SHA256 or body["lora"] is not None
+                     or body["inputs"] != [] or body["steps"] != krea.STEPS
+                     or (body["width"], body["height"]) != (krea.WIDTH, krea.HEIGHT)):
+        raise ValueError("官方 Krea 模型身份、采样或参考输入与固定配方不符")
     if not all(ID.fullmatch(body[k]) for k in ("node", "job")) or not RUN.fullmatch(
         body["run"]
     ):
@@ -154,7 +170,7 @@ def validate(body):
     if (
         body["sampler"] != "euler"
         or body["cfg"] != 1
-        or body["schedule"] != ("qwen-turbo-8" if family == "turbo" else "simple")
+        or body["schedule"] != {krea.MODEL: krea.SCHEDULE, "turbo": "qwen-turbo-8"}.get(family, "simple")
     ):
         raise ValueError("无效采样配方")
     if any(
@@ -181,6 +197,12 @@ def validate(body):
         raise ValueError("无效 LoRA")
     if not isinstance(body["inputs"], list) or len(body["inputs"]) > 10:
         raise ValueError("无效参考列表")
+    if "paintMask" in body:
+        mask = body["paintMask"]
+        if (family != "standard" or not isinstance(mask, dict) or set(mask) != {"asset", "sha256"}
+                or not re.fullmatch(r"assets/[a-f0-9]{64}\.png", mask["asset"])
+                or not HEX.fullmatch(mask["sha256"]) or Path(mask["asset"]).stem != mask["sha256"]):
+            raise ValueError("无效局部遮罩")
     for ref in body["inputs"]:
         if (
             not isinstance(ref, dict)
@@ -297,14 +319,12 @@ def inspect(store, project, node_id):
 
         output = check("outputs/" + name, body["outputSha256"])
         inputs = [check(entry["asset"], entry["sha256"]) for entry in body["inputs"]]
-        status = (
-            "matched"
-            if output == "matched" and all(s == "matched" for s in inputs)
-            else "incomplete"
-            if "mismatch" not in (output, *inputs)
-            else "mismatch"
-        )
-        return dict(status=status, output=output, inputs=inputs, recipe=body)
+        mask = body.get("paintMask")
+        mask_status = check(mask["asset"], mask["sha256"]) if mask else None
+        states = [output, *inputs, *([mask_status] if mask else [])]
+        status = "matched" if all(state == "matched" for state in states) else "mismatch" if "mismatch" in states else "incomplete"
+        return dict(status=status, output=output, inputs=inputs, recipe=body,
+                    **({"paintMask": mask_status} if mask else {}))
     except (
         KeyError,
         TypeError,

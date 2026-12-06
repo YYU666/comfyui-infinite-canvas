@@ -85,7 +85,10 @@ class Native3DJobsTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 'NATIVE3D_FBX_NOT_READY')
         with patch('native3d_jobs.fbx_capabilities', return_value={'available': True, 'scope': 'bounded fixture'}):
             self.assertIn('.fbx', self.jobs.capabilities()['sourceFormats'])
-            job = self.jobs.submit(self.payload)
+            with self.assertRaises(StoreError) as error:
+                self.jobs.submit(self.payload)
+            self.assertEqual(error.exception.code, 'NATIVE3D_FBX_PREFLIGHT_REQUIRED')
+            job = self.jobs.submit({**self.payload, 'operation': 'inspect_fbx'})
         request = json.loads((self.root/'jobs'/job['id']/'request.json').read_text())
         self.assertEqual(Path(request['sourcePath']).suffix, '.fbx')
         self.assertEqual(Path(request['sourcePath']).read_bytes(), b'opaque FBX asset')
@@ -115,6 +118,145 @@ class Native3DJobsTests(unittest.TestCase):
         thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertEqual('cancelled', self.jobs.get(job['id'])['status'])
+    def test_submission_staging_does_not_block_job_reads(self):
+        import threading
+
+        first = self.jobs.submit(self.payload)
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+        read_completed = threading.Event()
+        errors = []
+
+        def slow_capabilities():
+            probe_entered.set()
+            if not release_probe.wait(5):
+                raise TimeoutError('Test did not release the simulated dependency probe')
+            return capabilities
+
+        def submit():
+            try:
+                self.jobs.submit({**self.payload, 'opId': 'slow_probe'})
+            except Exception as exc:
+                errors.append(exc)
+
+        def read():
+            self.jobs.get(first['id'])
+            read_completed.set()
+
+        capabilities = self.jobs.capabilities()
+        staging = threading.Thread(target=submit)
+        reader = threading.Thread(target=read)
+        with patch.object(self.jobs, 'capabilities', side_effect=slow_capabilities):
+            staging.start()
+            try:
+                self.assertTrue(probe_entered.wait(5))
+                reader.start()
+                self.assertTrue(read_completed.wait(1))
+            finally:
+                release_probe.set()
+                staging.join(5)
+                if reader.ident is not None:
+                    reader.join(5)
+        self.assertFalse(staging.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_cancel_during_result_verification_prevents_publication(self):
+        import threading
+
+        job = self.jobs.submit(self.payload)
+        verifying = threading.Event()
+        resume = threading.Event()
+        cancel_completed = threading.Event()
+        safe_file = self.jobs._safe_file
+
+        def slow_safe_file(*args):
+            verifying.set()
+            if not resume.wait(5):
+                raise TimeoutError('Test did not release result verification')
+            return safe_file(*args)
+
+        def cancel():
+            self.jobs.cancel(job['id'])
+            cancel_completed.set()
+
+        runner = threading.Thread(target=self.jobs._run, args=(self.jobs.jobs[job['id']],))
+        canceller = threading.Thread(target=cancel)
+        with patch.object(self.jobs, '_safe_file', side_effect=slow_safe_file):
+            runner.start()
+            try:
+                self.assertTrue(verifying.wait(5))
+                canceller.start()
+                self.assertTrue(cancel_completed.wait(1))
+            finally:
+                resume.set()
+                runner.join(5)
+                if canceller.ident is not None:
+                    canceller.join(5)
+        self.assertFalse(runner.is_alive())
+        after = self.jobs.get(job['id'])
+        self.assertEqual(after['status'], 'cancelled')
+        self.assertNotIn('result', after)
+
+    def test_timeout_reaps_nested_worker_without_publishing_early_result(self):
+        from gpu_lease import alive
+        import threading
+
+        self.config.write_text(json.dumps({'pythonExecutable': sys.executable, 'timeoutSeconds': 2}))
+        self.engine.write_text(
+            "import json,pathlib,subprocess,sys,time,psutil\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "pathlib.Path('child.json').write_text(json.dumps({'pid':child.pid,'created':psutil.Process(child.pid).create_time()}))\n"
+            "pathlib.Path('output/result.json').write_text(json.dumps({'metadata':{},'quality':{},'files':[],'warnings':[]}))\n"
+            "time.sleep(30)\n",
+            encoding='utf-8',
+        )
+        job = self.jobs.submit(self.payload)
+        runner = threading.Thread(target=self.jobs._run, args=(self.jobs.jobs[job['id']],))
+        runner.start()
+        runner.join(10)
+        self.assertFalse(runner.is_alive())
+        child = json.loads((self.jobs.root / job['id'] / 'child.json').read_bytes())
+        self.assertFalse(alive(child))
+        after = self.jobs.get(job['id'])
+        self.assertEqual((after['status'], after['stage']), ('failed', 'timeout'))
+        self.assertNotIn('result', after)
+        self.assertIsNone(self.jobs.active)
+
+    def test_partfield_timeout_discards_staged_feature_output(self):
+        from contextlib import contextmanager
+        from native3d_partfield import infer_features
+
+        samples = self.root / 'sample.npz'
+        features = self.root / 'features.npy'
+        features.write_bytes(b'previous verified file')
+        lifecycle = []
+
+        @contextmanager
+        def reservation():
+            lifecycle.append('claim')
+            try:
+                yield
+            finally:
+                lifecycle.append('release')
+
+        def timeout(command, *_):
+            self.assertEqual(lifecycle, ['claim'])
+            Path(command[-2]).write_bytes(b'partial staged output')
+            raise TimeoutError('PartField inference timed out')
+
+        config = {'runtimePath': str(self.root), 'pythonExecutable': sys.executable,
+                  'checkpointPath': str(self.root / 'checkpoint.bin')}
+        with patch('native3d_partfield.readiness', return_value={'ready': True}), \
+             patch('native3d_partfield.sha', return_value='synthetic'), \
+             patch('native3d_partfield.CHECKPOINT_SHA', 'synthetic'), \
+             patch('native3d_partfield._gpu_reservation', reservation), \
+             patch('native3d_partfield._run_worker', side_effect=timeout):
+            with self.assertRaisesRegex(TimeoutError, 'timed out'):
+                infer_features(samples, features, gpu_authorized=True, config=config)
+        self.assertEqual(lifecycle, ['claim', 'release'])
+        self.assertEqual(features.read_bytes(), b'previous verified file')
+        self.assertEqual(list(self.root.glob('partfield-infer-*')), [])
+
     def test_strict_schema_before_compute(self):
         for operation, parameters in [('analyze', {'shell':'x'}), ('uv', {'padding':33}), ('bake',{'aoSamples':1}), ('ai_lowpoly', {'seed':True})]:
             self.payload.update(operation=operation,parameters=parameters)

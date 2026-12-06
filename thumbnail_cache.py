@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import http.client
 import json
 import os
@@ -16,6 +17,7 @@ from pathlib import Path
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from project_store import StoreError
+from video_edit_ffmpeg import FFmpegError, Runner
 
 VERSION = "webp-640-v2"
 MAX_BYTES = 128 * 1024 * 1024
@@ -123,14 +125,27 @@ class ThumbnailCache:
         asset = _relative(query.get("asset"), nested=True)
         source = self.store.asset_file(project_id, asset)
         before = source.stat()
-        if before.st_size > MAX_BYTES:
+        video = source.suffix.lower() in {".mp4", ".mov", ".webm", ".mkv"}
+        if not video and before.st_size > MAX_BYTES:
             raise StoreError("IMAGE_TOO_LARGE", "图片超过缩略图文件限制。", 413)
         identity = [str(source.resolve()), before.st_size, before.st_mtime_ns, before.st_ctime_ns]
         cached = self._cached(identity)
         if cached:
             return cached
-        with source.open("rb") as stream:
-            result = self._encode(stream, identity)
+        if video:
+            try:
+                frame = Runner().run([
+                    "-protocol_whitelist", "file,pipe", "-threads", "1", "-i", str(source),
+                    "-map", "0:v:0", "-an", "-frames:v", "1",
+                    "-vf", "scale=640:640:force_original_aspect_ratio=decrease:force_divisible_by=2",
+                    "-threads", "1", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1",
+                ], timeout=15)
+                result = self._encode(io.BytesIO(frame), identity)
+            except (FFmpegError, OSError) as error:
+                raise StoreError("THUMBNAIL_FAILED", "无法读取视频封面。", 422) from error
+        else:
+            with source.open("rb") as stream:
+                result = self._encode(stream, identity)
         after = source.stat()
         if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             result.unlink(missing_ok=True)

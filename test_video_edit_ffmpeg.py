@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from fractions import Fraction
 from pathlib import Path
 
@@ -11,11 +12,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from project_store import ProjectStore, StoreError
 from video_edit_api import VideoEditAPI
+from video_edit_ffmpeg import Runner
 from video_edit_jobs import VideoEditJobs
 from video_edit_testmedia import MARK_EVERY, audio_marks, dimensions, has_audio, make_video, read_indices
 
 F24 = {"num": 1, "den": 24}
 F2997 = {"num": 1001, "den": 30000}
+
+
+class RunnerCancellationTests(unittest.TestCase):
+    def test_cancel_during_attach_closes_the_job_before_returning_process(self):
+        runner = Runner(ffmpeg='unused-ffmpeg')
+        process, close_job = mock.Mock(), mock.Mock()
+
+        def attach(child):
+            self.assertIs(child, process)
+            runner.cancel()
+            return close_job
+
+        with (mock.patch('video_edit_ffmpeg.subprocess.Popen', return_value=process),
+              mock.patch('video_edit_ffmpeg.attach_process', side_effect=attach)):
+            self.assertIs(runner.popen([]), process)
+        close_job.assert_called_once_with()
+        process.kill.assert_not_called()
+        self.assertIsNone(runner.processes[process])
+        runner.cancel()
+        runner.release(process)
+        close_job.assert_called_once_with()
+        self.assertFalse(runner.processes)
 
 
 class VideoEditRenderTests(unittest.TestCase):

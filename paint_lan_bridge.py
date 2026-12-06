@@ -41,14 +41,14 @@ BACKGROUNDS = {"transparent", "white", "warm", "dark"}
 TEXTURES = {"none", "sketch", "watercolor"}
 GUIDES = {"none", "thirds", "grid", "story-2x2", "story-3x2"}
 OUTPUT_MODES = {"transparent", "composite", "mask"}
-BLEND_MODES = {"normal", "multiply", "screen", "add", "overlay", "soft-light"}
+BLEND_MODES = {"normal", "multiply", "screen", "add", "overlay", "soft-light", "darken", "lighten", "difference", "hard-light"}
 GROUP_BLEND_MODES = BLEND_MODES | {"passthrough"}
 PAPER_KEYS = {"width", "height", "background", "texture", "textureOpacity", "textureInOutput", "guideGrid"}
 OVERLAY_KEYS = {"visible", "opacity", "position"}
 LAYER_KEYS = {"id", "name", "visible", "opacity", "blendMode", "alphaLock", "clippingMask", "pngBase64"}
 FILL_SETTINGS_KEYS = {"referenceMode", "referenceLayerId", "closeGap"}
 FILL_REFERENCE_MODES = {"visible", "active", "layer"}
-DOCUMENT_KEYS = {"title", "paper", "outputMode", "baseOverlay", "maskOverlayColor", "swatches", "activeLayerId", "layers", "fillSettings", "layerGroups"}
+DOCUMENT_KEYS = {"title", "paper", "outputMode", "baseOverlay", "maskOverlayColor", "swatches", "activeLayerId", "layers", "fillSettings", "layerGroups", "localMask"}
 WRITE_KEYS = {"sessionId", "baseVersion", "writeId", "document"}
 SAVED_KEYS = {"sessionId", "version"}
 FORBIDDEN_KEYS = {
@@ -616,6 +616,19 @@ def _layer_groups(raw, layers, strict, previous=None):
     return list(accepted.values())
 
 
+def _local_mask(value, ids, strict=False):
+    if value is None:
+        return None
+    if (isinstance(value, dict) and set(value) == {"layerId", "inverted", "feather"}
+            and isinstance(value["layerId"], str) and value["layerId"] in ids
+            and type(value["inverted"]) is bool
+            and type(value["feather"]) is int and 0 <= value["feather"] <= 20):
+        return dict(value)
+    if strict:
+        raise BridgeError("局部遮罩的图层或羽化无效。")
+    return None
+
+
 def _public_document(doc):
     return {
         "title": doc["title"],
@@ -627,6 +640,7 @@ def _public_document(doc):
         "activeLayerId": doc["activeLayerId"],
         "fillSettings": dict(doc.get("fillSettings") or _default_fill_settings()),
         "layerGroups": _layer_groups(doc.get("layerGroups"), doc["layers"], False),
+        **({"localMask": doc["localMask"]} if "localMask" in doc else {}),
         "layers": [{
             "id": layer["id"],
             "name": layer["name"],
@@ -815,6 +829,7 @@ class LanBridge:
             "title": _label(session.get("title"), 80, "绘画节点", False),
             "paper": _paper_from(session.get("paper") or {}, False),
             "outputMode": session.get("outputMode") if session.get("outputMode") in OUTPUT_MODES else "transparent",
+            **({"localMask": _local_mask(session["localMask"], {layer["id"] for layer in layers})} if "localMask" in session else {}),
             "baseOverlay": _overlay_from(session.get("baseOverlay"), False, _stored_opacity((session.get("baseOverlay") or {}).get("opacity"), 100)),
             "maskOverlayColor": _color_text(session.get("maskOverlayColor"), "rgba(255, 48, 56, 0.5)", False),
             "swatches": _swatches(session.get("swatches"), False),
@@ -945,6 +960,8 @@ class LanBridge:
             "activeLayerId": active,
             "fillSettings": fill_settings,
             "layerGroups": groups,
+            **({"localMask": _local_mask(raw["localMask"], seen, True)} if "localMask" in raw else
+               ({"localMask": _local_mask(self.doc["localMask"], seen)} if self.doc and "localMask" in self.doc else {})),
             "layers": layers,
         }
 
@@ -969,6 +986,8 @@ class LanBridge:
         session["activeLayerId"] = doc["activeLayerId"]
         session["fillSettings"] = dict(doc["fillSettings"])
         session["layerGroups"] = doc["layerGroups"]
+        if "localMask" in doc:
+            session["localMask"] = doc["localMask"]
         session["baseOverlay"] = dict(doc["baseOverlay"])
         session["title"] = doc["title"]
         session["outputMode"] = doc["outputMode"]

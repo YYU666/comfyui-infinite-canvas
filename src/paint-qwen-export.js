@@ -33,7 +33,7 @@ export function paintSelectionMaskBuffer(selection) {
   const rgba = new Uint8ClampedArray(width * height * 4);
   for (let index = 0; index < data.length; index += 1) {
     const offset = index * 4;
-    const value = data[index] >= 128 ? 255 : 0;
+    const value = data[index];
     rgba[offset] = value;
     rgba[offset + 1] = value;
     rgba[offset + 2] = value;

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import struct
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -28,6 +29,7 @@ class PixalEntries(VideoFixture):
                                   device=lambda: DEVICE, path=self.root / "queue.json")
         self.q = self.server.queue_manager
         self.addCleanup(self.q.stop)
+        self.addCleanup(self.server.native3d_jobs.close)
         self.driver3d = self.q.drivers["native3d"]
         self.driver3d.pixal_worker_path = ROOT / "tests/pixal_mv_cpu_worker.py"
         self.q.start()
@@ -180,6 +182,61 @@ class PixalEntries(VideoFixture):
             self.q.pause(False)
             self.wait_job(accepted["id"],"error")
             self.assertFalse((self.root/"worker.json").exists())
+
+    def test_standalone_cpu_asset_precheck_does_not_submit_incompatible_glb(self):
+        from tests.pixal_mv_cpu_worker import fixture_glb
+
+        pid, _ = self.setup_views()
+        path = self.root / 'valid.glb'
+        fixture_glb(path, 7)
+        raw = path.read_bytes()
+        size = struct.unpack_from('<I', raw, 12)[0]
+        base = json.loads(raw[20:20 + size])
+        route = '/api/native3d/processing/jobs'
+        status, capabilities = self.route('GET', '/api/native3d/capabilities?projectId=' + pid)
+        self.assertEqual(status, 200)
+        self.assertTrue(capabilities['processingEnabled'])
+        self.assertEqual(set(capabilities['operations']), {'image_to_3d', 'analyze', 'inspect_fbx'})
+        responses = []
+        for materials, primitives in ((2, 1), (1, 2), (2, 2)):
+            doc = copy.deepcopy(base)
+            if materials > 1:
+                doc['materials'].append({})
+            if primitives > 1:
+                doc['meshes'][0]['primitives'].append(copy.deepcopy(doc['meshes'][0]['primitives'][0]))
+            if materials > 1:
+                doc['meshes'][0]['primitives'][-1]['material'] = 1
+            data = json.dumps(doc).encode()
+            data += b' ' * (-len(data) % 4)
+            content = struct.pack('<4sIIII', b'glTF', 2, len(raw) - size + len(data), len(data), 0x4e4f534a)
+            content += data + raw[20 + size:]
+            asset = self.store.put_asset(pid, 'incompatible.glb', io.BytesIO(content))['asset']
+            status, response = self.route('POST', route, {
+                'projectId': pid, 'nodeId': 'surface', 'opId': f'precheck-{materials}-{primitives}',
+                'operation': 'analyze', 'source': {'assetPath': asset['path']}, 'parameters': {},
+            })
+            self.assertEqual(status, 422)
+            self.assertEqual(response['code'], 'NATIVE3D_SOURCE_INCOMPATIBLE')
+            self.assertEqual(response['details'], {
+                'materialCount': materials, 'primitiveCount': primitives, 'meshCount': 1,
+            })
+            self.assertIn(f'材质 {materials} 个', response['message'])
+            self.assertIn(f'primitive {primitives} 个', response['message'])
+            responses.append({'asset': asset['path'], 'status': status, 'response': response})
+        (self.root / 'glb-preflight.json').write_text(json.dumps(responses, ensure_ascii=False, indent=2), encoding='utf-8')
+        if os.environ.get('H3_TEST_DIST_DIR'):
+            doc = self.store.get(pid)
+            doc['canvas'].update(nodes=[dict(id='surface', type='native3d', position={'x':100,'y':100},
+                data=dict(operation='analyze', title='不兼容 CPU 模型', kind='model', assetPath=asset['path'],
+                          nativeImportedOnly=True, status='idle', nativeParameters={}))], edges=[])
+            self.store.save(pid, doc, doc['revision'])
+            with patch.dict(os.environ, {'H3_NATIVE3D_PYTHON': sys.executable}), \
+                 patch.object(self.server.native3d_jobs, '_probe', return_value=[]):
+                receipt = self.entry('browser-3d-pixal-cpu-preflight', project_id=pid)
+            self.assertEqual(receipt['submitted'], 1)
+            (self.root / 'glb-browser.json').write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding='utf-8')
+        self.assertEqual(self.server.native3d_jobs.list(pid), [])
+        self.assertEqual(self.q.jobs, [])
 
     def test_cancel_holds_real_lease_until_cpu_subprocess_exits(self):
         pid, paths = self.setup_views()

@@ -1,18 +1,23 @@
 """Queue substrate for the opt-in independent host. Model drivers are host-owned."""
 from contextlib import nullcontext
 import copy
+import inspect
 import json
 import re
 import threading
+import time
 import uuid
 
 from image_benchmark_capture import Capture, benchmark_root
 from gpu_lease import GpuLeases, job_owner, physical_device
 from workbench_lifecycle import runtime_dir, utc_now
 from workbench_queue import ACTIVE, TERMINAL, QueueManager, _public, compact_outputs
+from native_seedvr2_image import (BACKEND as SEEDVR2, read_source as seedvr2_read_source,
+                                  scope as seedvr2_scope, verify_delivery as seedvr2_verify_delivery)
+from project_store import StoreError
 
 
-EXECUTORS = ("native-h3-image", "native-h3-video", "native3d")
+EXECUTORS = ("native-h3-image", "native-h3-video", "native3d", SEEDVR2)
 
 
 class UnifiedNativeQueue(QueueManager):
@@ -39,12 +44,26 @@ class UnifiedNativeQueue(QueueManager):
         self._closing = False
         super().__init__(path or runtime_dir() / "unified-queue.json", adapter=self.drivers,
                          concurrency=concurrency, poll_interval=poll_interval)
+        recover = getattr(self.drivers["native-h3-video"], "recover_interrupted", None)
+        if recover:
+            for job in self.jobs:
+                if job.get("backend") == "native-h3-video" and (job.get("error") or {}).get("code") == "NATIVE_INTERRUPTED":
+                    recover(job, self.leases)
 
     def capabilities(self):
-        return {name: {"registered": driver is not None,
+        capabilities = {name: {"registered": driver is not None,
                        **({"recipe": driver.recipe_id} if getattr(driver, "recipe_id", None) else {}),
-                       "reason": None if driver is not None else self.unavailable.get(name, f"尚未接入本地执行器 {name}")}
+                       "reason": None if driver is not None else self.unavailable.get(name, f"尚未接入本地执行器 {name}"),
+                       **(driver.image_capabilities() if name == "native-h3-image"
+                          and hasattr(driver, "image_capabilities") else {})}
                 for name, driver in self.drivers.items()}
+        seedvr2_status = getattr(self.drivers[SEEDVR2], "capability", None)
+        if seedvr2_status:
+            capabilities[SEEDVR2].update(seedvr2_status())
+        video = getattr(self.drivers["native-h3-video"], "video_capabilities", None)
+        if video:
+            capabilities["native-h3-video"].update(video())
+        return capabilities
 
     def gpu_allocation(self):
         try:
@@ -73,6 +92,12 @@ class UnifiedNativeQueue(QueueManager):
 
     def _preflight(self, job):
         driver = self._driver(job["backend"])
+        if job["backend"] == SEEDVR2:
+            try:
+                source = seedvr2_read_source(driver.store, job)
+                job["seedvr2SourceSha256"] = source["sourceSha256"]
+            except (StoreError, OSError) as exc:
+                raise ValueError(f"无法核对独立二采原图：{exc}") from exc
         driver.preflight(copy.deepcopy(job))
         return self._job_device(driver, job)
 
@@ -84,6 +109,8 @@ class UnifiedNativeQueue(QueueManager):
             raise ValueError("本地任务需要项目、原节点和明确的本地配方。")
         if payload.get("shotId"):
             raise ValueError("统一模式的镜头归档尚未接入，请从项目原节点提交。")
+        if name == SEEDVR2:
+            seedvr2_scope(payload)
         dialect = payload.get("promptDialect")
         if dialect is not None and (name != "native-h3-video" or dialect != "h3-video-v2"):
             raise ValueError("本地任务的提示词配方版本不受支持。")
@@ -118,6 +145,8 @@ class UnifiedNativeQueue(QueueManager):
             same_agent = agent and job.get("clientId") == client
             if job.get("projectId") != payload.get("projectId") or not (same_request or same_agent):
                 continue
+            if job.get("cancelledBeforeAdmission"):
+                raise ValueError("这次请求已取消，未进入计算队列。")
             if (job.get("backend") != payload.get("executor") or job.get("nodeId") != payload.get("nodeId")
                     or job.get("workflow") != payload.get("workflow") or job.get("requestId") != request
                     or job.get("promptDialect") != payload.get("promptDialect")
@@ -139,7 +168,103 @@ class UnifiedNativeQueue(QueueManager):
             if existing:
                 return existing
             self.jobs.append(job)
-            self._changed_locked("job.queued", job)
+            try:
+                self._changed_locked("job.queued", job)
+            except OSError:
+                self.jobs.remove(job)
+                raise
+            return _public(job)
+
+    def snapshot(self):
+        snapshot = super().snapshot()
+        snapshot["jobs"] = [job for job in snapshot["jobs"] if not job.get("seedvr2Archived")
+                            and not job.get("cancelledBeforeAdmission")]
+        return snapshot
+
+    def clear_completed(self):
+        with self._lock:
+            previous = self.jobs
+            archived = []
+            retained = []
+            removed = 0
+            for job in previous:
+                if job["status"] not in TERMINAL or job.get("seedvr2Archived") or job.get("cancelledBeforeAdmission"):
+                    retained.append(job)
+                    continue
+                removed += 1
+                if job.get("backend") == SEEDVR2:
+                    job["seedvr2Archived"] = True
+                    archived.append(job)
+                    retained.append(job)
+            if removed:
+                self.jobs = retained
+                try:
+                    self._changed_locked("queue.cleared", None)
+                except OSError:
+                    self.jobs = previous
+                    for job in archived:
+                        del job["seedvr2Archived"]
+                    raise
+            return removed
+
+    def seedvr2_request(self, payload, *, cancel=False):
+        project, node, request = seedvr2_scope(payload)
+        with self._lock:
+            job = next((item for item in self.jobs if item.get("backend") == SEEDVR2
+                        and item.get("projectId") == project and item.get("requestId") == request), None)
+            if job is not None and job["nodeId"] != node:
+                raise ValueError("二采请求已绑定另一个原节点。")
+            if not cancel:
+                return {"job": _public(job) if job else None}
+            if job is None:
+                # A cancellation may arrive while another thread is preflighting.
+                # Keeping this tombstone in the same queue transaction prevents late admission.
+                job = {"id": f"job_{uuid.uuid4().hex}", "backend": SEEDVR2, "projectId": project,
+                       "nodeId": node, "requestId": request, "status": "cancelled", "executionId": None,
+                       "stage": "提交前已取消", "finishedAt": utc_now(), "cancelledBeforeAdmission": True,
+                       "seedvr2Archived": True, "deliveryCancelled": True}
+                self.jobs.append(job)
+                try:
+                    self._changed_locked("job.cancelled", job)
+                except OSError:
+                    self.jobs.remove(job)
+                    raise
+                return {"job": _public(job)}
+            if not job.get("deliveryCancelled"):
+                job["deliveryCancelled"] = True
+                try:
+                    if job["status"] in TERMINAL:
+                        self._changed_locked("job.cancel_requested", job)
+                    else:
+                        self.cancel(job["id"])
+                except OSError:
+                    # The worker may already have stopped. Require persisted
+                    # delivery suppression before acknowledging a retry.
+                    job.pop("deliveryCancelled", None)
+                    raise
+            return {"job": _public(job)}
+
+    def cancel_video_request(self, payload):
+        project, node, request = (payload.get(key) for key in ("projectId", "nodeId", "requestId"))
+        if (not all(isinstance(value, str) and 0 < len(value) <= 200 for value in (project, node))
+                or not isinstance(request, str) or not re.fullmatch(r"[a-f0-9]{32}", request)):
+            raise ValueError("视频取消需要原项目、节点和提交标识。")
+        with self._lock:
+            job = next((item for item in self.jobs if item.get("projectId") == project
+                        and item.get("requestId") == request), None)
+            if job is not None:
+                if job["backend"] != "native-h3-video" or job["nodeId"] != node:
+                    raise ValueError("视频请求已绑定到其他执行器或节点。")
+                return self.cancel(job["id"])
+            job = {"id": f"job_{uuid.uuid4().hex}", "backend": "native-h3-video", "projectId": project,
+                   "nodeId": node, "requestId": request, "status": "cancelled",
+                   "stage": "提交前已取消", "finishedAt": utc_now(), "cancelledBeforeAdmission": True}
+            self.jobs.append(job)
+            try:
+                self._persist_locked()
+            except OSError:
+                self.jobs.remove(job)
+                raise
             return _public(job)
 
     def _restore_job(self, job):
@@ -152,6 +277,10 @@ class UnifiedNativeQueue(QueueManager):
     def retry(self, job_id):
         with self._lock:
             job = self._find_locked(job_id)
+            if job.get("backend") == SEEDVR2:
+                raise ValueError("请从原图片高清节点确认或发起新的请求。")
+            if job.get("cancelledBeforeAdmission"):
+                raise ValueError("请从原视频节点发起新的生成请求。")
             if job["status"] not in {"error", "cancelled"}:
                 raise ValueError("只能重试失败或已取消的本地作业。")
             snapshot = copy.deepcopy(job)
@@ -237,6 +366,9 @@ class UnifiedNativeQueue(QueueManager):
         try:
             run_id = uuid.uuid4().hex
             driver = self._driver(snapshot["backend"])
+            before_lease = snapshot["backend"] in {SEEDVR2, "native-h3-video"}
+            if before_lease:
+                driver.preflight(snapshot)
             device = self._job_device(driver, snapshot)
             if device != snapshot.get("device"):
                 raise ValueError("设备与提交时不一致，请核对执行器后重试。")
@@ -248,7 +380,9 @@ class UnifiedNativeQueue(QueueManager):
                         if current():
                             self._waiting(job, holder)
                     return
-            driver.preflight(snapshot)
+                self._release_other_gpu_drivers(snapshot["backend"], device)
+            if not before_lease:
+                driver.preflight(snapshot)
             with self._lock:
                 if not current():
                     return
@@ -288,11 +422,14 @@ class UnifiedNativeQueue(QueueManager):
                     self._changed_locked("job.progress", job)
         failure = release_failure = None
         outputs = None
+        driver = self.drivers[job["backend"]]
         capture = self._image_benchmark(job)
         try:
             with capture.activate() if capture else nullcontext():
-                outputs = self.drivers[job["backend"]].run(copy.deepcopy(job), grant, cancel, report)
+                outputs = driver.run(copy.deepcopy(job), grant, cancel, report)
             if not cancel.is_set():
+                if job["backend"] == SEEDVR2:
+                    seedvr2_verify_delivery(driver.store, job, outputs)
                 if not compact_outputs(outputs, native_project=job["projectId"],
                                        native3d_job=job["id"] if job["backend"] == "native3d" else None):
                     raise ValueError("本地执行器没有返回项目内的结果记录。")
@@ -311,6 +448,13 @@ class UnifiedNativeQueue(QueueManager):
                 release_failure = exc
             with self._lock:
                 self._running.pop(job["id"], None)
+                if job["backend"] in {SEEDVR2, "native-h3-video"} and outputs and (failure or release_failure or cancel.is_set()):
+                    discard = getattr(driver, "discard_published", None)
+                    if discard:
+                        try:
+                            discard(job, outputs)
+                        except (OSError, ValueError, StoreError) as exc:
+                            failure = RuntimeError(f"{failure or '结果未交付'}；清理成品失败：{exc}")
                 if release_failure is not None:
                     self._fail(job, release_failure)
                 elif failure is not None and not cancel.is_set():
@@ -325,19 +469,65 @@ class UnifiedNativeQueue(QueueManager):
                 if capture:
                     capture.finish(job)
 
+    def _release_other_gpu_drivers(self, active_backend, device):
+        for name, driver in self.drivers.items():
+            if name == active_backend or driver is None:
+                continue
+            release_fn = getattr(driver, "release_gpu_resources", None)
+            if callable(release_fn):
+                release_fn(reason=f"preempted_by:{active_backend}", device=device)
+
+    def _release_all_gpu_drivers(self, reason="queue_shutdown", *, timeout=None):
+        for driver in self.drivers.values():
+            if driver is None:
+                continue
+            release_fn = getattr(driver, "release_gpu_resources", None)
+            if callable(release_fn):
+                try:
+                    kwargs = {"reason": reason}
+                    if timeout is not None:
+                        try:
+                            sig = inspect.signature(release_fn)
+                            params = sig.parameters
+                            if "timeout" in params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                            ):
+                                kwargs["timeout"] = max(0.1, float(timeout))
+                        except (TypeError, ValueError):
+                            pass
+                    release_fn(**kwargs)
+                except Exception:
+                    pass
+
     def begin_shutdown(self):
         with self._lock:
             if self._admitting or self._running or any(job["status"] == "queued" for job in self.jobs):
                 return False
             self._closing = True
-            return True
+        self._release_all_gpu_drivers("queue_begin_shutdown")
+        return True
 
     def stop(self, timeout=5):
+        budget = max(0.05, float(timeout))
+        deadline = time.monotonic() + budget
         with self._lock:
             self._stop.set()
             active = list(self._running.values())
             for _, cancel, _ in active:
                 cancel.set()
-        super().stop(timeout)
+        super().stop(max(0.05, deadline - time.monotonic()))
+        timed_out_threads = []
         for thread, _, _ in active:
-            thread.join(timeout)
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(remaining)
+            if thread.is_alive():
+                timed_out_threads.append(thread)
+        release_reason = "queue_stop_timeout" if timed_out_threads else "queue_stop"
+        driver_timeout = max(0.2, min(budget, max(0.2, deadline - time.monotonic())))
+        self._release_all_gpu_drivers(release_reason, timeout=driver_timeout)
+        if timed_out_threads:
+            grace_deadline = time.monotonic() + min(0.5, budget)
+            for thread in timed_out_threads:
+                remaining = max(0.0, grace_deadline - time.monotonic())
+                if remaining > 0:
+                    thread.join(remaining)

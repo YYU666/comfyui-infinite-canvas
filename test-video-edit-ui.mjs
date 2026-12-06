@@ -8,6 +8,7 @@ import { PROJECT_SESSION_KEY } from './src/project-session.js';
 
 const origin = 'http://video-editor-fixture.test';
 const dist = path.resolve(process.env.H3_TEST_DIST_DIR || 'dist');
+const standalone = process.argv.includes('--standalone');
 const sourceAsset = `assets/${'a'.repeat(64)}.mp4`, resultAsset = `assets/${'b'.repeat(64)}.mp4`;
 const motionAsset = `assets/${'c'.repeat(64)}.mp4`;
 const remoteProjectId = 'c0c0c0c0-0000-4000-a000-000000000001';
@@ -58,6 +59,7 @@ async function fixture(readOnly = false, active = false) {
     if (url.pathname === '/api/queue') return json({ jobs: [] });
     if (url.pathname === '/api/video-edit/probe') return json({ frameCount: 96, frameTimebase: { num: 1, den: 24 }, fps: { num: 24, den: 1 }, width: 128, height: 72, hasAudio: true });
     if (url.pathname.startsWith('/api/video-edit/openmotion/')) {
+      assert.ok(!standalone, 'standalone must not send OpenMotion requests');
       const action = url.pathname.split('/').at(-1), body = request.postDataJSON();
       const node = project.canvas.nodes.find(item => item.id === 'edit');
       assert.equal(body.projectId, project.id);
@@ -100,6 +102,7 @@ async function fixture(readOnly = false, active = false) {
     if (url.pathname === '/api/video-edit/auto-cut') {
       const payload = request.postDataJSON();
       assert.ok(['transcript', 'black'].includes(payload.mode));
+      assert.ok(!standalone || payload.mode === 'black', 'standalone must not request transcript analysis');
       assert.deepEqual(payload, { projectId: project.id, nodeId: 'edit', slot: 'v1', assetPath: sourceAsset, mode: payload.mode });
       return json({ id: payload.mode === 'transcript' ? speechJobId : cutJobId, status: 'queued' }, 201);
     }
@@ -151,7 +154,7 @@ async function fixture(readOnly = false, active = false) {
   }
   return { context, page, call, state, until, queued, commits, cancels, saves, saved: () => project, hold: value => { hold = value; } };
 }
-try {
+async function checkRegularMode() {
   const f = await fixture(); const { page } = f;
   const editor = page.getByTestId('rf__node-edit');
   await editor.getByRole('button', { name: '编辑视频', exact: true }).click();
@@ -167,6 +170,9 @@ try {
   await panel.getByRole('button', { name: '撤销 (Ctrl+Z)' }).click();
   edited = (await f.state()).nodes.find(n => n.id === 'edit').editDocument;
   assert.deepEqual(edited, defaultVideoEditDocument());
+  await panel.getByRole('combobox', { name: '检测内容' }).selectOption('transcript');
+  await panel.getByRole('button', { name: '转写语音 v1' }).click();
+  await panel.getByRole('list', { name: '讲解转写' }).getByText('先检查场景').waitFor();
   const started = await f.call('canvas_start_video_analysis', { nodeId: 'edit', slot: 'v1', mode: 'transcript' });
   assert.equal(started.jobId, `ved_${'b'.repeat(32)}`);
   const transcript = await f.call('canvas_get_video_analysis', { nodeId: 'edit', jobId: started.jobId, limit: 1 });
@@ -244,6 +250,25 @@ try {
   await cancel.evaluate(button => { if (!button.disabled) throw new Error('readonly cancel must be disabled'); button.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
   assert.equal(readOnly.cancels.length, 0); assert.equal(readOnly.queued.length, 0);
   await readOnly.context.close();
-  assert.deepEqual(errors, []);
   console.log('VIDEO_EDIT_UI_MOCK_OK document, transcript, presentation, export, OpenMotion round trip, reload, cancel and readonly');
+}
+
+async function checkStandaloneMode() {
+  const { context, page } = await fixture();
+  await page.getByTestId('rf__node-edit').getByRole('button', { name: '编辑视频', exact: true }).click();
+  const panel = page.getByRole('dialog', { name: '视频编辑' });
+  await panel.waitFor();
+  assert.equal(await panel.getByRole('button', { name: /OpenMotion|转写语音/ }).count(), 0);
+  const analysisMode = panel.getByRole('combobox', { name: '检测内容' });
+  assert.deepEqual(await analysisMode.locator('option').evaluateAll(options => options.map(option => option.value)), ['black', 'silence']);
+  await panel.getByRole('button', { name: '分析剪辑 v1' }).click();
+  await panel.getByRole('button', { name: '用建议替换时间线' }).waitFor();
+  await context.close();
+  console.log('VIDEO_EDIT_STANDALONE_UI_MOCK_OK OpenMotion and transcript hidden, black-frame analysis available');
+}
+
+try {
+  if (standalone) await checkStandaloneMode();
+  else await checkRegularMode();
+  assert.deepEqual(errors, []);
 } finally { await browser.close(); }

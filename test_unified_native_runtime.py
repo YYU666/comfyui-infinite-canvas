@@ -20,6 +20,7 @@ with tempfile.TemporaryDirectory() as _temp, patch.dict(os.environ, {
     import video_workbench_launcher as host
 import workbench_lifecycle as lifecycle
 from gpu_lease import GpuLeases
+from native_seedvr2_image import BACKEND as SEEDVR2
 from unified_native_queue import EXECUTORS, UnifiedNativeQueue
 from workbench_queue import compact_outputs
 
@@ -56,13 +57,16 @@ def payload(kind, **kwargs):
             "workflow": {"seed": 0}, **kwargs}
 
 
+FIXTURE_EXECUTORS = ("native-h3-image", "native-h3-video", "native3d")
+
+
 class Runtime(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.leases = GpuLeases(self.root / "leases", probe_legacy_comfy=False)
-        self.drivers = {kind: Driver() for kind in EXECUTORS}
+        self.drivers = {kind: Driver() for kind in FIXTURE_EXECUTORS}
         self.q = UnifiedNativeQueue(self.root / "q.json", drivers=self.drivers,
                                     leases=self.leases, device=lambda: DEVICE, poll_interval=.01)
         self.addCleanup(self.q.stop)
@@ -88,9 +92,9 @@ class Runtime(unittest.TestCase):
         self.fail(f"Expected {expected}, got {row}")
 
     def test_common_queue_three_drivers_single_slot_and_terminal_events(self):
-        image, video, mesh = EXECUTORS
+        image, video, mesh = FIXTURE_EXECUTORS
         self.drivers[image].gate.clear()
-        jobs = [self.q.enqueue(payload(kind)) for kind in EXECUTORS]
+        jobs = [self.q.enqueue(payload(kind)) for kind in FIXTURE_EXECUTORS]
         self.q.start()
         self.wait(jobs[0], status="running", progress=33)
         waiter = self.wait(jobs[1], waitingForGpu=True)
@@ -98,21 +102,21 @@ class Runtime(unittest.TestCase):
         self.assertEqual(waiter["gpuHolder"], holder)
         self.assertEqual(holder["jobId"], jobs[0]["id"])
         self.drivers[image].gate.set()
-        for kind, job in zip(EXECUTORS, jobs):
+        for kind, job in zip(FIXTURE_EXECUTORS, jobs):
             row = self.wait(job, status="done")
             self.assertEqual(row["backend"], kind)
             self.assertEqual(row["leaseOwner"]["run"], row["executionId"])
             self.assertEqual(row["attempts"], 1)
         self.assertFalse(self.leases.has_owner(DEVICE))
         events = self.q.wait_completions(timeout=0)["events"]
-        self.assertEqual([e["backend"] for e in events], list(EXECUTORS))
+        self.assertEqual([e["backend"] for e in events], list(FIXTURE_EXECUTORS))
         self.assertTrue(all(e["outputs"][0]["assetPath"].startswith("outputs/") for e in events))
         self.assertNotIn("comfy/view", json.dumps(events))
         self.assertEqual(len({e["executionId"] for e in events}), 3)
 
     def test_cpu_driver_bypasses_occupied_device_with_two_slots(self):
         self.q.set_concurrency(2)
-        image, video, mesh = EXECUTORS
+        image, video, mesh = FIXTURE_EXECUTORS
         self.drivers[mesh].requires_gpu = False
         outside, _ = GpuLeases(self.leases.root, probe_legacy_comfy=False).claim(DEVICE, {"kind": "external"})
         self.addCleanup(outside.release)
@@ -223,7 +227,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.drivers[mesh].calls[1][1].owner["kind"], mesh)
 
     def test_failure_cancel_retry_and_next_submission(self):
-        image, video, mesh = EXECUTORS
+        image, video, mesh = FIXTURE_EXECUTORS
         self.drivers[video].gate.clear()
         failed = self.q.enqueue(payload(image, workflow={"fail": True}))
         active = self.q.enqueue(payload(video))
@@ -298,7 +302,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.q.get(job["id"]), done)
 
     def test_malformed_result_fails_and_queue_accepts_next_attempt(self):
-        image, video, _ = EXECUTORS
+        image, video, _ = FIXTURE_EXECUTORS
         self.drivers[image].run = lambda job, grant, cancel, report: {
             "node": {"files": [{"filename": "a.png", "assetPath": "outputs/a.png", "extra": object()}]}}
         first = self.q.enqueue(payload(image))
@@ -443,6 +447,7 @@ class Runtime(unittest.TestCase):
         self.assertFalse(health["comfy"]["enabled"])
         self.assertEqual(health["runtimeMode"], "unified-native")
         self.assertEqual(set(health["executors"]), set(EXECUTORS))
+        self.assertFalse(health["executors"][SEEDVR2]["registered"])
 
     def test_empty_start_selects_host_interpreter_and_forbids_autostart(self):
         instance = {"runtimeMode": "unified-native", "port": 1234}

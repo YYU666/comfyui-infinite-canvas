@@ -99,6 +99,7 @@ class UpdatePreflightTests(unittest.TestCase):
         store.held_project_details.return_value = ([{"id": "prj_open", "name": "打开中", "stale": False, "thisProcess": True, "pid": 1}] if held else [])
         return mock.Mock(
             project_store=store,
+            pcg_api=None,
             sprite_atlas_api=None,
             native3d_jobs=None,
             **self.idle_video_apis(),
@@ -109,7 +110,7 @@ class UpdatePreflightTests(unittest.TestCase):
         from threading import Lock
         from video_workbench_launcher import validate_update_ready
         server = self.server()
-        server.native3d_jobs = mock.Mock(lock=Lock(), active=set(), jobs={"mesh": {"status": "queued"}})
+        server.native3d_jobs = mock.Mock(lock=Lock(), submit_lock=Lock(), active=set(), jobs={"mesh": {"status": "queued"}})
         with self.assertRaises(UpdateError) as caught:
             validate_update_ready(server)
         self.assertEqual(caught.exception.code, "NATIVE3D_BUSY")
@@ -130,7 +131,7 @@ class UpdatePreflightTests(unittest.TestCase):
             store = ProjectStore(Path(temporary), "owner-update")
             document = store.create("场景甲")
             store.open(document["id"])
-            server = mock.Mock(project_store=store, sprite_atlas_api=None, native3d_jobs=None, **self.idle_video_apis(), queue_manager=mock.Mock(snapshot=mock.Mock(return_value={"jobs": [{"status": "done"}]})))
+            server = mock.Mock(project_store=store, pcg_api=None, sprite_atlas_api=None, native3d_jobs=None, **self.idle_video_apis(), queue_manager=mock.Mock(snapshot=mock.Mock(return_value={"jobs": [{"status": "done"}]})))
             lock = store._project_path(document["id"]).parent / ".lock"
             with mock.patch("video_workbench_launcher.shutil.disk_usage", return_value=mock.Mock(free=1024 ** 3)):
                 with self.assertRaises(UpdateError) as caught:

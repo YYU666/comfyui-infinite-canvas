@@ -23,8 +23,11 @@ from video_edit_ffmpeg import Cancelled, FFmpegError, Runner, probe
 JOB_ID = re.compile(r"vck_[a-f0-9]{32}")
 PROJECT_ID = re.compile(r"prj_[A-Za-z0-9_-]{1,96}")
 NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
-FOREGROUND_PATH = re.compile(r"assets/[a-f0-9]{64}\.(mp4|mov|webm)", re.IGNORECASE)
-BACKGROUND_PATH = re.compile(r"assets/[a-f0-9]{64}\.(mp4|mov|webm|png|jpg|jpeg|webp)", re.IGNORECASE)
+FOREGROUND_PATH = re.compile(r"(?:assets/[a-f0-9]{64}\.(mp4|mov|webm)|outputs/H3_Video_[a-f0-9]{32}\.mp4)", re.IGNORECASE)
+BACKGROUND_PATH = re.compile(
+    r"(?i:assets/[a-f0-9]{64}\.(?:mp4|mov|webm|png|jpg|jpeg|webp))"
+    r"|outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image|H3_SeedVR2_Image)_[a-f0-9]{32}\.png)"
+)
 MIN_FREE_BYTES = 1024 ** 3
 TERMINAL = {"completed", "failed", "cancelled"}
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -76,7 +79,13 @@ class VideoChromaJobs:
 
     def _asset(self, project_id, relative, pattern, label):
         if not isinstance(relative, str) or not pattern.fullmatch(relative):
-            raise _bad(f"{label}只接受当前项目内的素材路径（assets/<sha256>.<ext>）。")
+            native_image = "或原生生成图片路径（outputs/<原生图片前缀>_<id>.png）" if pattern is BACKGROUND_PATH else ""
+            raise _bad(f"{label}只接受当前项目的素材路径（assets/<sha256>.<ext>）、"
+                       f"原生生成视频路径（outputs/H3_Video_<id>.mp4）{native_image}。")
+        if not relative.startswith("outputs/"):
+            project = self.store.get(project_id)
+            if not any(asset.get("path") == relative for asset in project.get("assets", [])):
+                raise _bad(f"{label}素材未登记在当前项目。")
         return self.store.asset_file(project_id, relative)
 
     def _identity(self, payload):

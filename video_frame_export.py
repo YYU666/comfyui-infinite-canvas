@@ -6,7 +6,9 @@ usual MP4. A graceful cancel deletes the chunks and does not resume.
 """
 from __future__ import annotations
 
+from contextlib import suppress
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -20,6 +22,7 @@ from PIL import Image
 from video_edit_ffmpeg import FFmpegError
 
 CHUNK_FRAMES = 24
+MAX_PENDING_FRAME_BYTES = 64 * 1024 * 1024
 PREVIEW_EDGE = 480
 _RECORD_LIMIT = 512_000
 
@@ -62,11 +65,32 @@ def read_job_record(directory):
     return record
 
 
-def load_export_record(directory, job_pattern):
+def _resolve_workdir(workdir, root):
+    # Compare filesystem identities so Windows short names and junctions can
+    # reach a job, while only the configured root can authorize its cleanup.
+    if ".." in workdir.parts or ".." in root.parts:
+        return None
+    try:
+        if any(path.is_symlink() for path in (workdir, *workdir.parents, root, *root.parents)):
+            return None
+        if not workdir.parent.samefile(root) or not workdir.is_dir():
+            return None
+        resolved_root = root.resolve(strict=True)
+        resolved = workdir.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if resolved != resolved_root and resolved.is_relative_to(resolved_root):
+        return resolved
+    return None
+
+
+def load_export_record(directory, job_pattern, *, root):
     """Return a running or completed export, or None when the directory cannot resume."""
     directory = Path(directory)
+    if not job_pattern.fullmatch(directory.name) or _resolve_workdir(directory, Path(root)) is None:
+        return None
     record = read_job_record(directory)
-    if record is None or record.get("id") != directory.name or not job_pattern.fullmatch(directory.name):
+    if record is None or record.get("id") != directory.name:
         return None
     if record["status"] == "completed":
         if (directory / "output.mp4").is_file():
@@ -77,10 +101,11 @@ def load_export_record(directory, job_pattern):
     return None
 
 
-def cleanup_workdir(workdir, status):
+def cleanup_workdir(workdir, status, *, root):
     """Keep a crashed export. Drop everything else except a finished MP4 and its record."""
-    workdir = Path(workdir)
-    if not workdir.is_dir():
+    entry = Path(workdir)
+    workdir = _resolve_workdir(entry, Path(root))
+    if workdir is None:
         return
     if status == "running":
         for leftover in list(workdir.iterdir()):
@@ -88,32 +113,40 @@ def cleanup_workdir(workdir, status):
                 continue
             if leftover.name.startswith("chunk-") and leftover.suffix in {".ts", ".json"}:
                 continue
-            if leftover.is_file():
+            if not leftover.is_symlink() and leftover.is_file():
                 leftover.unlink(missing_ok=True)
         return
     if status == "completed":
         for leftover in list(workdir.iterdir()):
             if leftover.name in {"output.mp4", "job.json"}:
                 continue
-            if leftover.is_file():
+            if not leftover.is_symlink() and leftover.is_file():
                 leftover.unlink(missing_ok=True)
         return
     (workdir / "job.json").unlink(missing_ok=True)
+    junction = entry.is_junction()
     shutil.rmtree(workdir, ignore_errors=True)
+    if junction and not workdir.exists():
+        with suppress(FileNotFoundError):
+            entry.rmdir()
 
 
 def write_preview_jpeg(frame, width, height, path):
     """Return the stored JPEG size. The frame is full-resolution yuv420p."""
     frame_bytes = width * height * 3 // 2
-    if len(frame) != frame_bytes or width % 2 or height % 2:
+    if width <= 0 or height <= 0 or width % 2 or height % 2 or len(frame) != frame_bytes:
         raise FFmpegError("预览帧尺寸不正确。")
     y_size = width * height
     y = np.frombuffer(frame, dtype=np.uint8, count=y_size).reshape(height, width)
     chroma = y_size // 4
     u = np.frombuffer(frame, dtype=np.uint8, count=chroma, offset=y_size).reshape(height // 2, width // 2)
     v = np.frombuffer(frame, dtype=np.uint8, count=chroma, offset=y_size + chroma).reshape(height // 2, width // 2)
-    u = u.repeat(2, axis=0).repeat(2, axis=1)
-    v = v.repeat(2, axis=0).repeat(2, axis=1)
+    stride = max(1, math.ceil(max(width, height) / PREVIEW_EDGE))
+    rows = np.arange(0, height, stride)
+    cols = np.arange(0, width, stride)
+    y = y[np.ix_(rows, cols)]
+    u = u[np.ix_(rows // 2, cols // 2)]
+    v = v[np.ix_(rows // 2, cols // 2)]
     centered = y.astype(np.float32) - 16
     blue = u.astype(np.float32) - 128
     red = v.astype(np.float32) - 128
@@ -168,7 +201,7 @@ class FrameExporter:
     """Accept output frames in order. Already durable frames are not encoded again."""
 
     def __init__(self, runner, workdir, *, width, height, fps, preset, crf, total, identity, progress):
-        if total <= 0 or width % 2 or height % 2:
+        if total <= 0 or width <= 0 or height <= 0 or width % 2 or height % 2:
             raise FFmpegError("导出帧计划无效。")
         self.runner = runner
         self.workdir = Path(workdir)
@@ -176,6 +209,7 @@ class FrameExporter:
         self.width = width
         self.height = height
         self.frame_bytes = width * height * 3 // 2
+        self.chunk_frames = max(1, min(CHUNK_FRAMES, MAX_PENDING_FRAME_BYTES // self.frame_bytes))
         self.fps = fps
         self.preset = preset
         self.crf = int(crf)
@@ -233,7 +267,7 @@ class FrameExporter:
             else:
                 stage = f"正在逐帧导出 · 第 {index + 1} 帧"
             self._notify(0.05 + 0.9 * (index + 1) / self.total, stage, {"frame": index, "width": width, "height": height})
-        if len(self.pending) >= CHUNK_FRAMES:
+        if len(self.pending) >= self.chunk_frames:
             self._seal()
 
     def _seal(self):

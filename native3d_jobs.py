@@ -11,18 +11,18 @@ import subprocess
 import threading
 import time
 import uuid
-try:
-    import psutil
-except ImportError:
-    psutil = None
 from project_store import StoreError
 from native3d_fbx import capabilities as fbx_capabilities
+from native3d_asset_preflight import GLBIncompatible, read_processing_glb
+from native3d_worker_process import OwnedProcess
 
 TERMINAL = {'succeeded', 'failed', 'cancelled'}
-OPERATIONS = ('analyze', 'repair_lod', 'source_lod', 'uv_plan', 'uv', 'bake')
+OPERATIONS = ('analyze', 'repair_lod', 'source_lod', 'uv_plan', 'uv', 'bake', 'inspect_fbx')
+STANDALONE_OPERATIONS = ('analyze', 'inspect_fbx')
 MAX_SOURCE = 512 * 1024**2
 SCHEMAS = {
     'analyze': {},
+    'inspect_fbx': {},
     'repair_lod': {
         **{'lod'+str(i): {'type':'integer','minimum':4,'maximum':100000,'default':n} for i,n in enumerate((1200,800,500,300),1)},
         'selectedLod': {'type':'integer','minimum':4,'maximum':100000,'default':800},
@@ -191,13 +191,15 @@ def accepted_source_lod_stage(record):
             and record.get('mesh_hash')==audit.get('mesh_hash'))
 
 class Native3DJobs:
-    def __init__(self, root, store, config_path=None, engine_path=None, autostart=True):
+    def __init__(self, root, store, config_path=None, engine_path=None, autostart=True, standalone_cpu=False):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.store = store
+        self.standalone_cpu = standalone_cpu
         self.config_path = Path(config_path or self.root.parent / 'native3d-config.json')
         self.engine_path = Path(engine_path or Path(__file__).with_name('native3d_engine.py')).resolve()
         self.lock = threading.RLock()
+        self.submit_lock = threading.Lock()
         self.preview_lock = threading.Lock()
         self.wake = threading.Event()
         self.stopping = False
@@ -285,24 +287,27 @@ class Native3DJobs:
         if not self.engine_path.is_file():
             missing.append('native3d_engine.py is missing')
         dependency_missing = {}
-        for op in OPERATIONS:
+        allowed = STANDALONE_OPERATIONS if self.standalone_cpu else OPERATIONS
+        for op in allowed:
             modules = ['numpy','trimesh','PIL','fast_simplification','psutil']
             if op == 'uv': modules += ['xatlas','open3d','scipy','igl']
             if op in ('bake','repair_lod','source_lod','uv_plan'): modules += ['open3d','scipy']
             dependency_missing[op] = list(missing)
             if not missing:
                 dependency_missing[op] += self._probe(python, modules)
-        try:
-            from native3d_partfield import readiness as partfield_readiness
-            partfield = partfield_readiness(config.get('partfieldConfig', {}))
-        except (ImportError, OSError, ValueError) as exc:
-            partfield = {'ready':False, 'reason':str(exc)}
-        if not partfield['ready']:
-            dependency_missing['uv_plan'].append(partfield['reason'])
+        partfield = {'ready':False, 'reason':'PartField is unavailable in the standalone CPU processing queue'}
+        if not self.standalone_cpu:
+            try:
+                from native3d_partfield import readiness as partfield_readiness
+                partfield = partfield_readiness(config.get('partfieldConfig', {}))
+            except (ImportError, OSError, ValueError) as exc:
+                partfield = {'ready':False, 'reason':str(exc)}
+            if not partfield['ready']:
+                dependency_missing['uv_plan'].append(partfield['reason'])
         operations = {op: {'ready': not dependency_missing[op],
                            'reason': '; '.join(dependency_missing[op]),
                            'parameters': {'type':'object','properties':SCHEMAS[op],'required':[], 'additionalProperties':False}}
-                      for op in OPERATIONS}
+                      for op in allowed}
         try:
             fbx = fbx_capabilities()
         except (ValueError, OSError) as exc:
@@ -421,13 +426,28 @@ class Native3DJobs:
                     fail('Inline source is not a recorded job output', 409, 'GEOMETRY_BLOCKED')
                 yield output
 
+    def _source_preflight(self, path, document, operation, label):
+        if path.suffix.lower() == '.glb':
+            try:
+                read_processing_glb(path)
+            except GLBIncompatible as exc:
+                raise StoreError('NATIVE3D_SOURCE_INCOMPATIBLE', f'{label}：{exc}', 422, exc.counts) from exc
+            except (OSError, ValueError) as exc:
+                raise StoreError('NATIVE3D_SOURCE_INCOMPATIBLE', f'{label}：{exc}', 422) from exc
+        if path.suffix.lower() == '.fbx' and operation != 'inspect_fbx':
+            if not any(job.get('operation') == 'inspect_fbx' and job['status'] == 'succeeded'
+                       and job['projectId'] == document['id'] and job['source']['sha256'] == path.stem
+                       for job in self.jobs.values()):
+                fail(f'{label}：请先完成此 FBX 的单材质和 primitive 预检。', 422, 'NATIVE3D_FBX_PREFLIGHT_REQUIRED')
+
     def submit(self, payload):
         if not isinstance(payload, dict) or set(payload) - {'opId','projectId','nodeId','operation','source','parameters','adapterId'}:
             fail('Unknown job fields')
         for key in ('opId','projectId','nodeId'):
             if not isinstance(payload.get(key), str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', payload[key]):
                 fail('Invalid ' + key)
-        if payload.get('operation') not in OPERATIONS:
+        allowed = STANDALONE_OPERATIONS if self.standalone_cpu else OPERATIONS
+        if payload.get('operation') not in allowed:
             fail('Unsupported operation')
         if payload.get('adapterId') is not None:
             fail('Unsupported adapterId')
@@ -442,12 +462,15 @@ class Native3DJobs:
         if len(encoded.encode()) > 65536:
             fail('Job request exceeds 64 KiB')
         fingerprint = hashlib.sha256(encoded.encode()).hexdigest()
-        with self.lock:
-            for job in self.jobs.values():
-                if job['projectId'] == payload['projectId'] and job['opId'] == payload['opId']:
-                    if job['fingerprint'] != fingerprint:
-                        fail('opId already used with different payload', 409, 'OP_ID_CONFLICT')
-                    return copy.deepcopy(job)
+        # Serialize staging without holding the state lock during project I/O,
+        # input snapshots or dependency probes. Readers and cancellation use self.lock.
+        with self.submit_lock:
+            with self.lock:
+                for job in self.jobs.values():
+                    if job['projectId'] == payload['projectId'] and job['opId'] == payload['opId']:
+                        if job['fingerprint'] != fingerprint:
+                            fail('opId already used with different payload', 409, 'OP_ID_CONFLICT')
+                        return copy.deepcopy(job)
             document = self.store.get(payload['projectId'])
             if payload['operation'] in ('uv_plan','uv','bake'):
                 for data in self._canvas_source_records(document, source['assetPath']):
@@ -461,9 +484,15 @@ class Native3DJobs:
                 fail('Only GLB, OBJ and bounded static FBX sources are supported')
             if path.stat().st_size > MAX_SOURCE:
                 fail('Source exceeds 512 MiB')
+            if payload['operation'] == 'inspect_fbx' and (path.suffix.lower() != '.fbx' or source.get('highAssetPath')):
+                fail('FBX preflight accepts exactly one FBX asset')
+            if path.suffix.lower() != '.fbx':
+                self._source_preflight(path, document, payload['operation'], '输入模型')
             readiness = self.capabilities()
-            if path.suffix.lower() == '.fbx' and '.fbx' not in readiness.get('sourceFormats', []):
-                fail('Pinned local FBX converter is unavailable', 503, 'NATIVE3D_FBX_NOT_READY')
+            if path.suffix.lower() == '.fbx':
+                if '.fbx' not in readiness.get('sourceFormats', []):
+                    fail('Pinned local FBX converter is unavailable', 503, 'NATIVE3D_FBX_NOT_READY')
+                self._source_preflight(path, document, payload['operation'], '输入模型')
             operation_ready = readiness['operations'][payload['operation']]
             if not operation_ready['ready']:
                 fail(operation_ready['reason'], 503, 'NATIVE3D_NOT_READY')
@@ -483,7 +512,8 @@ class Native3DJobs:
                         dst.write(chunk)
                 sha = digest.hexdigest()
                 if payload['operation'] in ('uv_plan','uv','bake'):
-                    origin=self._geometry_origin(sha)
+                    with self.lock:
+                        origin = self._geometry_origin(sha)
                     if not parameters.get('reviewedBoundaryJobId') and (origin=='blocked' or (origin=='external' and not parameters.get('externalGeometryReviewed'))):
                         fail('Known AI/stage geometry requires accepted selected-LOD provenance; external geometry requires explicit manual review',409,'GEOMETRY_BLOCKED')
                 registered = next(asset for asset in document['assets'] if asset['path'] == source['assetPath'])
@@ -506,6 +536,7 @@ class Native3DJobs:
                     high_path = self.store.asset_file(payload['projectId'], high)
                     if high_path.suffix.lower() not in set(readiness.get('sourceFormats', ['.glb','.obj'])) or high_path.stat().st_size > MAX_SOURCE:
                         fail('Invalid high source format or size')
+                    self._source_preflight(high_path, document, payload['operation'], '参考高模')
                     high_snapshot = directory / ('high-source' + high_path.suffix.lower())
                     high_digest = hashlib.sha256()
                     high_total = 0
@@ -549,12 +580,14 @@ class Native3DJobs:
                 atomic(directory / 'request.json', request)
                 atomic(directory / 'runtime.json', config)
                 self._persist(job)
-                self.jobs[job_id] = job
+                with self.lock:
+                    self.jobs[job_id] = job
+                    accepted = copy.deepcopy(job)
             except Exception:
                 shutil.rmtree(directory)
                 raise
             self.wake.set()
-            return copy.deepcopy(job)
+            return accepted
 
     def _snapshot_plan(self, job, directory):
         """Only immutable, same-project registered plan artifacts enter a worker."""
@@ -602,50 +635,12 @@ class Native3DJobs:
                 fail('Native3D job not found', 404, 'NOT_FOUND')
             if job['status'] not in TERMINAL:
                 job.update(status='cancelled', stage='cancelled')
-                self._persist(job)
-                if self.active == job_id and self.process and self.process.poll() is None:
-                    self._terminate_owned(self.process)
+                try:
+                    self._persist(job)
+                finally:
+                    if self.active == job_id and self.process:
+                        self.process.terminate()
             return copy.deepcopy(job)
-
-    def _terminate_owned(self, process):
-        # This Popen belongs exclusively to this queue; no process names/global scans.
-        if process.poll() is not None:
-            return
-        try:
-            children = psutil.Process(process.pid).children(recursive=True) if psutil else []
-        except Exception:
-            children = []
-        for child in children:
-            try:
-                child.terminate()
-            except Exception:
-                pass
-        if process.poll() is None:
-            try:
-                if os.name == 'nt':
-                    subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   timeout=5, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-                else:
-                    process.terminate()
-            except (OSError, subprocess.TimeoutExpired):
-                if process.poll() is None:
-                    process.kill()
-        threading.Thread(target=self._reap_cancelled, args=(process, children), daemon=True).start()
-
-    @staticmethod
-    def _reap_cancelled(process, children):
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        _, alive = psutil.wait_procs(children, timeout=1) if psutil else ([], [])
-        for child in alive:
-            try:
-                child.kill()
-            except Exception:
-                pass
 
     def output_file(self, job_id, name):
         job = self.get(job_id)
@@ -976,14 +971,17 @@ class Native3DJobs:
 
     def _timeout(self, job_id):
         with self.lock:
-            if self.active != job_id or self.jobs[job_id]['status'] != 'running':
+            if self.active != job_id or not self.process or self.jobs[job_id]['status'] != 'running':
                 return
-            self.cancel(job_id)
             self.jobs[job_id].update(status='failed', stage='timeout', error='Native3D worker exceeded configured execution timeout')
-            self._persist(self.jobs[job_id])
+            try:
+                self._persist(self.jobs[job_id])
+            finally:
+                if self.process:
+                    self.process.terminate()
 
     def _run(self, job):
-        timer = None
+        timer = log = tree = None
         directory = self.root / job['id']
         output = directory / 'output'
         output.mkdir(exist_ok=True)
@@ -1004,7 +1002,11 @@ class Native3DJobs:
                                 'HUGGINGFACE_HUB_CACHE', 'HF_MODULES_CACHE', 'TRANSFORMERS_CACHE'):
                         offline.pop(key, None)
                     environment = grant.worker_environment(offline)
-                self.process = subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=log, text=True, encoding='utf-8', errors='replace', cwd=directory, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+                tree = OwnedProcess(command, env=environment, stdout=subprocess.PIPE, stderr=log, text=True,
+                                    encoding='utf-8', errors='replace', cwd=directory,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                self.process = tree
+                worker = tree.process
                 self.active = job['id']
                 timeout = max(1, min(3600, int(config.get('timeoutSeconds', 900))))
                 timer = threading.Timer(timeout, self._timeout, args=(job['id'],))
@@ -1012,71 +1014,76 @@ class Native3DJobs:
                 timer.start()
                 job.update(status='running', stage='starting')
                 self._persist(job)
-            try:
-                while line := self.process.stdout.readline(65537):
-                    if len(line) > 65536:
-                        raise ValueError('Worker progress line exceeds limit')
-                    try:
-                        progress = json.loads(line)
-                    except ValueError:
-                        continue
-                    with self.lock:
-                        if job['status'] == 'running' and isinstance(progress, dict):
-                            value = progress.get('progress', job['progress'])
-                            if isinstance(value, (int,float)) and 0 <= value <= 1:
-                                job['progress'] = value
-                            job['stage'] = str(progress.get('stage', job['stage']))[:128]
-                            self._persist(job)
-                returncode = self.process.wait()
-            finally:
-                log.close()
-                self.process.stdout.close()
+            while line := worker.stdout.readline(65537):
+                if len(line) > 65536:
+                    raise ValueError('Worker progress line exceeds limit')
+                try:
+                    progress = json.loads(line)
+                except ValueError:
+                    continue
+                with self.lock:
+                    if job['status'] == 'running' and isinstance(progress, dict):
+                        value = progress.get('progress', job['progress'])
+                        if isinstance(value, (int,float)) and 0 <= value <= 1:
+                            job['progress'] = value
+                        job['stage'] = str(progress.get('stage', job['stage']))[:128]
+                        self._persist(job)
+            returncode = worker.wait()
             with self.lock:
-                if job['status'] == 'cancelled':
+                self.process = None
+            tree.close()
+            tree = None
+            log.close()
+            with self.lock:
+                if job['status'] != 'running':
                     return
-                if job['stage'] == 'timeout':
-                    return
-                if returncode:
-                    raise ValueError(self._worker_error(directory, returncode))
-                result_path = output / 'result.json'
-                if result_path.is_symlink() or result_path.stat().st_size > 4 * 1024**2:
-                    raise ValueError('Invalid result manifest')
-                result = json.loads(result_path.read_text(encoding='utf-8'), parse_constant=lambda value: (_ for _ in ()).throw(ValueError('Non-finite worker JSON')))
-                if not isinstance(result, dict) or not isinstance(result.get('metadata'), dict) or not isinstance(result.get('quality'), dict) or not isinstance(result.get('warnings'), list) or not isinstance(result.get('files'), list) or len(result['files']) > 64:
-                    raise ValueError('Invalid result manifest')
-                seen = set()
-                for entry in result['files']:
-                    if not isinstance(entry, dict) or not isinstance(entry.get('role'), str) or not isinstance(entry.get('mime'), str) or entry.get('name') in seen:
-                        raise ValueError('Invalid result file descriptor')
-                    allowed = {'model':{'.glb','.obj'}, 'proxy':{'.glb','.obj'}, 'poster':{'.png'}, 'texture':{'.png'}, 'report':{'.json'}, 'export':{'.glb','.obj','.fbx','.png'}, 'plan':{'.json','.bin'}, 'evidence':{'.npz'}}
-                    if Path(str(entry.get('name'))).suffix.lower() not in allowed.get(entry['role'], set()) or (entry['role'] == 'report' and entry.get('name') != 'report.json'):
-                        raise ValueError('Unsupported output role or file format')
-                    if Path(str(entry.get('name'))).suffix.lower() == '.fbx':
-                        entry['mime'] = 'application/octet-stream'
-                    seen.add(entry.get('name'))
-                    file = self._safe_file(job['id'], entry['name'])
-                    entry['bytes'] = file.stat().st_size
-                    digest=hashlib.sha256()
-                    with file.open('rb') as stream:
-                        while chunk:=stream.read(1024*1024):digest.update(chunk)
-                    entry['sha256']=digest.hexdigest()
-                    entry['url'] = '/api/native3d/jobs/%s/files/%s' % (job['id'], entry['name'])
-                job.update(status='succeeded', stage='completed', progress=1, result=result)
-                self._persist(job)
+            if returncode:
+                raise ValueError(self._worker_error(directory, returncode))
+            result_path = output / 'result.json'
+            if result_path.is_symlink() or result_path.stat().st_size > 4 * 1024**2:
+                raise ValueError('Invalid result manifest')
+            result = json.loads(result_path.read_text(encoding='utf-8'), parse_constant=lambda value: (_ for _ in ()).throw(ValueError('Non-finite worker JSON')))
+            if not isinstance(result, dict) or not isinstance(result.get('metadata'), dict) or not isinstance(result.get('quality'), dict) or not isinstance(result.get('warnings'), list) or not isinstance(result.get('files'), list) or len(result['files']) > 64:
+                raise ValueError('Invalid result manifest')
+            seen = set()
+            for entry in result['files']:
+                if not isinstance(entry, dict) or not isinstance(entry.get('role'), str) or not isinstance(entry.get('mime'), str) or entry.get('name') in seen:
+                    raise ValueError('Invalid result file descriptor')
+                allowed = {'model':{'.glb','.obj'}, 'proxy':{'.glb','.obj'}, 'poster':{'.png'}, 'texture':{'.png'}, 'report':{'.json'}, 'export':{'.glb','.obj','.fbx','.png'}, 'plan':{'.json','.bin'}, 'evidence':{'.npz'}}
+                if Path(str(entry.get('name'))).suffix.lower() not in allowed.get(entry['role'], set()) or (entry['role'] == 'report' and entry.get('name') != 'report.json'):
+                    raise ValueError('Unsupported output role or file format')
+                if Path(str(entry.get('name'))).suffix.lower() == '.fbx':
+                    entry['mime'] = 'application/octet-stream'
+                seen.add(entry.get('name'))
+                file = self._safe_file(job['id'], entry['name'])
+                entry['bytes'] = file.stat().st_size
+                digest=hashlib.sha256()
+                with file.open('rb') as stream:
+                    while chunk:=stream.read(1024*1024):digest.update(chunk)
+                entry['sha256']=digest.hexdigest()
+                entry['url'] = '/api/native3d/jobs/%s/files/%s' % (job['id'], entry['name'])
+            with self.lock:
+                if job['status'] == 'running':
+                    job.update(status='succeeded', stage='completed', progress=1, result=result)
+                    self._persist(job)
         except Exception as exc:
             with self.lock:
-                if self.process and self.process.poll() is None:
-                    self._terminate_owned(self.process)
-                    self.process.wait(timeout=5)
-                if job['status'] != 'cancelled':
+                if job['status'] not in TERMINAL:
                     job.update(status='failed', stage='failed', error=str(exc)[:1000])
                     self._persist(job)
         finally:
             if timer:
                 timer.cancel()
             with self.lock:
-                self.active = None
                 self.process = None
+            try:
+                if tree:
+                    tree.close()
+            finally:
+                if log:
+                    log.close()
+                with self.lock:
+                    self.active = None
 
     def close(self):
         self.stopping = True

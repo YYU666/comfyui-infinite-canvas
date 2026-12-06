@@ -27,6 +27,7 @@ export const chromium = {
     const executablePath = process.env.CHROME_PATH?.trim() || undefined;
     return playwrightChromium.launch({
       ...launchOptions,
+      ...(process.env.H3_TEST_CPU_ONLY === '1' ? { args: [...(launchOptions.args || []), '--disable-gpu'] } : {}),
       ...(executablePath ? { executablePath } : {}),
     });
   },

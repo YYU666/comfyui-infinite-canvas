@@ -67,7 +67,7 @@ def compact_outputs(outputs, limit=12, *, native_project=None, native3d_job=None
                     if asset.startswith("assets/") and re.fullmatch(r"prj_[A-Za-z0-9_-]+", native_project):
                         item["url"] = f"/api/projects/{native_project}/assets/{urllib.parse.quote(filename)}"
                     if (re.fullmatch(r"prj_[A-Za-z0-9_-]+", native_project)
-                            and re.fullmatch(r"outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)", asset)):
+                            and re.fullmatch(r"outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image|H3_SeedVR2_Image)_[a-f0-9]{32}\.png)", asset)):
                         item["url"] = f"/api/projects/{native_project}/{asset}"
                     files.append(item)
                     if len(files) >= limit:
@@ -283,7 +283,7 @@ class QueueManager:
             return _public(job)
 
     def _new_job(self, payload):
-        workflow = payload.get("workflow")
+        workflow = payload.get("workflow") if isinstance(payload, dict) else None
         plan = payload.get("plan")
         if plan is not None:
             plan = validate_plan(plan)
@@ -321,6 +321,10 @@ class QueueManager:
         return job
 
     def enqueue(self, payload):
+        from native_krea_turbo import KEY as official_krea_recipe
+        workflow = payload.get("workflow")
+        if isinstance(workflow, dict) and official_krea_recipe in workflow:
+            raise ValueError("官方 Krea 2 Turbo 仅允许在显式启用的独立执行器运行。")
         job = self._new_job(payload)
         with self._lock:
             if job["clientId"].startswith("agent:"):

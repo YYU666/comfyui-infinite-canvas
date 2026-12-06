@@ -1,12 +1,16 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, Image as ImageIcon, X } from 'lucide-react';
 import { imageExportBlob } from './image-export.js';
+import ImageComparisonControls from './ImageComparisonControls';
 
 const FIT_VIEW = { scale: 1, x: 0, y: 0 };
 const clampScale = (value) => Math.min(8, Math.max(1, value));
 
 export default function ImageLightbox({ preview, onClose, closeRef }) {
   const [view, setView] = useState(FIT_VIEW);
+  const [side, setSide] = useState(preview.initialSide || 'result');
+  const comparison = preview.comparison;
+  const frame = comparison?.[side] || preview;
   const contentRef = useRef(null);
   const dragRef = useRef(null);
   const [removeMetadata, setRemoveMetadata] = useState(true);
@@ -16,11 +20,11 @@ export default function ImageLightbox({ preview, onClose, closeRef }) {
     if (exporting) return;
     setExporting(true); setExportError('');
     try {
-      const blob = await imageExportBlob(preview.url, removeMetadata);
+      const blob = await imageExportBlob(frame.url, removeMetadata);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      const name = (preview.name || preview.title || 'image').replace(/[\\/:*?"<>|]/g, '_');
+      const name = (frame.name || preview.title || 'image').replace(/[\\/:*?"<>|]/g, '_');
       const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/avif': 'avif' }[blob.type];
       link.download = removeMetadata ? `${name.replace(/\.[^.]+$/, '')}.png` : /\.[a-z0-9]{2,5}$/i.test(name) || !extension ? name : `${name}.${extension}`;
       link.click();
@@ -88,8 +92,10 @@ export default function ImageLightbox({ preview, onClose, closeRef }) {
         <button disabled={exporting} onClick={exportImage}><Download size={14} />{exporting ? '正在导出…' : '导出图片'}</button>
         {exportError && <span role="alert">{exportError}</span>}
       </div>
-      <div ref={contentRef} className="image-lightbox-content" onClick={onClose} onDoubleClick={() => setView(FIT_VIEW)}>
-        <img src={preview.url} alt={preview.title || '生成图片大图'} draggable={false} className={view.scale > 1 ? 'is-zoomed' : ''}
+      {comparison && <ImageComparisonControls comparison={comparison} side={side} onChange={next => { setSide(next); setExportError(''); }} />}
+      <div ref={contentRef} className={comparison ? 'image-lightbox-content image-comparison-preview' : 'image-lightbox-content'}
+        style={comparison ? { '--comparison-ratio': comparison.ratio } : undefined} onClick={onClose} onDoubleClick={() => setView(FIT_VIEW)}>
+        <img src={frame.url} alt={comparison ? side === 'source' ? '原图' : '二采结果' : preview.title || '生成图片大图'} draggable={false} className={view.scale > 1 ? 'is-zoomed' : ''}
           style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
           onClick={(event) => event.stopPropagation()} onPointerDown={startDrag} onPointerMove={moveDrag} onPointerUp={endDrag} onPointerCancel={endDrag} />
       </div>

@@ -23,7 +23,7 @@ export const GUIDES = ['none', 'thirds', 'grid', 'story-2x2', 'story-3x2'];
 export const OUTPUT_MODES = ['transparent', 'composite', 'mask'];
 export { LAYER_BLEND_MODES };
 export const OUTPUT_MODE_LABELS = { transparent: '透明层', composite: '合并成图', mask: '黑白遮罩' };
-export const LAYER_BLEND_MODE_LABELS = { normal: '正常', multiply: '正片叠底', screen: '滤色', add: '添加', overlay: '叠加', 'soft-light': '柔光' };
+export const LAYER_BLEND_MODE_LABELS = { normal: '正常', multiply: '正片叠底', screen: '滤色', add: '添加', overlay: '叠加', 'soft-light': '柔光', darken: '变暗', lighten: '变亮', difference: '差值', 'hard-light': '强光' };
 export const BACKGROUND_LABELS = { transparent: '透明', white: '白色', warm: '暖色', dark: '深色' };
 export const TEXTURE_LABELS = { none: '无', sketch: '素描', watercolor: '水彩' };
 export const GUIDE_LABELS = { none: '无', thirds: '三分法', grid: '网格', 'story-2x2': '分镜 2×2', 'story-3x2': '分镜 3×2' };
@@ -143,6 +143,16 @@ export function createPaintData(extra = {}) {
   return normalizePaintData({ ...base, ...extra, paper: { ...base.paper, ...(extra.paper || {}) }, baseOverlay: { ...base.baseOverlay, ...(extra.baseOverlay || {}) } });
 }
 
+export function normalizePaintMask(mask, layers) {
+  if (!layers.some(layer => layer.id === mask?.layerId)) return null;
+  return {
+    layerId: mask.layerId,
+    inverted: mask.inverted === true,
+    feather: Math.min(20, Math.max(0, Math.round(Number(mask.feather) || 0))),
+    assetPath: typeof mask.assetPath === 'string' && /^assets\/[a-f0-9]{64}\.png$/.test(mask.assetPath) ? mask.assetPath : '',
+  };
+}
+
 export function normalizePaintData(data = {}) {
   const layers = (Array.isArray(data.layers) && data.layers.length ? data.layers : [createLayer(1)]).slice(0, MAX_LAYERS).map((layer, index) => normalizeLayer(layer, index + 1));
   const seen = new Set();
@@ -164,6 +174,7 @@ export function normalizePaintData(data = {}) {
     },
     activeLayerId: active,
     layers,
+    localMask: normalizePaintMask(data.localMask, layers),
     layerGroups: normalizeLayerGroups(data.layerGroups, layers),
     assetPath: typeof data.assetPath === 'string' && data.assetPath.startsWith('assets/') ? data.assetPath : '',
     url: typeof data.url === 'string' ? data.url : '',
@@ -191,6 +202,7 @@ export function paintSignature(data) {
   }));
   const payload = JSON.stringify({
     outputMode: doc.outputMode,
+    ...(doc.localMask ? { localMask: doc.localMask } : {}),
     ...(groupComposite.length ? { groupComposite } : {}),
     paper: doc.paper,
     baseOverlay: doc.baseOverlay,
@@ -294,7 +306,16 @@ export function structurePatch(buffers, nextBuffers) {
 export function pushHistory(history, entry) {
   if (!entry) return history;
   history.undo.push(entry);
-  while (history.undo.length > history.limit) history.undo.shift();
+  const bytes = item => (item.before?.byteLength || 0) + (item.after?.byteLength || 0) +
+    [item.beforeBuffers, item.bufferPatch].reduce((sum, map) => {
+      if (map) for (const buffer of map.values()) sum += buffer?.data.byteLength || 0;
+      return sum;
+    }, 0);
+  let retained = history.undo.reduce((sum, item) => sum + bytes(item), 0);
+  // Always keep the latest action undoable, even when a whole-paper resize exceeds the budget.
+  while (history.undo.length > history.limit || (history.undo.length > 1 && retained > 192 * 1024 ** 2)) {
+    retained -= bytes(history.undo.shift());
+  }
   history.redo = [];
   return history;
 }
@@ -331,7 +352,7 @@ const existingEdge = (edges, normalized) => edges.find((edge) => Object.entries(
 export function planPaintBaseConnection(connection, source, target, edges) {
   if (connection.targetHandle && connection.targetHandle !== 'base') return { error: '绘画节点只接受参考底图端口。' };
   const image = (source?.type === 'media' && source.data?.kind === 'image') || source?.type === 'imageProcess' || source?.type === 'paint';
-  if (!image) return { error: '绘画节点的参考底图只接受图片。' };
+  if (!image || connection.sourceHandle === 'mask') return { error: '绘画节点的参考底图只接受图片。' };
   if (directedCycle(source.id, target.id, edges)) return { error: '绘画节点连线不能形成循环。' };
   const normalized = { source: source.id, sourceHandle: 'ref', target: target.id, targetHandle: 'base' };
   return { connection: normalized, source, target, multiple: false, existing: existingEdge(edges, normalized) };
@@ -344,7 +365,7 @@ export function planPaintGeneratorConnection(connection, source, target, nodes, 
   let multiple = false;
   if (mode === 'qwenEdit' && targetHandle === 'mask') {
     if (target.data.qwenModel === 'h3_image') return { error: 'H3-Image 不支持局部遮罩，请切回 Qwen。' };
-    if (source.data?.outputMode !== 'mask') return { error: '请将绘画节点切换为黑白遮罩后再连接遮罩端口。' };
+    if (source.data?.outputMode !== 'mask' && !source.data?.localMask?.assetPath) return { error: '请将绘画节点切换为黑白遮罩后再连接遮罩端口。' };
   } else if (mode === 'qwenEdit' && ['references', 'guide', 'identity'].includes(targetHandle)) {
     targetHandle = 'references';
     multiple = true;
@@ -377,7 +398,12 @@ export function planPaintGeneratorConnection(connection, source, target, nodes, 
   } else if (mode === 'image' && !targetHandle) {
     targetHandle = 'guide';
   } else return { error: '素材类型与输入端口不匹配，请连接对应的图片、视频或遮罩端口。' };
-  const normalized = { source: source.id, sourceHandle: 'ref', target: target.id, targetHandle };
+  if (directedCycle(source.id, target.id, edges)) return { error: '绘画节点连线不能形成循环。' };
+  if (connection.sourceHandle === 'mask' && targetHandle !== 'mask') return { error: '局部遮罩只连接遮罩端口。' };
+  if (mode === 'image' && target.data.imageModel === 'krea2OfficialTurbo') return { error: 'Krea 2 官方 Turbo 只接收文字提示。生成的图片可连接画板底图。' };
+  const maskOutput = targetHandle === 'mask' && !!source.data?.localMask?.assetPath &&
+    (connection.sourceHandle === 'mask' || source.data.outputMode !== 'mask');
+  const normalized = { source: source.id, sourceHandle: maskOutput ? 'mask' : 'ref', target: target.id, targetHandle };
   return { connection: normalized, source, target, multiple, existing: existingEdge(edges, normalized) };
 }
 
@@ -399,7 +425,7 @@ export function paintReferenceData(source, slot, projectId) {
   return {
     kind: 'image',
     title: source.data.title || '绘画节点',
-    url: assetPath ? paintFlatAssetUrl(projectId, assetPath) || '' : source.data.url || '',
+    url: (assetPath && projectId ? paintFlatAssetUrl(projectId, assetPath) : source.data.url) || '',
     assetPath,
     name: 'paint.png',
     slot,

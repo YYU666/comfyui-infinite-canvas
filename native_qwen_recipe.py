@@ -8,6 +8,8 @@ ENCODER = "qwen3vl_8b_int8_convrot.safetensors"
 VAE = "qwen_image_2.1_vae_bf16.safetensors"
 REALISM = "Qwen2.1_Anything2RealCharacters.safetensors"
 NATIVE_PROFILE = "reference-reuse-v1"
+SPEED_MODES = ("standard", "fast")
+DEFAULT_SPEED_MODE = "standard"
 STANDARD_PREFIX = "image/H3_Qwen21Edit"
 NATIVE_PREFIX = "image/RefMuse_Qwen21Native"
 WEIGHT_BYTES = {
@@ -78,10 +80,30 @@ def _read(graph):
     op("decode", "VAEDecode", samples=["sample", 0], vae=["vae", 0])
     native = graph["save"]["inputs"].get("filename_prefix") == NATIVE_PREFIX
     op("save", "SaveImage", images=["decode", 0], filename_prefix=NATIVE_PREFIX if native else STANDARD_PREFIX)
+    mask_asset = None
+    if "paintMask" in graph:
+        mask_asset = graph["paintMask"]["asset"]
+        if not isinstance(mask_asset, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.png", mask_asset):
+            raise ValueError("局部遮罩必须是项目中的 PNG。")
+        expected["paintMask"] = {"asset": mask_asset}
+    speed_mode = DEFAULT_SPEED_MODE
+    if "speedMode" in graph:
+        raw_speed = graph["speedMode"]
+        if (
+            not isinstance(raw_speed, dict)
+            or set(raw_speed.keys()) != {"mode"}
+            or raw_speed.get("mode") not in SPEED_MODES
+        ):
+            raise ValueError("Qwen 推理速度档位无效。")
+        speed_mode = raw_speed["mode"]
+        expected["speedMode"] = {"mode": speed_mode}
     if json.dumps(expected, sort_keys=True) != json.dumps(graph, sort_keys=True):
         raise ValueError("独立 Qwen 尚不支持该连线、遮罩、裁切或缓存配置。")
     return dict(qwenVariant="standard", prompt=prompt, referenceAssets=pictures, resolution=resolution,
-                seed=seed, steps=steps, loraStrength=strength, **({"qwenNativeProfile": NATIVE_PROFILE} if native else {}))
+                seed=seed, steps=steps, loraStrength=strength,
+                **({"qwenNativeProfile": NATIVE_PROFILE} if native else {}),
+                **({"maskAsset": mask_asset} if mask_asset else {}),
+                **({"qwenSpeedMode": speed_mode} if speed_mode != DEFAULT_SPEED_MODE else {}))
 
 
 def reference_size(width, height, resolution):

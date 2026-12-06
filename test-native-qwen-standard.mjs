@@ -30,7 +30,7 @@ test('old explicit caching, crop, Turbo and foreign material are rejected withou
   const prepare = (changes, extra = {}) => prepareNativeQwen({ data: { ...data, ...changes }, refs, projectId, requestId, ...extra });
   assert.throws(() => prepare({ imageLora: 'qwen21Realism', loraStrength: 'invalid' }), /强度无效/);
   assert.throws(() => prepare({ qwenCacheDevice: 'cpu' }), /不兼容旧 CPU 参考缓存/);
-  assert.throws(() => prepare({ qwenSourceCrop: {x: 0, y: 0, width: 64, height: 64} }), /遮罩和裁切/);
+  assert.throws(() => prepare({ qwenSourceCrop: {x: 0, y: 0, width: 64, height: 64} }), /局部放大裁切/);
   assert.throws(() => prepare({ qwenModel: 'turbo' }), /仅接入独立/);
   assert.throws(() => prepare({ qwenSteps: 24 }), /40 步/);
   assert.throws(() => prepare({}, { refs: [{ ...refs[0], data: { kind: 'image', url: '/api/comfy/view?x=1' } }] }), /保存到当前项目/);
@@ -113,4 +113,33 @@ test('unresolved or offline health cannot initiate a legacy model probe', () => 
     assert.throws(() => readCanvasModelInstall(health, probe), /执行器尚未就绪/);
   }
   assert.equal(readCanvasModelInstall({ online: true }, () => 'legacy is ready'), 'legacy is ready');
+});
+
+test('native mask input freezes a project PNG without adding a model graph input', () => {
+  const maskAsset = 'assets/' + 'c'.repeat(64) + '.png';
+  const mask = { data: { assetPath: maskAsset } };
+  const first = prepareNativeQwen({ data, refs, mask, projectId, requestId });
+  assert.equal(first.marker.maskAsset, maskAsset);
+  assert.deepEqual(first.workflow.paintMask, { asset: maskAsset });
+  assert.equal(first.workflow.encode.inputs['images.image_3'], undefined);
+  const pending = { ...data, nativeQwenUnconfirmed: true, nativeQwenRun: first.marker };
+  assert.throws(() => prepareNativeQwen({ data: pending, refs, projectId, requestId }), /原提交尚待确认/);
+  assert.throws(() => prepareNativeQwen({ data, refs, mask: { data: { assetPath: 'assets/example.png' } }, projectId, requestId }), /项目 PNG/);
+});
+
+test('speed mode defaults to standard without mutating legacy graph and freezes fast FBCache mode cleanly', () => {
+  const stdDefault = prepareNativeQwen({ data, refs, projectId, requestId });
+  assert.equal(stdDefault.marker.qwenSpeedMode, undefined);
+  assert.equal(stdDefault.workflow.speedMode, undefined);
+
+  const stdExplicit = prepareNativeQwen({ data: { ...data, qwenSpeedMode: 'standard' }, refs, projectId, requestId });
+  assert.deepEqual(stdExplicit, stdDefault);
+
+  const fast = prepareNativeQwen({ data: { ...data, qwenSpeedMode: 'fast' }, refs, projectId, requestId });
+  assert.equal(fast.marker.qwenSpeedMode, 'fast');
+  assert.deepEqual(fast.workflow.speedMode, { mode: 'fast' });
+
+  const pendingFast = { ...data, qwenSpeedMode: 'fast', nativeQwenUnconfirmed: true, nativeQwenRun: fast.marker };
+  assert.throws(() => prepareNativeQwen({ data: { ...pendingFast, qwenSpeedMode: 'standard' }, refs, projectId, requestId }), /原提交尚待确认/);
+  assert.throws(() => prepareNativeQwen({ data: { ...data, qwenSpeedMode: 'turbo_illegal' }, refs, projectId, requestId }), /推理速度档位/);
 });

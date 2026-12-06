@@ -32,6 +32,7 @@ from workflow_extensions import ExtensionStore
 from comfy_proxy import is_comfy_path, is_websocket_request, proxy_http, proxy_websocket
 from thumbnail_cache import ThumbnailCache
 from project_api import ProjectAPI
+from pcg_api import PCGAPI
 from video_rhythm_api import VideoRhythmAPI
 from video_rhythm_jobs import VideoRhythmJobs
 from video_chroma_api import VideoChromaAPI
@@ -254,6 +255,11 @@ def shutdown_workbench(server, *, preserve_comfy=False):
             server.native3d_jobs.close()
         except Exception:
             LOGGER.exception("关闭本地 3D 任务失败。")
+    if server is not None and getattr(server, "pcg_api", None):
+        try:
+            server.pcg_api.close()
+        except Exception:
+            LOGGER.exception("关闭 PCG 地形任务失败。")
     if server is not None and hasattr(server, "pureref_sessions"):
         try:
             server.pureref_sessions.close()
@@ -671,6 +677,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if not self.guard_request():
             return
         path = urllib.parse.urlparse(self.path).path
+        if getattr(self.server, "pcg_api", None) and self.server.pcg_api.handle(self, "GET", path):
+            return
         if getattr(self.server, "video_rhythm_api", None) and self.server.video_rhythm_api.handle_get(self, path): return
         if getattr(self.server, "video_chroma_api", None) and self.server.video_chroma_api.handle_get(self, path): return
         if getattr(self.server, "video_repair_api", None) and self.server.video_repair_api.handle_get(self, path): return
@@ -811,6 +819,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if not self.guard_request(write=True):
             return
         path = urllib.parse.urlparse(self.path).path
+        if getattr(self.server, "pcg_api", None) and self.server.pcg_api.handle(self, "POST", path):
+            return
         if getattr(self.server, "video_rhythm_api", None) and self.server.video_rhythm_api.handle_post(self, path): return
         if getattr(self.server, "video_chroma_api", None) and self.server.video_chroma_api.handle_post(self, path): return
         if getattr(self.server, "video_repair_api", None) and self.server.video_repair_api.handle_post(self, path): return
@@ -1001,11 +1011,15 @@ def native3d_busy(server):
     jobs = getattr(server, "native3d_jobs", None)
     if not jobs:
         return False
+    if jobs.submit_lock.locked():
+        return True
     with jobs.lock:
         return bool(jobs.active) or any(job["status"] in {"queued", "running"} for job in jobs.jobs.values())
 
 
 def validate_update_ready(server):
+    if getattr(server, "pcg_api", None) and server.pcg_api.active_count():
+        raise UpdateError("PCG 地形任务仍在运行，完成后才能升级。", status=409, code="QUEUE_BUSY")
     if native3d_busy(server):
         raise UpdateError("Native3D queue has active jobs.", status=409, code="NATIVE3D_BUSY")
     if getattr(server, "video_plate_api", None) and server.video_plate_api.jobs.active_count():
@@ -1049,6 +1063,8 @@ def validate_update_ready(server):
 
 
 def validate_settings_change(server, candidate):
+    if getattr(server, "pcg_api", None) and server.pcg_api.active_count():
+        raise SettingsError("PCG 地形任务仍在运行，完成后才能切换项目根目录。", status=409, code="QUEUE_BUSY")
     if getattr(server, "video_plate_api", None) and server.video_plate_api.jobs.active_count():
         raise SettingsError("视频处理仍在导出，请完成或取消后重试。", status=409, code="QUEUE_BUSY")
     if getattr(server, "video_repair_api", None) and server.video_repair_api.jobs.active_count():
@@ -1082,6 +1098,8 @@ def apply_server_settings(server):
         replacement = ProjectStore(projects_root, previous.owner_id, defaults)
         server.project_store = replacement
         server.project_api.store = replacement
+        if getattr(server, 'pcg_api', None):
+            server.pcg_api.store = replacement
         if getattr(server, 'pureref_sessions', None):
             server.pureref_sessions.store = replacement
         if getattr(server, 'sprite_atlas_api', None):
@@ -1129,27 +1147,42 @@ def configure_generation(server, enabled, *, drivers=None, leases=None, device=N
         missing = []
         if VideoAdapter.backend_id not in drivers:
             locations, missing = video_configuration()
-            if locations and not missing:
+            if locations:
                 drivers[VideoAdapter.backend_id] = VideoAdapter(server.project_store, runtime_dir() / "h3-video-jobs", *locations)
         image_reason = None
-        if "native-h3-image" not in drivers and os.environ.get("REFMUSE_QWEN_IMAGE") == "1":
+        if ("native-h3-image" not in drivers and
+                (os.environ.get("REFMUSE_QWEN_IMAGE") == "1" or os.environ.get("REFMUSE_KREA2_TURBO") == "1")):
             from native_h3_image import configured_native_image
             candidate = configured_native_image(server.project_store, runtime_dir() / "qwen-image-jobs",
                                                 comfy_enabled=False, native3d_only=False)
-            lacks = candidate.missing()
-            if lacks:
-                image_reason = "独立 Qwen 配置或权重缺失：" + "、".join(lacks)
-            else:
-                drivers[candidate.backend_id] = candidate
+            if candidate:
+                lacks = candidate.missing() if candidate.qwen_enabled else []
+                if candidate.krea is not None or not lacks:
+                    drivers[candidate.backend_id] = candidate
+                else:
+                    image_reason = "独立 Qwen 配置或权重缺失：" + "、".join(lacks)
         from native3d_pixal_executor import PixalExecutor, PixalReadback
         if PixalExecutor.backend_id not in drivers:
             drivers[PixalExecutor.backend_id] = PixalExecutor(runtime_dir() / "unified-3d-attempts", server.project_store)
+        from native_seedvr2_image import BACKEND as SEEDVR2
+        from native_seedvr2_service import configured_seedvr2
+
+        seedvr2_reason = None
+        queue_path = Path(path or runtime_dir() / "unified-queue.json")
+        if SEEDVR2 not in drivers:
+            seedvr2, seedvr2_reason = configured_seedvr2(server.project_store, queue_path)
+            if seedvr2 is not None:
+                drivers[SEEDVR2] = seedvr2
         options = {"device": device} if device is not None else {}
-        server.queue_manager = UnifiedNativeQueue(path=path, drivers=drivers, leases=leases,
+        server.queue_manager = UnifiedNativeQueue(path=queue_path, drivers=drivers, leases=leases,
                                                    concurrency=concurrency, **options)
         pixal = drivers[PixalExecutor.backend_id]
         if isinstance(pixal, PixalExecutor):
+            if getattr(server, "standalone_preview", False):
+                server.native3d_jobs = Native3DJobs(runtime_dir() / "native3d-jobs", server.project_store, standalone_cpu=True)
             server.native3d_api = Native3DAPI(PixalReadback(pixal, server.queue_manager))
+        if SEEDVR2 not in drivers:
+            server.queue_manager.unavailable[SEEDVR2] = seedvr2_reason
         if image_reason:
             server.queue_manager.unavailable["native-h3-image"] = image_reason
         if VideoAdapter.backend_id not in drivers:
@@ -1232,14 +1265,15 @@ def main(argv=None):
             logging.getLogger().setLevel(server.settings.data["logLevel"])
             server.project_store = ProjectStore(server.settings.data["projectsRoot"], defaults=server.settings.data["defaults"])
             server.project_api = ProjectAPI(server.project_store)
+            server.pcg_api = PCGAPI(server.project_store)
             server.thumbnail_cache = ThumbnailCache(runtime_dir() / "thumbnails", server.project_store, COMFY_URL)
             configure_generation(server, enabled)
+            server.video_rhythm_api = VideoRhythmAPI(VideoRhythmJobs(runtime_dir() / "video-rhythm-jobs", server.project_store))
+            server.video_chroma_api = VideoChromaAPI(VideoChromaJobs(runtime_dir() / "video-chroma-jobs", server.project_store))
+            server.video_repair_api = VideoRepairAPI(VideoRepairJobs(runtime_dir() / "video-repair-jobs", server.project_store))
+            server.video_edit_api = VideoEditAPI(VideoEditJobs(runtime_dir() / "video-edit-jobs", server.project_store))
             if not server.standalone_preview:
-                server.video_rhythm_api = VideoRhythmAPI(VideoRhythmJobs(runtime_dir() / "video-rhythm-jobs", server.project_store))
-                server.video_chroma_api = VideoChromaAPI(VideoChromaJobs(runtime_dir() / "video-chroma-jobs", server.project_store))
-                server.video_repair_api = VideoRepairAPI(VideoRepairJobs(runtime_dir() / "video-repair-jobs", server.project_store))
                 server.video_plate_api = VideoPlateAPI(VideoPlateJobs(runtime_dir() / "video-plate-jobs", server.project_store))
-                server.video_edit_api = VideoEditAPI(VideoEditJobs(runtime_dir() / "video-edit-jobs", server.project_store))
                 server.pureref_sessions = PureRefSessions(server.project_store)
                 server.sprite_atlas_api = SpriteAtlasAPI(server.project_store, runtime_dir() / "sprite-atlas")
                 server.paint_brush_api = PaintBrushAPI(DATA_DIR / "paint-brushes")

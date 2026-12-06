@@ -1,10 +1,17 @@
-# Refmuse 0.1.1 独立测试版 · Windows 画布预览
+# Windows 独立版构建
 
-预览 ZIP 解压后使用官方 Windows x64 Python 3.12 和哈希锁安装宿主依赖。独立的数据目录与更新边界允许与 1.2 正式版并行。
+`standalone-release.json` 记录发行版本和已验收基线。本次发行提交必须是该基线的唯一直接子提交，构建时工作树须干净。`package.json` 和 `package-lock.json` 用于构建依赖管理。独立 UI 和宿主版本使用发行版本。
 
-- 本地项目画布、素材、程序化调色、保存重开和当前画布 Agent。
-- 手绘画板增加 5 支内置笔刷，保留原 8 支。画笔预览和图层保存留在同一画布。
-- Pixal3D 校准六视角为可选实验适配器，接入保存、GLB 材质预览与重开。需要使用者自备独立 Windows/CUDA 环境、官方授权模型和校准六张 RGBA 图。目前固定 nvdiffrast 的许可仅允许非商业研究或评估，不能作为商业生产运行链。安装和获取边界见 [Pixal3D 实验说明](docs/PIXAL3D_PREVIEW.md)。
-- Qwen Standard 40 步与 H3 八步提供可选 Worker 接线。上一发布基线有单张 Qwen 实卡回执，合并包的 Qwen 入口另做回归。H3 仍待本包真机。模型和独立引擎自备。
-- 独立画布启动无需 ComfyUI。兼容插件、旧工作流执行、自动回退及自动更新均关闭。pi-H3 1.5、PartField AI、角色替换与图片/视频高清二采不在此次范围。
-- 预发行资产为 Refmuse-0.1.1-standalone-preview-windows.zip。使用 [README](README.md) 安装，按对应 ZIP 摘要核对逐文件清单和验收记录。
+在 Windows 复用与锁一致的本地 Node 依赖，用 CPU 环境构建。将 `$PublishDir` 指向工作树外的专用目录。
+
+```powershell
+$env:CUDA_VISIBLE_DEVICES = '-1'
+npm run build
+npm run build:standalone
+py -3.12 scripts/build_standalone_preview.py --output $PublishDir
+Get-FileHash -Algorithm SHA256 (Join-Path $PublishDir 'Refmuse-0.2.0-windows.zip')
+```
+
+打包器读取该提交的已跟踪文件、启动时加载的模块和显式 Worker 入口。前端文件须与同一提交的构建标志和逐文件摘要匹配。打包器检查运行时闭包、浏览器依赖许可、敏感内容类别、ZIP CRC 和逐成员字节，生成 ZIP 与同名 `.sha256`。用同一份解包路径执行发布回归。
+
+[0.2.0 发行说明](RELEASE_NOTES_v0.2.0.md) · [安装与离线配置](README.md)

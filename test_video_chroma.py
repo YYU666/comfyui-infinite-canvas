@@ -165,6 +165,69 @@ class DocumentTests(unittest.TestCase):
         self.assertIn("boxblur=2:1", choked)
 
 
+class ChromaAssetTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = ProjectStore(self.root / 'projects', 'chroma-path-test')
+        self.addCleanup(self.store.close)
+        self.project = self.store.create('Chroma paths')['id']
+        self.outputs = self.store.native_output_folder(self.project)
+        self.foreground = f"H3_Video_{'a' * 32}.mp4"
+        (self.outputs / self.foreground).write_bytes(b'video path fixture')
+        self.jobs = VideoChromaJobs(self.root / 'jobs', self.store)
+        self.addCleanup(self.jobs.close)
+
+    def sources(self, background, foreground=None):
+        return self.jobs._sources(self.project, {
+            'foreground': f'outputs/{foreground or self.foreground}', 'background': background,
+        })
+
+    def test_native_png_backgrounds_do_not_require_registration(self):
+        self.assertFalse(self.store.get(self.project)['assets'])
+        for prefix in ('H3_Image', 'Qwen21_Image', 'H3_SeedVR2_Image'):
+            name = f"{prefix}_{'b' * 32}.png"
+            background = write_png(self.outputs / name, np.zeros((2, 2, 3), dtype=np.uint8))
+            relative = f'outputs/{name}'
+            with self.subTest(prefix=prefix):
+                self.assertEqual(self.sources(relative), (self.outputs / self.foreground, background, True))
+                with self.assertRaises(StoreError):
+                    self.sources(relative, foreground=name)
+
+    def test_native_background_rejects_wrong_names_extensions_and_missing_paths(self):
+        for name, code in (
+            (f"Unknown_Image_{'b' * 32}.png", 'BAD_REQUEST'),
+            (f"H3_Image_{'b' * 32}.jpg", 'BAD_REQUEST'),
+            (f"H3_Image_{'c' * 32}.PNG", 'BAD_REQUEST'),
+            (f"H3_Image_{'b' * 31}.png", 'BAD_REQUEST'),
+            (f"H3_Image_{'b' * 32}.png", 'NOT_FOUND'),
+        ):
+            if code != 'NOT_FOUND':
+                (self.outputs / name).write_bytes(b'wrong native name')
+            with self.subTest(name=name):
+                with self.assertRaises(StoreError) as error:
+                    self.sources(f'outputs/{name}')
+                self.assertEqual(error.exception.code, code)
+        with self.assertRaises(StoreError):
+            self.sources(f"outputs/../H3_Image_{'b' * 32}.png")
+        with self.assertRaises(StoreError) as unregistered:
+            self.sources(f"assets/{'b' * 64}.png")
+        self.assertIn('未登记', str(unregistered.exception))
+
+    def test_native_background_rejects_symlink_outside_project(self):
+        outside = self.root / 'outside.png'
+        outside.write_bytes(b'outside fixture')
+        name = f"H3_Image_{'b' * 32}.png"
+        try:
+            (self.outputs / name).symlink_to(outside)
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 1314:
+                raise
+            self.skipTest('Windows symlink creation privilege is unavailable')
+        with self.assertRaises(StoreError) as error:
+            self.sources(f'outputs/{name}')
+        self.assertEqual(error.exception.code, 'NOT_FOUND')
+
+
 class FfmpegChromaTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

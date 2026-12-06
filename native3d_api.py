@@ -16,10 +16,18 @@ class Native3DAPI:
             return False
         try:
             unified = getattr(handler.server, 'unified_native', False) is True
+            processing = getattr(handler.server, 'native3d_jobs', None) if unified else None
+            jobs = self.jobs
+            if processing is not None and path.startswith('/api/native3d/jobs/n3d_'):
+                jobs = processing
             if path == '/api/native3d/capabilities':
                 if unified:
                     query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
-                    handler.send_json(200, {**self.jobs.capabilities(query.get('projectId', [None])[0]), 'unifiedNative': True})
+                    pixal = self.jobs.capabilities(query.get('projectId', [None])[0])
+                    cpu = processing.capabilities() if processing is not None else {}
+                    operations = {**cpu.get('operations', {}), **pixal['operations']}
+                    handler.send_json(200, {**cpu, **pixal, 'operations': operations, 'unifiedNative': True,
+                                            'processingEnabled': processing is not None})
                 else:
                     handler.send_json(200, self.jobs.capabilities())
             elif unified and path == '/api/native3d/pixal3d-readiness':
@@ -38,10 +46,14 @@ class Native3DAPI:
                     handler.send_json(200, report)
             elif path == '/api/native3d/jobs':
                 query = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
-                handler.send_json(200, {'jobs':self.jobs.list(query.get('projectId', [''])[0])})
+                project = query.get('projectId', [''])[0]
+                rows = [row for row in self.jobs.list(project) if row.get('operation') != 'inspect_fbx']
+                if processing is not None:
+                    rows += [row for row in processing.list(project) if row.get('operation') != 'inspect_fbx']
+                handler.send_json(200, {'jobs': rows})
             elif match := re.fullmatch(r'/api/native3d/jobs/((?:job|n3d)_[a-f0-9]{32})', path):
-                handler.send_json(200, self.jobs.get(match[1]))
-            elif unified and not re.fullmatch(r'/api/native3d/jobs/job_[a-f0-9]{32}/files/.+', path):
+                handler.send_json(200, jobs.get(match[1]))
+            elif unified and jobs is self.jobs and not re.fullmatch(r'/api/native3d/jobs/job_[a-f0-9]{32}/files/.+', path):
                 raise StoreError('NOT_FOUND', '独立测试版只提供 Pixal3D 作业和模型文件。', 404)
             elif match := re.fullmatch(r'/api/native3d/jobs/(n3d_[a-f0-9]{32})/diagnostic-preview/(layout|checker)', path):
                 query=urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
@@ -85,7 +97,7 @@ class Native3DAPI:
                 handler.end_headers()
                 handler.wfile.write(data)
             elif match := re.fullmatch(r'/api/native3d/jobs/((?:job|n3d)_[a-f0-9]{32})/files/(.+)', path):
-                file = self.jobs.output_file(match[1], urllib.parse.unquote(match[2]))
+                file = jobs.output_file(match[1], urllib.parse.unquote(match[2]))
                 status, headers, start, length = self.jobs.store.range_response(file, handler.headers.get('Range'))
                 handler.send_response(status)
                 for key, value in headers.items():
@@ -109,8 +121,12 @@ class Native3DAPI:
         if not path.startswith('/api/native3d/'):
             return False
         try:
+            jobs = self.jobs
             if getattr(handler.server, 'unified_native', False) is True:
-                raise StoreError('UNIFIED_QUEUE_REQUIRED', '请通过当前画布节点及统一队列提交或取消。', 409)
+                jobs = getattr(handler.server, 'native3d_jobs', None)
+                if jobs is None or not path.startswith('/api/native3d/processing/jobs'):
+                    raise StoreError('UNIFIED_QUEUE_REQUIRED', '请通过当前画布节点及统一队列提交或取消。', 409)
+                path = path.replace('/api/native3d/processing/jobs', '/api/native3d/jobs', 1)
             if path == '/api/native3d/jobs':
                 try:
                     length = int(handler.headers.get('Content-Length', '0'))
@@ -119,9 +135,9 @@ class Native3DAPI:
                     payload = json.loads(handler.rfile.read(length).decode('utf-8'))
                 except (ValueError, UnicodeError):
                     raise StoreError('BAD_REQUEST', 'Expected JSON object up to 64 KiB')
-                handler.send_json(200, self.jobs.submit(payload))
+                handler.send_json(200, jobs.submit(payload))
             elif match := re.fullmatch(r'/api/native3d/jobs/(n3d_[a-f0-9]{32})/cancel', path):
-                handler.send_json(200, self.jobs.cancel(match[1]))
+                handler.send_json(200, jobs.cancel(match[1]))
             else:
                 raise StoreError('NOT_FOUND', 'Native3D route not found', 404)
         except StoreError as exc:

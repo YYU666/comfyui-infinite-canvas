@@ -34,6 +34,7 @@ CXX_SOURCE = r'''
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
+#include <set>
 #include <string>
 class PrimaryOnlyIO : public Assimp::DefaultIOSystem {
  std::filesystem::path primary;
@@ -67,7 +68,12 @@ int main(int argc,char** argv) { try {
  importer.SetPropertyBool(AI_CONFIG_IMPORT_FBX_PRESERVE_PIVOTS,true);
  const aiScene* scene=importer.ReadFile(argv[2],aiProcess_Triangulate|aiProcess_ValidateDataStructure);
  if(!scene) throw std::runtime_error(importer.GetErrorString());
- require(scene->mNumMeshes==1,"Only a single mesh/material primitive is supported");
+ std::set<unsigned> usedMaterials;
+ for(unsigned i=0;i<scene->mNumMeshes;i++) usedMaterials.insert(scene->mMeshes[i]->mMaterialIndex);
+ if(scene->mNumMeshes!=1 || usedMaterials.size()!=1) {
+  throw std::runtime_error("FBX incompatible: "+std::to_string(usedMaterials.size())+
+   " used materials, "+std::to_string(scene->mNumMeshes)+" mesh primitives; requires one of each");
+ }
  require(!scene->mNumAnimations && !scene->mNumCameras && !scene->mNumLights,"Animation/cameras/lights unsupported");
  require(scene->mNumTextures<=2,"At most two embedded textures supported");
  for(unsigned i=0;i<scene->mNumTextures;i++) {

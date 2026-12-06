@@ -18,7 +18,7 @@ from video_rhythm_ffmpeg import render
 JOB_ID = re.compile(r"vry_[a-f0-9]{32}")
 PROJECT_ID = re.compile(r"prj_[A-Za-z0-9_-]{1,96}")
 NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
-ASSET_PATH = re.compile(r"assets/[a-f0-9]{64}\.(mp4|mov|webm)", re.IGNORECASE)
+ASSET_PATH = re.compile(r"(?:assets/[a-f0-9]{64}\.(mp4|mov|webm)|outputs/H3_Video_[a-f0-9]{32}\.mp4)", re.IGNORECASE)
 MIN_FREE_BYTES = 1024 ** 3
 TERMINAL = {"completed", "failed", "cancelled"}
 
@@ -57,7 +57,7 @@ class VideoRhythmJobs:
             for job in self.jobs.values():
                 if job["status"] == "queued":
                     job.update(status="cancelled", stage="已取消")
-                    cleanup_workdir(self.root / job["id"], "cancelled")
+                    cleanup_workdir(self.root / job["id"], "cancelled", root=self.root)
             for runner in self.runners.values():
                 runner.cancel()
             self.wake.notify_all()
@@ -67,7 +67,7 @@ class VideoRhythmJobs:
 
     def _asset(self, project_id, relative):
         if not isinstance(relative, str) or not ASSET_PATH.fullmatch(relative):
-            raise _bad("只接受当前项目内的视频素材路径（assets/<sha256>.<ext>）。")
+            raise _bad("只接受当前项目的视频素材路径（assets/<sha256>.<ext>）或原生生成视频路径（outputs/H3_Video_<id>.mp4）。")
         return self.store.asset_file(project_id, relative)
 
     def _identity(self, payload):
@@ -125,7 +125,7 @@ class VideoRhythmJobs:
         finished = sorted((job for job in self.jobs.values() if job["status"] in TERMINAL), key=lambda job: job["createdAt"])
         while len(self.jobs) >= self.max_jobs and finished:
             old = finished.pop(0)
-            shutil.rmtree(self.root / old["id"], ignore_errors=True)
+            cleanup_workdir(self.root / old["id"], "expired", root=self.root)
             del self.jobs[old["id"]]
         if len(self.jobs) >= self.max_jobs:
             raise StoreError("VIDEO_RHYTHM_CAPACITY", "视频节奏作业过多，请稍后再试。", 429)
@@ -150,7 +150,7 @@ class VideoRhythmJobs:
                 raise StoreError("FORBIDDEN", "作业不属于此项目。", 403)
             if job["status"] == "queued":
                 job.update(status="cancelled", stage="已取消")
-                cleanup_workdir(self.root / job["id"], "cancelled")
+                cleanup_workdir(self.root / job["id"], "cancelled", root=self.root)
             elif job["status"] == "running":
                 job["stage"] = "正在取消"
                 runner = self.runners.get(job_id)
@@ -258,7 +258,7 @@ class VideoRhythmJobs:
         for directory in self.root.glob("vry_*"):
             if not directory.is_dir():
                 continue
-            record = load_export_record(directory, JOB_ID)
+            record = load_export_record(directory, JOB_ID, root=self.root)
             if record is not None:
                 records.append(record)
         records.sort(key=lambda record: (record["status"] != "running", record.get("createdAt") or 0))
@@ -270,7 +270,7 @@ class VideoRhythmJobs:
                 document = self._document(payload)
                 source = self._asset(record["projectId"], payload.get("input"))
             except (StoreError, OSError, KeyError, TypeError):
-                cleanup_workdir(self.root / record["id"], "failed")
+                cleanup_workdir(self.root / record["id"], "failed", root=self.root)
                 continue
             job = {"id": record["id"], "projectId": record["projectId"], "nodeId": record["nodeId"],
                    "progress": 1.0 if record["status"] == "completed" else 0.0, "error": None,
@@ -279,6 +279,7 @@ class VideoRhythmJobs:
             if record["status"] == "completed":
                 job.update(status="completed", stage="已导出", result=record.get("result"))
             else:
+                cleanup_workdir(self.root / record["id"], "running", root=self.root)
                 job.update(status="queued", stage="正在恢复导出", result=None)
                 restored = True
             self.jobs[record["id"]] = job
@@ -301,9 +302,10 @@ class VideoRhythmJobs:
                 raise FFmpegError(f"成片校验失败：期望 {result['frames']} 帧，实际 {check['frameCount']} 帧。")
             result["bytes"] = target.stat().st_size
             result["source"] = {"frameCount": public["frameCount"], "fps": public["fps"], "duration": public["duration"]}
-            self._record(job, "completed", result)
-            target.replace(final)
             with self.lock:
+                runner.check()
+                self._record(job, "completed", result)
+                target.replace(final)
                 job.update(status="completed", progress=1.0, stage="已导出", result=result)
         except Cancelled:
             with self.lock:
@@ -319,7 +321,7 @@ class VideoRhythmJobs:
             with self.lock:
                 self.runners.pop(job["id"], None)
                 status = job["status"]
-            cleanup_workdir(workdir, status)
+            cleanup_workdir(workdir, status, root=self.root)
 
     def wait(self, job_id, timeout=120):
         deadline = time.time() + timeout
