@@ -866,7 +866,7 @@ async function readonlyExample(catalogue) {
   context = await createContext();
   const page = await context.newPage();
   await page.goto(origin);
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('button',{name:'导入项目',exact:true}).click()]);
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.locator('header.launcher-topbar').getByRole('button',{name:'导入项目',exact:true}).click()]);
   await chooser.setFiles(source);
   const entry = page.locator('.project-entry').filter({hasText:fixture.name});
   await entry.waitFor();
@@ -911,7 +911,7 @@ async function importedExamplesScenario(catalogue){
     let page=await context.newPage();
     await page.goto(origin);
     const [chooser]=await Promise.all([
-      page.waitForEvent('filechooser'),page.getByRole('button',{name:'导入项目',exact:true}).click()]);
+      page.waitForEvent('filechooser'),page.locator('header.launcher-topbar').getByRole('button',{name:'导入项目',exact:true}).click()]);
     await chooser.setFiles(source);
     await page.locator('.project-entry').filter({hasText:name}).waitFor();
     await openProject(page,undefined,name);
