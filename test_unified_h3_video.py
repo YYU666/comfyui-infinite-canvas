@@ -152,6 +152,10 @@ class VideoFixture(unittest.TestCase):
                         break
                     if msg["op"] == "native":
                         code, data = self.route("GET", msg["args"][0])
+                    elif msg["op"] == "native-post" and mode == "browser-3d-pixal-cpu-preflight":
+                        path, body = msg["args"]
+                        self.assertEqual(path, "/api/native3d/processing/jobs")
+                        code, data = self.route("POST", path, body)
                     elif msg["op"] == "upload":
                         path, content, rev, mime = msg["args"]
                         code, data = self.route("PUT", path, base64.b64decode(content),

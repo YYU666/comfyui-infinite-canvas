@@ -3087,7 +3087,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
             return <>
               <button disabled={pixal?.ready !== true} onClick={() => addNode(type, settings, addMenu.flow)}><i><Layers3 size={17} /></i><span>{settings.title}<small>实验 · 原生 GPU</small></span><Plus size={13} /></button>
               {pixal?.ready !== true && <small role="status">{pixal?.reason || native3d.capabilityError || '正在检查 Pixal3D 本地依赖'}</small>}
-              <button onClick={() => addNode(...NATIVE3D_PRESETS.model_asset, addMenu.flow)}><i><Layers3 size={17} /></i><span>导入 GLB</span><Plus size={13} /></button>
+              <button onClick={() => addNode(...NATIVE3D_PRESETS.model_asset, addMenu.flow)}><i><Layers3 size={17} /></i><span>导入模型</span><Plus size={13} /></button>
             </>;
           })() : <>
           <small role="status">{native3d.capabilities?.operations?.source_lod?.ready ? 'Native3D LOD · 就绪' :

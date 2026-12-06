@@ -26,6 +26,12 @@ def allow_api(method, path, query):
     if method == "GET" and re.fullmatch(
             r"/api/native3d/jobs/job_[a-f0-9]{32}(?:/files/(?:model|proxy)\.glb)?", path):
         return True
+    if method == "POST" and re.fullmatch(
+            r"/api/native3d/processing/jobs(?:/n3d_[a-f0-9]{32}/cancel)?", path):
+        return True
+    if method == "GET" and re.fullmatch(
+            r"/api/native3d/jobs/n3d_[a-f0-9]{32}(?:/files/[^/]+)?", path):
+        return True
     if method == "GET" and path.startswith(("/api/pcg/tasks/", "/api/pcg/artifacts/", "/api/pcg/scene-model/")):
         return True
     if path == "/api/thumbnails":

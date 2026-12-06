@@ -61,6 +61,12 @@ try {
       const {code,data}=await rpc('upload',p,req.postDataBuffer().toString('base64'),Number(req.headers()['if-match']),req.headers()['content-type']);
       return json(data,code);
     }
+    if (mode === 'browser-3d-pixal-cpu-preflight' && p === '/api/native3d/processing/jobs' && req.method() === 'POST') {
+      submitted++;
+      const { code, data } = await rpc('native-post', p, req.postDataJSON());
+      assert.equal(code, 422);
+      return json(data, code);
+    }
     if (pixal && p.startsWith('/api/native3d/') && !p.includes('/files/')) {
       const {code,data}=await rpc('native',p+url.search);
       return json(data,code);
@@ -142,7 +148,13 @@ try {
       await new Promise(resolve=>setTimeout(resolve,60));
     }
     assert.ok(caps.capabilities?.unifiedNative,JSON.stringify(caps));
-    if (mode==='browser-3d-pixal-reopen') {
+    if (mode === 'browser-3d-pixal-cpu-preflight') {
+      await card.getByRole('button', {name:'分析模型', exact:true}).click();
+      const warning = card.locator('.native3d-error').filter({hasText:/材质 2 个.*primitive 2 个/}).first();
+      await warning.waitFor();
+      assert.equal(submitted, 1);
+      result = {submitted, warning:await warning.innerText(), forbidden};
+    } else if (mode==='browser-3d-pixal-reopen') {
       await waitForCanvas(state=>state.nodes[0].nativeJobId===job.failedJob&&state.nodes[0].status==='failed');
       const archived=page.locator('[data-id="legacy-pixal"] .native3d-node');
       await archived.getByText('历史单视角节点 · 可查看已有结果').waitFor({state:'attached'});

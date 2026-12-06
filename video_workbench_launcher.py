@@ -1011,6 +1011,8 @@ def native3d_busy(server):
     jobs = getattr(server, "native3d_jobs", None)
     if not jobs:
         return False
+    if jobs.submit_lock.locked():
+        return True
     with jobs.lock:
         return bool(jobs.active) or any(job["status"] in {"queued", "running"} for job in jobs.jobs.values())
 
@@ -1176,6 +1178,8 @@ def configure_generation(server, enabled, *, drivers=None, leases=None, device=N
                                                    concurrency=concurrency, **options)
         pixal = drivers[PixalExecutor.backend_id]
         if isinstance(pixal, PixalExecutor):
+            if getattr(server, "standalone_preview", False):
+                server.native3d_jobs = Native3DJobs(runtime_dir() / "native3d-jobs", server.project_store, standalone_cpu=True)
             server.native3d_api = Native3DAPI(PixalReadback(pixal, server.queue_manager))
         if SEEDVR2 not in drivers:
             server.queue_manager.unavailable[SEEDVR2] = seedvr2_reason

@@ -107,12 +107,13 @@ export function Native3DNode({ id, data, selected }) {
   const source = data.operation === 'analyze';
   const independent = api.unifiedNative;
   const pixal = data.operation === 'image_to_3d';
-  const unavailable = independent && !source && !pixal;
+  const processing = api.capabilities?.processingEnabled === true;
+  const unavailable = independent && !source && !pixal && (!processing || !adapter);
   const sixViews = pixal && data.nativeParameters?.multiView === true;
   const pixalReady = independent && sixViews && data.adapterId === PIXAL_MV_ADAPTER &&
     (!data.nativeParameters.outputMode || data.nativeParameters.outputMode === 'textured') && adapter?.ready === true;
-  const importOnly = independent && source;
-  const canImport = !importOnly || !(data.assetPath || data.nativePendingSource || data.nativeJobId || data.sourceJobId || data.nativeUVPlan);
+  const importOnly = independent && source && !processing;
+  const canImport = !independent || !(data.assetPath || data.nativePendingSource || data.nativeJobId || data.sourceJobId || data.nativeUVPlan);
   const inlineOutput=api.output?.(id);
   const outputData=inlineOutput?.nativeOutputRecordId?inlineOutput.data:data;
   const rerunnableResult=source&&Boolean(outputData.sourceJobId)&&['source_lod','uv'].includes(outputData.metadata?.operation);
@@ -143,7 +144,7 @@ export function Native3DNode({ id, data, selected }) {
   const diagnostic=api.diagnosticPreview?.(id);
   const diagnosticMode=data.nativeUVDiagnosticMode==='checker'&&diagnostic?.checker?'checker':'layout';
   const poster = (bakePreview?nativeAssetUrl(api.projectId,bakePreview.selected.assetPath):null) || (uvMode==='layout'&&!uvPreviews?.layoutAssetPath?uvPreviews?.layoutJobUrl:null) || nativeAssetUrl(api.projectId, diagnostic?diagnostic[diagnosticMode]:planPreviews?planPreviews[planMode]:uvMode==='grey' ? data.posterAssetPath : uvPath(uvMode));
-  const viewAssetPath = data.proxyAssetPath || (importOnly ? data.assetPath : null);
+  const viewAssetPath = data.proxyAssetPath || ((importOnly || data.nativeImportedOnly) ? data.assetPath : null);
   const rawImport = data.nativeImportedOnly && !data.metadata;
   const showsMaterial = rawImport || data.metadata?.operation === 'bake' ||
     data.metadata?.generation?.kind === 'textured-multiview';

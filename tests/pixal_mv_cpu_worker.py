@@ -73,12 +73,13 @@ def fixture(views, output, common, _config, params, progress):
                 textureCheckpointSha256=next(iter(TEXTURE.values()))[1], textureSampled=True)
 
 
-parser = argparse.ArgumentParser()
-parser.add_argument("--request",type=Path)
-parser.add_argument("--output",type=Path)
-args=parser.parse_args()
-try:
-    run(args.request,args.output,generate=fixture)
-except Exception as error:
-    print(json.dumps({"error": str(error)},ensure_ascii=True),file=sys.stderr)
-    raise
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--request",type=Path)
+    parser.add_argument("--output",type=Path)
+    args=parser.parse_args()
+    try:
+        run(args.request,args.output,generate=fixture)
+    except Exception as error:
+        print(json.dumps({"error": str(error)},ensure_ascii=True),file=sys.stderr)
+        raise
