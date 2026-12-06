@@ -60,7 +60,7 @@ def main():
     if not 0 <= args.port <= 65535 or args.port in OFFICIAL_FORBIDDEN_PORTS | {8189, 8870}:
         parser.error("Select an available preview port outside the protected workbench and ComfyUI ports.")
     default = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-    state = (args.state_dir or default / "Refmuse" / "StandalonePreview-0.1").resolve()
+    state = (args.state_dir or default / "Refmuse" / "Standalone-0.2").resolve()
     dist = HERE / "dist"
     if not (dist / "standalone-preview.json").is_file():
         parser.error("The standalone frontend is missing. Build with npm run build:standalone or use the preview ZIP.")

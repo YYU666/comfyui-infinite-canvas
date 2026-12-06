@@ -1,6 +1,6 @@
-# Refmuse 0.1.1 Windows 独立画布预览
+# Refmuse 0.2.0 Windows 独立画布
 
-本地项目画布、素材、图片调色及当前画布 Agent。浏览器通过本机独立端口访问。默认状态目录位于当前用户的 LocalAppData 下的 Refmuse/StandalonePreview-0.1，与 1.2 正式版分开。
+本地项目画布、素材及当前画布 Agent。浏览器通过本机独立端口访问。默认状态目录位于当前用户的 LocalAppData 下的 `Refmuse/Standalone-0.2`。发行范围见 [0.2.0 发行说明](RELEASE_NOTES_v0.2.0.md)。
 
 ## 安装与启动
 
@@ -25,9 +25,9 @@ py -3.12 -m venv .venv-preview
 
 手绘使用本地画层，内置原有 8 支和新增 5 支笔刷。实验 Pixal3D 校准六视角走单独的 Windows 原生环境，随包提供适配器代码。当前固定 CUDA rasterizer 的许可限非商业研究及评估。安装、模型授权、固定文件和行尾校验见 [Pixal3D 实验说明](docs/PIXAL3D_PREVIEW.md)。
 
-## 可选模型集成，待本发行构建真机验收
+## 可选模型集成
 
-ZIP 内含 Refmuse 的 Qwen Standard 和 H3 Worker 启动脚本、配方、队列接线和回执代码。实际采样使用用户单独准备的 PotionUI 工程、引擎依赖和模型权重。此前实卡回执来自另一冻结构建，本发行用 CPU 合成 Worker 核验入口与归档。以下是给已具备独立引擎环境的测试者的配置说明。
+ZIP 内含 Refmuse 的原生 Worker 启动脚本、配方、队列和回执代码。实际采样使用用户单独准备的本机引擎、依赖和模型权重。同包回归报告记录各模型的验收范围。
 
 1. **独立 Worker Python**。将 Worker 跟画布的 .venv-preview 分开。此前 Windows 实卡验收使用独立 PotionUI 仓库提交 c2c9e88954a4e5fd37d107382c78e53f71d2113c。按该工程依赖准备独立解释器，从 PyTorch 官方选取与独立引擎、Windows x64、Python 和 NVIDIA 驱动相容的 CUDA wheel。上游源码与 Torch 获取入口可核对，本包未验证从零配置任意 CUDA 组合。 [PotionUI 固定提交](https://github.com/PotionUI/PotionUI/tree/c2c9e88954a4e5fd37d107382c78e53f71d2113c) · [PyTorch 官方安装](https://pytorch.org/get-started/locally/)
 2. **H3 视频补齐 Worker 项目校验依赖**。包内 requirements-h3-worker-bridge.lock 是宿主锁中六项项目校验依赖的子集。把这六项安装到配置给 H3 的独立解释器，同时保证该解释器已有 psutil。已批准的 CPython 3.12 x64 六轮子目录可用 --no-index --find-links 指向该目录，并保留 --require-hashes。该子集不会安装 Torch、引擎或模型。 [PyPI 官方包索引](https://pypi.org/)
