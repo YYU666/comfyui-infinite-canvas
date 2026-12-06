@@ -13,6 +13,7 @@ const nodes = [
       title: '换装', prompt: '@角色 换成白色夏装', optimizedPrompt: 'Use <Picture 1> as identity.', seed: 123, status: 'done', progress: 100,
       stage: '生成完成', promptId: 'old-task', resultUrl: 'http://old-result', error: 'old-error',
       hasMedia: true, runs: [{ promptId: 'old-task' }],
+      nativeSeedvr2Run: { id: 'old-native-attempt' }, nativeSeedvr2Pending: true, nativeSeedvr2CancelRequested: true,
     },
   },
   { id: 'note-outside', type: 'note', position: { x: 1200, y: 100 }, data: { title: '外部', text: '不复制' } },
@@ -56,7 +57,7 @@ assert.equal(first.nodes[1].data.status, 'idle');
 assert.equal(first.nodes[1].data.progress, 0);
 assert.equal(first.nodes[1].data.stage, '');
 assert.deepEqual(first.nodes[1].data.runs, []);
-for (const key of ['promptId', 'resultUrl', 'error', 'hasMedia']) assert.equal(key in first.nodes[1].data, false, `清除旧任务字段 ${key}`);
+for (const key of ['promptId', 'resultUrl', 'error', 'hasMedia', 'nativeSeedvr2Run', 'nativeSeedvr2Pending', 'nativeSeedvr2CancelRequested']) assert.equal(key in first.nodes[1].data, false, `清除旧任务字段 ${key}`);
 assert.equal(first.edges[0].source, first.nodes[0].id);
 assert.equal(first.edges[0].target, first.nodes[1].id);
 assert.equal(first.edges[0].sourceHandle, 'ref');

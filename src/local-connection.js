@@ -1,4 +1,6 @@
 import { standalonePreview } from './standalone-preview.js';
+import { SEEDVR2_EXECUTOR, SEEDVR2_MODEL, SEEDVR2_RECIPE } from './native-seedvr2-image.js';
+
 export const LOCAL_RECONNECTED = 'refmuse-local-reconnected';
 export const LOCAL_START_URL = 'refmuse-canvas://start';
 export const EMPTY_METRICS = { vramUsed: null, vramTotal: null, gpuPercent: null, gpuName: null, gpuIndex: null, cpuPercent: null, ramUsed: null, ramTotal: null };
@@ -49,10 +51,14 @@ async function probeReadiness({ fetchImpl = fetch, signal } = {}) {
   };
   if (health.runtimeMode === 'unified-native') {
     const image = health.executors?.['native-h3-image'];
+    const seedvr2 = health.executors?.[SEEDVR2_EXECUTOR];
     const ready = image?.registered === true && image.recipe === 'qwen21-standard-edit-40-v1';
     return { online: false, backendOnline: true, unifiedNative: true, comfyEnabled: false,
       nativeQwen: image?.standard || { ready, missing: ready ? [] : [image?.reason || '未配置独立 Qwen 标准版执行器'] },
       nativeKrea: image?.kreaTurbo,
+      nativeSeedvr2: { ready: seedvr2?.registered === true && seedvr2.preflight === true &&
+        seedvr2.recipe === SEEDVR2_RECIPE && seedvr2.model === SEEDVR2_MODEL,
+        reason: seedvr2?.reason || '独立 SeedVR2 3B 尚未通过后端预检。' },
       state: 'unified_native', label: '独立工作台已连接', executors: health.executors || {}, metrics: { ...EMPTY_METRICS } };
   }
   if (health.native3dOnly === true) {

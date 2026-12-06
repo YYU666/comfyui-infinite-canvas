@@ -1146,12 +1146,23 @@ def configure_generation(server, enabled, *, drivers=None, leases=None, device=N
         from native3d_pixal_executor import PixalExecutor, PixalReadback
         if PixalExecutor.backend_id not in drivers:
             drivers[PixalExecutor.backend_id] = PixalExecutor(runtime_dir() / "unified-3d-attempts", server.project_store)
+        from native_seedvr2_image import BACKEND as SEEDVR2
+        from native_seedvr2_service import configured_seedvr2
+
+        seedvr2_reason = None
+        queue_path = Path(path or runtime_dir() / "unified-queue.json")
+        if SEEDVR2 not in drivers:
+            seedvr2, seedvr2_reason = configured_seedvr2(server.project_store, queue_path)
+            if seedvr2 is not None:
+                drivers[SEEDVR2] = seedvr2
         options = {"device": device} if device is not None else {}
-        server.queue_manager = UnifiedNativeQueue(path=path, drivers=drivers, leases=leases,
+        server.queue_manager = UnifiedNativeQueue(path=queue_path, drivers=drivers, leases=leases,
                                                    concurrency=concurrency, **options)
         pixal = drivers[PixalExecutor.backend_id]
         if isinstance(pixal, PixalExecutor):
             server.native3d_api = Native3DAPI(PixalReadback(pixal, server.queue_manager))
+        if SEEDVR2 not in drivers:
+            server.queue_manager.unavailable[SEEDVR2] = seedvr2_reason
         if image_reason:
             server.queue_manager.unavailable["native-h3-image"] = image_reason
         if VideoAdapter.backend_id not in drivers:

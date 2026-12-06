@@ -54,7 +54,7 @@ def reveal_asset_in_windows(file_path):
 
 def project_asset_to_reveal(store, project_id, relative):
     """Validate the lexical path before resolving, so links cannot hide aliases."""
-    if not isinstance(relative, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.[a-z0-9]+|outputs/(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png", relative):
+    if not isinstance(relative, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.[a-z0-9]+|outputs/(?:H3_Image|Qwen21_Image|H3_SeedVR2_Image)_[a-f0-9]{32}\.png", relative):
         raise StoreError("BAD_REQUEST", "素材路径无效。")
     try:
         project = store._project_path(project_id)
@@ -164,7 +164,7 @@ class ProjectAPI:
         if match:
             handler.send_json(200, self.store.native3d_backup_fragment(match.group(1), int(match.group(2))))
             return True
-        match = re.fullmatch(r"/api/projects/(prj_[A-Za-z0-9_-]+)/(?:assets/(.+)|(outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)))", path)
+        match = re.fullmatch(r"/api/projects/(prj_[A-Za-z0-9_-]+)/(?:assets/(.+)|(outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image|H3_SeedVR2_Image)_[a-f0-9]{32}\.png)))", path)
         if match:
             relative = match.group(3) or urllib.parse.unquote(match.group(2))
             if not match.group(3) and not relative.startswith("assets/"):

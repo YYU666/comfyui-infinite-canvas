@@ -801,7 +801,7 @@ class ProjectStore:
         return folder
 
     def asset_file(self, project_id, relative):
-        if re.fullmatch(r"outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)", str(relative)):
+        if re.fullmatch(r"outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image|H3_SeedVR2_Image)_[a-f0-9]{32}\.png)", str(relative)):
             folder = self.native_output_folder(project_id)
             media = folder / Path(relative).name
             if media.resolve().parent != folder.resolve() or media.is_symlink() or not media.is_file():

@@ -2,7 +2,7 @@ import { paintFlatAssetUrl } from './paint-document.js';
 // Node previews derive from original identities. Never store a thumbnail URL in
 // node.data: preview, masks, generation references and exports need the original.
 const ORIGIN = 'http://canvas.local';
-const NATIVE_IMAGE = /^(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png$/;
+const NATIVE_IMAGE = /^(?:H3_Image|Qwen21_Image|H3_SeedVR2_Image)_[a-f0-9]{32}\.png$/;
 
 export function thumbnailUrl(source) {
   if (typeof source !== 'string' || !source.startsWith('/') || source.startsWith('//')) return null;

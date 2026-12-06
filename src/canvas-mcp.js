@@ -314,6 +314,11 @@ export function nodeSummary(node, includeContent = true, graph = {}) {
     ...(isImageProcess(node) ? { processingSettings: imageProcessSettings(node.data), processedAssetPath: node.data.processedAssetPath, processedTgaAssetPath: node.data.processedTgaAssetPath, processedResultId: node.data.processedResultId } : {}),
     ...(node.data.mode === 'customWorkflow' ? { extensionDigest: node.data.extensionDigest, nodeDefinitionId: node.data.nodeDefinitionId, workflowDefinition: node.data.workflowDefinition, workflowParameters: node.data.workflowParameters } : {}),
     ...(node.data.mode === 'videoSuperResolution' ? { videoUpscaleModel: node.data.videoUpscaleModel || 'rtx', videoUpscaleScale: node.data.videoUpscaleScale ?? 2, rtxQuality: node.data.rtxQuality || 'ULTRA', rtxStrength: node.data.rtxStrength ?? 1 } : {}),
+    ...(node.data.nativeSeedvr2Run ? { nativeSeedvr2Run: node.data.nativeSeedvr2Run,
+      nativeSeedvr2Pending: Boolean(node.data.nativeSeedvr2Pending),
+      nativeSeedvr2CancelRequested: Boolean(node.data.nativeSeedvr2CancelRequested) } : {}),
+    ...(node.data.seedvr2Receipt?.outputSha256 && node.data.assetPath === `outputs/H3_SeedVR2_Image_${node.data.seedvr2Receipt.executionId}.png`
+      ? { seedvr2Receipt: node.data.seedvr2Receipt } : {}),
     status: node.data.status,
     stage: node.data.stage,
     ...(videoDownloadState(node.data) || {}),
@@ -507,7 +512,7 @@ export async function generateNodeForMcp(latest, { nodeId, wait = false, timeout
     if (node.data.status === 'error') throw new Error(node.data.error || '生成提交失败。');
     return node.data.queueJobId && node.data.queueJobId !== before ? node : null;
   }, 30000);
-  if (!wait) return { node: nodeSummary(submitted), ...((submitted.data.nativeVideoRequestId || submitted.data.nativeQwenRun) ? { jobId: submitted.data.queueJobId } : {}), ...(submitted.data.modelPickNote ? { announcement: submitted.data.modelPickNote } : {}) };
+  if (!wait) return { node: nodeSummary(submitted), ...((submitted.data.nativeVideoRequestId || submitted.data.nativeQwenRun || submitted.data.nativeSeedvr2Run) ? { jobId: submitted.data.queueJobId } : {}), ...(submitted.data.modelPickNote ? { announcement: submitted.data.modelPickNote } : {}) };
   const finished = await waitImpl(() => {
     const node = mcpNode(latest, nodeId);
     if (node.data.queueJobId !== submitted.data.queueJobId) return null;
@@ -517,7 +522,7 @@ export async function generateNodeForMcp(latest, { nodeId, wait = false, timeout
   if (finished.data.status !== 'done') throw new Error(finished.data.error || `生成结束状态：${finished.data.status}`);
   const resultEdges = latest.current.edgesRef.current.filter((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
   const resultEdge = finished.data.nativeVideoRequestId ? nativeVideoResultEdge(latest, finished)
-    : finished.data.nativeQwenRun ? resultEdges.find(e => mcpNode(latest, e.target).data.sourceQueueJobId === finished.data.queueJobId && mcpNode(latest, e.target).data.sourcePromptId === finished.data.promptId)
+    : (finished.data.nativeQwenRun || finished.data.nativeSeedvr2Run) ? resultEdges.find(e => mcpNode(latest, e.target).data.sourceQueueJobId === finished.data.queueJobId && mcpNode(latest, e.target).data.sourcePromptId === finished.data.promptId)
     : resultEdges.find((edge) => mcpNode(latest, edge.target).data.sourcePromptId === submitted.data.promptId) || resultEdges.at(-1);
   const resultNode = resultEdge ? mcpNode(latest, resultEdge.target) : null;
   return { node: nodeSummary(finished), resultNode: nodeSummary(resultNode), ...(finished.data.modelPickNote ? { announcement: finished.data.modelPickNote } : {}) };
@@ -555,6 +560,10 @@ export async function waitForNodeForMcp(latest, { nodeId, jobId, timeoutMs = 300
   const promptId = initial.data.promptId;
   const queueJobId = initial.data.queueJobId;
   if (initial.data.nativeQwenRun && jobId && jobId !== queueJobId) throw Error('节点已切换作业，请查询原 Qwen 作业。');
+  if (initial.data.nativeSeedvr2Run && jobId && jobId !== queueJobId) throw Error('节点已切换独立二采作业。');
+  if (initial.data.nativeSeedvr2Pending && !queueJobId) {
+    return { pending: true, node: nodeSummary(initial), resultNode: null };
+  }
   if (initial.data.nativeVideoRequestId && jobId && jobId !== queueJobId) throw Error('视频任务已更换。');
   if (!promptId && !queueJobId) throw new Error('这个节点还没有提交生成任务。');
   let finished;
@@ -568,11 +577,11 @@ export async function waitForNodeForMcp(latest, { nodeId, jobId, timeoutMs = 300
     const message = String(error?.message || error);
     if (!message.includes('超时') && !/timeout/i.test(message)) throw error;
     const current = mcpNode(latest, nodeId);
-    const pendingEdge = (initial.data.nativeVideoRequestId || initial.data.nativeQwenRun) ? null : latest.current.edgesRef.current.find((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
+    const pendingEdge = (initial.data.nativeVideoRequestId || initial.data.nativeQwenRun || initial.data.nativeSeedvr2Run) ? null : latest.current.edgesRef.current.find((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
     return { pending: true, node: nodeSummary(current), resultNode: pendingEdge ? nodeSummary(mcpNode(latest, pendingEdge.target)) : null };
   }
   const resultEdge = finished.data.nativeVideoRequestId ? nativeVideoResultEdge(latest, finished)
-    : finished.data.nativeQwenRun ? latest.current.edgesRef.current.find(edge => finished.data.status === 'done' && edge.source === nodeId && edge.targetHandle === 'preview'
+    : (finished.data.nativeQwenRun || finished.data.nativeSeedvr2Run) ? latest.current.edgesRef.current.find(edge => finished.data.status === 'done' && edge.source === nodeId && edge.targetHandle === 'preview'
         && mcpNode(latest, edge.target).data.sourceQueueJobId === queueJobId
         && (!finished.data.promptId || mcpNode(latest, edge.target).data.sourcePromptId === finished.data.promptId)) : latest.current.edgesRef.current.find((edge) => edge.source === nodeId && edge.targetHandle === 'preview');
   return { pending: false, node: nodeSummary(finished), resultNode: resultEdge ? nodeSummary(mcpNode(latest, resultEdge.target)) : null };
@@ -1176,9 +1185,11 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         execute: respond(async ({ nodeId }) => {
           getNode(nodeId);
           if (!latest.current.actions.cancelNode) throw new Error('当前页面不能取消生成。');
-          await latest.current.actions.cancelNode(nodeId);
+          const result = await latest.current.actions.cancelNode(nodeId);
+          if (result?.ok === false) throw new Error(result.error);
           const node = getNode(nodeId);
-          return { node: nodeSummary(node), cancelled: node.data.status === 'cancelled' };
+          return { node: nodeSummary(node), cancelled: node.data.status === 'cancelled',
+            ...(result?.cancelRequested ? { cancelRequested: true } : {}) };
         }),
       },
       {
@@ -1187,7 +1198,8 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         inputSchema: schema({ nodeId: nodeIdProperty }, ['nodeId']),
         execute: respond(async ({ nodeId }) => {
           getNode(nodeId);
-          latest.current.actions.removeNode(nodeId);
+          const deletion = latest.current.actions.removeNode(nodeId);
+          if (deletion?.ok === false) throw new Error(deletion.error);
           await waitFor(() => !latest.current.nodesRef.current.some((node) => node.id === nodeId) || null);
           return { deletedNodeId: nodeId };
         }),

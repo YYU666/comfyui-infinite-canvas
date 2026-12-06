@@ -24,13 +24,15 @@ NODE_CANDIDATE_BASE = "99667dcfb17fe453937c448bb17a993c658661f3"
 NODE_CANDIDATE_PACKAGE = "Refmuse-0.1.0-T04B-review-only-windows.zip"
 KREA_CANDIDATE_BASE = "5ff9c6dd1cf6b8ad3ec9b30a0a5801616169ae16"
 KREA_CANDIDATE_PACKAGE = "Refmuse-0.1.1-T07-review-only-windows.zip"
+SEEDVR2_CANDIDATE_BASE = "ed648afdb39330985fcc889bee1cf3eb67a211fe"
+SEEDVR2_CANDIDATE_PACKAGE = "Refmuse-0.1.1-T08-review-only-windows.zip"
 WORKER_BRIDGE = frozenset({
     "attrs", "jsonschema", "jsonschema-specifications", "referencing", "rpds-py", "typing-extensions",
 })
 RUNTIME = {
     "standalone_preview.py", "video_workbench_launcher.py",
     "image_benchmark_capture.py",
-    "native_h3_video_worker.py", "native_h3_worker.py", "native3d_pixal_worker.py",
+    "native_h3_video_worker.py", "native_h3_worker.py", "native3d_pixal_worker.py", "native_seedvr2_queue_worker.py",
 }
 EXCLUDED_ENTRYPOINTS = {
     "install.bat", "install.py", "workbench_start.py", "stop.py",
@@ -103,7 +105,7 @@ def verify_members(members):
             raise RuntimeError("Review potential private content in " + name)
 
 
-def build(output, *, integration_candidate=False, node_candidate=False, krea_candidate=False):
+def build(output, *, integration_candidate=False, node_candidate=False, krea_candidate=False, seedvr2_candidate=False):
     expected = INTEGRATION_VERSION if integration_candidate else VERSION
     base = INTEGRATION_BASE if integration_candidate else BASE
     package_name = INTEGRATION_PACKAGE if integration_candidate else PACKAGE
@@ -111,6 +113,8 @@ def build(output, *, integration_candidate=False, node_candidate=False, krea_can
         expected, base, package_name = NODE_CANDIDATE_VERSION, NODE_CANDIDATE_BASE, NODE_CANDIDATE_PACKAGE
     if krea_candidate:
         base, package_name = KREA_CANDIDATE_BASE, KREA_CANDIDATE_PACKAGE
+    if seedvr2_candidate:
+        base, package_name = SEEDVR2_CANDIDATE_BASE, SEEDVR2_CANDIDATE_PACKAGE
     if git("status", "--porcelain=v1"):
         raise RuntimeError("Package only a clean committed candidate.")
     head = git("rev-parse", "HEAD").decode().strip()
@@ -186,6 +190,7 @@ if __name__ == "__main__":
     profile.add_argument("--integration-candidate", action="store_true", help="Build the local T04 review archive, not the public release.")
     profile.add_argument("--node-candidate", action="store_true", help="Build the local T04B review archive.")
     profile.add_argument("--krea-candidate", action="store_true", help="Build the local T07 review archive.")
+    profile.add_argument("--seedvr2-candidate", action="store_true", help="Build the local T08 review archive.")
     args = parser.parse_args()
     build(args.output, integration_candidate=args.integration_candidate, node_candidate=args.node_candidate,
-          krea_candidate=args.krea_candidate)
+          krea_candidate=args.krea_candidate, seedvr2_candidate=args.seedvr2_candidate)

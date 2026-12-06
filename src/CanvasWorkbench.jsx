@@ -1,6 +1,7 @@
 import { standalonePreview } from './standalone-preview.js';
 import { prepareNativeQwen, isNativeQwenNode } from './native-qwen.js';
 import { KREA_TURBO, KREA_TURBO_LABEL, isNativeKreaTurbo, nativeKreaIssue, prepareNativeKreaTurbo, selectNativeKreaTurbo } from './native-krea-turbo.js';
+import { SEEDVR2_EXECUTOR, SEEDVR2_MODEL, prepareSeedvr2Request, seedvr2Comparison, seedvr2Request, seedvr2RequestUnsettled, verifySeedvr2Result } from './native-seedvr2-image.js';
 import { inlineImageView, compactInlineImages, imageCompactArgs } from './image-inline-output.js';
 import CharacterSheetControls from './CharacterSheetControls.jsx';
 import { CHARACTER_SHEET_STAGES } from './character-sheet-settings.js';
@@ -51,6 +52,7 @@ import { paintMaskGraph } from './paint-qwen-export.js';
 import { isMaskNode, maskSourceKey, canvasMaskGuide, qwenCanvasMask, validateCanvasMask } from './canvas-mask';
 import { planCanvasConnection } from './canvas-connections';
 import ImageLightbox from './ImageLightbox';
+import ImageComparisonControls from './ImageComparisonControls';
 import ModelLicenseNotice from './ModelLicenseNotice.jsx';
 import MossPoseNode from './MossPoseNode.jsx';
 import { buildMossPoseWorkflow, getMossPoseDependencyStatus } from './moss-pose.js';
@@ -288,10 +290,11 @@ function MediaDragSurface({ videoRef, video = false, onActivate }) {
 }
 
 function MediaNode({ id, data, selected }) {
-  const { chooseMedia, openImagePreview, viewTier, getMaskGuide, readOnly, createArtDirector } = useContext(NodeContext);
+  const { chooseMedia, openImagePreview, viewTier, getMaskGuide, readOnly, createArtDirector, projectId } = useContext(NodeContext);
   const input = useRef(null);
   const videoRef = useRef(null);
   const [maskEditorOpen, setMaskEditorOpen] = useState(false);
+  const [comparisonSide, setComparisonSide] = useState('result');
   const kind = data.kind || 'image';
   const Icon = KIND_ICON[kind];
   const showResolution = kind === 'image' && data.output;
@@ -302,6 +305,12 @@ function MediaNode({ id, data, selected }) {
   const maskGuide = kind === 'image' ? getMaskGuide(id) : null;
   const [mediaError, setMediaError] = useState('');
   const maskNode = data.mediaRole === 'mask';
+  const comparison = kind === 'image' && data.output ? seedvr2Comparison(data, projectId) : null;
+  const visibleImage = comparison?.[comparisonSide].url || data.url;
+  const showImagePreview = (side = comparisonSide) => openImagePreview({
+    url: data.url, title: data.title, name: data.name,
+    ...(comparison && { comparison, initialSide: side }),
+  });
   const openMaskEditor = () => { if (maskGuide && !readOnly) setMaskEditorOpen(true); };
   const chooseFile = async (file) => {
     setMediaError('');
@@ -317,16 +326,17 @@ function MediaNode({ id, data, selected }) {
   </div>;
   return <div className={`media-shell media-${kind} ${kind === 'image' ? 'image-node' : ''} ${selected ? 'selected' : ''} ${data.pinned ? 'pinned' : ''}`}>
     <NodeTitle id={id} data={data} kind="media" /><NodeActions id={id} data={data} selected={selected} />
-    <div className={`media-preview ${!data.url ? 'empty' : ''}`} title={maskGuide ? '单击在母图上绘制遮罩' : kind === 'image' && data.url ? '双击预览大图' : undefined} onDoubleClick={(event) => {
+    <div className={`media-preview ${!data.url ? 'empty' : ''}${comparison ? ' image-comparison-preview' : ''}`}
+      style={comparison ? { '--comparison-ratio': comparison.ratio } : undefined} title={maskGuide ? '单击在母图上绘制遮罩' : kind === 'image' && data.url ? '双击预览大图' : undefined} onDoubleClick={(event) => {
       event.stopPropagation();
       if (maskNode || maskGuide) openMaskEditor();
-      else if (kind === 'image' && data.url) openImagePreview({ url: data.url, title: data.title, name: data.name });
+      else if (kind === 'image' && data.url) showImagePreview();
       else input.current?.click();
     }}
       onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); }}
       onDrop={(e) => { e.preventDefault(); e.stopPropagation(); const file = [...(e.dataTransfer.files || [])].find((item) => item.type.startsWith(`${kind}/`)); if (file && (!maskNode || maskGuide)) void chooseFile(file).catch((error) => setMediaError(error.message)); }}>
       {data.url ? <>
-        {kind === 'image' && <CanvasImage source={data.url} alt={data.title} />}
+        {kind === 'image' && <CanvasImage source={visibleImage} alt={comparison ? comparisonSide === 'source' ? '原图' : '二采结果' : data.title} />}
         {kind === 'video' && (lightweightVideo ? <div className="media-video-compact"><Film size={24} /><span>视频预览 · 放大恢复播放</span></div> : <CanvasVideo ref={videoRef} className="nodrag" src={data.url} controls preload="metadata" playsInline />)}
         {kind === 'audio' && <div className="audio-content"><span><AudioLines size={25} /></span><strong>{data.title}</strong>{viewTier === 'full' && <audio className="nodrag" src={data.url} controls preload="metadata" />}</div>}
         {['image', 'video'].includes(kind) && <MediaDragSurface videoRef={videoRef} video={kind === 'video' && !lightweightVideo} onActivate={maskGuide ? openMaskEditor : undefined} />}
@@ -334,10 +344,11 @@ function MediaNode({ id, data, selected }) {
       {maskGuide && <button className="media-mask-edit nodrag" onClick={openMaskEditor}>绘制遮罩</button>}
       <button className="media-replace nodrag" disabled={readOnly || (maskNode && !maskGuide)} onClick={() => input.current?.click()} title={maskGuide ? '从文件导入黑白遮罩' : '替换素材'}><RefreshCw size={12} /><span>{maskGuide ? '导入' : '替换'}</span></button>
       {data.output && (kind === 'image'
-        ? <button className="media-download nodrag" title="导出图片" aria-label="导出图片" onClick={() => openImagePreview({ url: data.url, title: data.title, name: data.name })}><ArrowDownToLine size={13} /></button>
+        ? <button className="media-download nodrag" title="导出图片" aria-label="导出图片" onClick={() => showImagePreview('result')}><ArrowDownToLine size={13} /></button>
         : <a className="media-download nodrag" href={data.url} target="_blank" rel="noreferrer" title="打开并下载"><ArrowDownToLine size={13} /></a>)}
     </div>
-    <div className="media-caption"><span>{data.artDirectorStale ? `旧版解析 · ${data.artDirectorStaleReason || '待重新输出'}` : maskNode || maskGuide ? '局部遮罩' : data.nativeProcessEvidenceImageAssetPath && data.nativeProcessEvidenceImageAssetPath === data.assetPath ? '过程展示' : data.nativeDiagnosticSources?.length ? '诊断参考' : data.output ? '生成结果' : KIND_LABEL[kind]}</span><b title={showResolution ? '原始图片分辨率（像素）' : data.name}>{showResolution ? resolutionLabel : data.name || (data.url ? data.title : maskGuide ? '尚未绘制' : '未上传')}</b></div>
+    {comparison && <ImageComparisonControls comparison={comparison} side={comparisonSide} onChange={setComparisonSide} />}
+    <div className="media-caption"><span>{data.artDirectorStale ? `旧版解析 · ${data.artDirectorStaleReason || '待重新输出'}` : maskNode || maskGuide ? '局部遮罩' : data.nativeProcessEvidenceImageAssetPath && data.nativeProcessEvidenceImageAssetPath === data.assetPath ? '过程展示' : data.nativeDiagnosticSources?.length ? '诊断参考' : comparison ? 'SeedVR2 · 独立二采' : data.output ? '生成结果' : KIND_LABEL[kind]}</span>{!comparison && <b title={showResolution ? '原始图片分辨率（像素）' : data.name}>{showResolution ? resolutionLabel : data.name || (data.url ? data.title : maskGuide ? '尚未绘制' : '未上传')}</b>}</div>
     {kind === 'image' && data.url && !maskNode && <button className="nodrag art-image-shortcut" disabled={readOnly} onClick={() => createArtDirector(id)}>电子主美 · 图解分析</button>}
     {mediaError && <div className="generator-error">{mediaError}</div>}
     <input ref={input} hidden type="file" accept={accept} onChange={(e) => { if (e.target.files?.[0]) void chooseFile(e.target.files[0]).catch((error) => setMediaError(error.message)); e.target.value = ''; }} />
@@ -387,7 +398,7 @@ function BuiltinGeneratorNode({ id, data, selected }) {
   const presentation = useResultPresentation(data, data.resultUrl, false, data.mode === 'qwenEdit' && selected);
   const [sheetAdvanced, setSheetAdvanced] = useState(false);
   const {
-    updateNode, generateNode, cancelNode, reviewImageNode, serverOnline, nativeVideoReady, nativeVideoReason, nativeQwen, nativeKrea, getReferences,
+    updateNode, generateNode, cancelNode, reviewImageNode, serverOnline, nativeVideoReady, nativeVideoReason, nativeQwen, nativeKrea, nativeSeedvr2, getReferences,
     getMentionItems, attachFilesToGenerator, openImagePreview, viewTier, openNodeShare, changeQwenReferences, addQwenMask, getQwenMask, readOnly,
   } = useContext(NodeContext);
   const promptEditorRef = useRef(null);
@@ -452,6 +463,8 @@ function BuiltinGeneratorNode({ id, data, selected }) {
       </div>}
       {running && <div className="generation-overlay"><div><i style={{ width: `${data.progress || 3}%` }} /></div><span>{data.stage} · {data.progress || 0}%</span></div>}
     </div>
+    {mode === 'imageUpscale' && data.nativeSeedvr2Run && data.resultUrl && data.status !== 'done' &&
+      <span className="seedvr2-previous-output">正在显示上一次输出</span>}
     <div className="generator-subline"><span>{mode === 'characterSheet' ? `${(data.characterSheetStage || 'all') === 'all' ? '单格 1152 × 2048 · 整图 2304 × 4096' : `${CHARACTER_SHEET_STAGES[data.characterSheetStage]} · 1152 × 2048`} · ${data.qwenSteps || 40} 步` : mode === 'localRealism' ? `原图尺寸 · 局部 ${data.localRealismSize || 768} · 保护未选区域` : mode === 'outfitEdit' ? `${data.outfitPanel ? '单视图' : '四张单图'} · ${models.outfitHdLabel} · ${(data.outfitLayout || 'legacy') === 'legacy' ? '旧版拼接' : '原版面合成'}` : mode === 'qwenEdit' ? h3Image ? `保持图1比例 · ${data.h3ImageResolution || '4MP'} · 6 步` : isFlux3 ? `保持图1比例 · ${data.flux3Resolution || '1MP'} · 16 步` : `继承原图比例 · 参考精度 ${data.qwenRefResolution || 1024} · ${models.qwenSteps} 步` : ['image', 'identityEdit'].includes(mode) ? `${data.ratio} · ${outputWidth} × ${outputHeight} · ${imageSteps} 步` : mode === 'imageUpscale' ? `${data.imageScale || 1.5} 倍 · 独立图片高清` : `${data.ratio} · ${resolution}${mode === 'upscale' ? ' · 独立二采' : ` · ${data.duration} 秒`}`}</span><b>{data.status === 'done' ? '已完成' : mode === 'characterSheet' ? 'Qwen 2.1 · 无高清' : mode === 'outfitEdit' ? models.outfitModelLabel : mode === 'qwenEdit' ? models.qwenModelLabel : mode === 'identityEdit' ? 'Identity V2' : mode === 'image' ? `${imageModelLabel} 生图` : mode === 'imageUpscale' ? 'SeedVR2 高清' : mode === 'swap' ? 'H3 换人 v1.5' : mode === 'upscale' ? 'H3 高清二采' : 'H3 INT8'}</b></div>
     {mode === 'text' && nativeVideoReason && !data.error && <div className="generator-error" role="status">{nativeVideoReason}</div>}
     {nativeQwenReason && !data.error && <div className="generator-error" role="status">{nativeQwenReason}</div>}
@@ -539,6 +552,10 @@ function BuiltinGeneratorNode({ id, data, selected }) {
         {(data.targetSelection || 'largest') === 'index' && <label className="target-index">编号<input type="number" min="0" max="63" value={data.targetIndex ?? 0} disabled={running} onChange={(e) => updateNode(id, { targetIndex: Math.max(0, Number(e.target.value)) })} /></label>}
       </div>}
       {officialKrea && <p role="status" className="model-pick-note">{kreaIssue || '官方权重校验通过 · 仅文生图 · 768 × 768'}</p>}
+      {mode === 'imageUpscale' && nativeSeedvr2 && <p className="model-pick-note">
+        {nativeSeedvr2.ready ? '独立 SeedVR2 · 固定种子' : nativeSeedvr2.reason}
+        {data.nativeSeedvr2Pending && data.nativeSeedvr2Run && ' · 待确认请求 ' + data.nativeSeedvr2Run.scale + '×'}
+      </p>}
       <div className="creator-params">
         <div className="param-group">
           {!['imageUpscale', 'qwenEdit', 'characterSheet', 'outfitEdit', 'localRealism'].includes(mode) && <label className="param-pill" title={mode === 'upscale' ? '高清二采应保持与一采相同的画幅比例' : ''}><Zap size={12} /><select aria-label="画幅比例" value={data.ratio} disabled={running || officialKrea} onChange={(e) => updateNode(id, { ratio: e.target.value })}>{['16:9','9:16','1:1','4:3','3:4','21:9'].map((x) => <option key={x}>{x}</option>)}</select><ChevronDown size={11} /></label>}
@@ -548,7 +565,7 @@ function BuiltinGeneratorNode({ id, data, selected }) {
           {mode === 'image' && <><label className="param-pill" title="选择本地文生图模型"><Layers3 size={12} /><select aria-label="生图模型" value={data.imageModel || 'krea2'} disabled={running || readOnly} onChange={(e) => updateNode(id, e.target.value === KREA_TURBO ? selectNativeKreaTurbo() : { imageModel: e.target.value, ...(['flux3_klein', 'h3_image'].includes(e.target.value) ? { imageLora: 'none' } : {}), modelLockedByUser: true, modelPickNote: `已手动锁定 ${imageChoiceLabel(e.target.value)}`, error: null })}>{(nativeKrea?.enabled || officialKrea) && <option value={KREA_TURBO}>{KREA_TURBO_LABEL}</option>}<option value="krea2">Krea2 · 快速生图</option><option value="moss">MOSS · 角色与场景</option><option value="h3_image">MiniMax H3 Image INT8</option><option value="flux3_klein">FLUX 3 Image Klein INT8</option></select><ChevronDown size={11} /></label>{!officialKrea && !isMoss && !isFlux3 && !h3Image && <label className="param-pill"><Sparkles size={12} /><select aria-label="图片风格" value={data.imageLora || 'none'} disabled={running} onChange={(e) => updateNode(id, { imageLora: e.target.value })}><option value="none">无 LoRA</option><option value="realism">写实增强</option><option value="asian">亚洲人物</option><option value="fantasy">奇幻现实</option><option value="watercolor">柔和水彩</option><option value="retroAnime">复古动漫</option></select><ChevronDown size={11} /></label>}</>}
           {h3Image && <label className="param-pill" title="默认约4MP；16MP占用更多显存与时间，24GB显卡建议先用4MP"><Maximize2 size={12} /><select aria-label="H3-Image 输出尺寸" value={data.h3ImageResolution || '4MP'} disabled={running || readOnly} onChange={e => updateNode(id, { h3ImageResolution: e.target.value })}><option value="4MP">约 4MP · 标准</option><option value="16MP">约 16MP · 高显存</option></select><ChevronDown size={11} /></label>}
           {isFlux3 && <label className="param-pill" title="默认约 1MP；2K 与 4K 指长边，尺寸对齐模型；高分辨率占用更多显存与时间"><Maximize2 size={12} /><select aria-label="FLUX 3 输出尺寸" value={data.flux3Resolution || '1MP'} disabled={running || readOnly} onChange={(e) => updateNode(id, { flux3Resolution: e.target.value })}><option value="1MP">约 1MP · 标准</option><option value="2K">2K · 长边 2048</option><option value="4K">4K · 长边 4096</option></select><ChevronDown size={11} /></label>}
-          {mode === 'imageUpscale' && <label className="param-pill"><Layers3 size={12} /><select aria-label="高清模型版本" value={data.upscaleModel || 'seedvr2_3b'} disabled={running} onChange={(e) => updateNode(id, { upscaleModel: e.target.value, error: null })}><option value="seedvr2_3b">SeedVR2 3B INT8</option><option value="seedvr2_7b">SeedVR2 7B INT8</option></select><ChevronDown size={11} /></label>}
+          {mode === 'imageUpscale' && <label className="param-pill"><Layers3 size={12} /><select aria-label="高清模型版本" value={data.upscaleModel || 'seedvr2_3b'} disabled={running} onChange={(e) => updateNode(id, { upscaleModel: e.target.value, error: null })}><option value="seedvr2_3b">SeedVR2 3B INT8</option>{(!nativeSeedvr2 || data.upscaleModel === 'seedvr2_7b') && <option value="seedvr2_7b" disabled={Boolean(nativeSeedvr2)}>SeedVR2 7B INT8</option>}</select><ChevronDown size={11} /></label>}
           {mode === 'imageUpscale' && <label className="param-pill"><Maximize2 size={12} /><select aria-label="图片放大倍数" value={data.imageScale || 1.5} disabled={running} onChange={(e) => updateNode(id, { imageScale: Number(e.target.value) })}><option value={1.5}>1.5× · 约 2K</option><option value={2}>2× · 细节更多</option></select><ChevronDown size={11} /></label>}
           {mode === 'qwenEdit' && <><label className="param-pill"><Layers3 size={12} /><select aria-label="Qwen 模型版本" value={data.qwenModel || 'standard'} disabled={running || readOnly} onChange={(e) => updateNode(id, { qwenModel: e.target.value, ...(['flux3_klein', 'h3_image'].includes(e.target.value) ? { imageLora: 'none' } : {}), modelLockedByUser: true, modelPickNote: `已手动锁定 ${imageChoiceLabel(e.target.value)}`, error: null })}><option value="standard">Qwen 2.1 标准版 INT8</option><option value="turbo">Qwen 2.1 Turbo INT8</option><option value="h3_image" disabled={Boolean(mask || data.qwenSourceCrop || data.qwenMaskCrop)}>MiniMax H3 Image INT8</option><option value="flux3_klein" disabled={Boolean(mask || data.qwenSourceCrop || data.qwenMaskCrop)} title="局部遮罩与单格裁切请使用 Qwen">FLUX 3 Image Klein INT8</option></select><ChevronDown size={11} /></label>{h3Image ? <span className="param-pill active"><Zap size={12} />6 步 · H3-Image</span> : isFlux3 ? <span className="param-pill active"><Zap size={12} />16 步 · Klein</span> : data.qwenModel === 'turbo' ? <span className="param-pill active" title="官方 Turbo 8 步采样日程"><Zap size={12} />8 步 · Turbo</span> : <label className="param-pill" title="标准版使用 Euler、Simple、CFG 1"><Zap size={12} /><select aria-label="Qwen 采样步数" value={data.qwenSteps || 40} disabled={running || readOnly} onChange={(e) => updateNode(id, { qwenSteps: Number(e.target.value) })}><option value={25}>25 步 · 预览</option><option value={40}>40 步 · 质量</option></select><ChevronDown size={11} /></label>}{!isFlux3 && !h3Image && <label className="param-pill" title="风格化人物转真人时使用任转真 LoRA；普通编辑可关闭以优先保持原图"><Sparkles size={12} /><select aria-label="图生图真人化强度" value={data.imageLora === 'qwen21Realism' ? String(data.loraStrength ?? 0.6) : 'off'} disabled={running || readOnly} onChange={(e) => updateNode(id, e.target.value === 'off' ? { imageLora: 'none' } : { imageLora: 'qwen21Realism', loraStrength: Number(e.target.value) })}><option value="off">原模型</option><option value={0.45}>真人化 LoRA · 0.45</option><option value={0.6}>真人化 LoRA · 0.6</option><option value={0.8}>真人化 LoRA · 0.8</option></select><ChevronDown size={11} /></label>}</>}
           {mode === 'characterSheet' && <><label className="param-pill" title="四个视图分别使用相同的 Qwen 2.1 标准版采样质量"><Zap size={12} /><select aria-label="四视图采样步数" value={data.qwenSteps || 40} disabled={running} onChange={(e) => updateNode(id, { qwenSteps: Number(e.target.value) })}><option value={25}>每格 25 步 · 预览</option><option value={40}>每格 40 步 · 质量</option></select><ChevronDown size={11} /></label><label className="param-pill" title="风格化人物转真人时可启用；四个视图使用相同强度"><Sparkles size={12} /><select aria-label="四视图真人化强度" value={data.imageLora === 'qwen21Realism' ? String(data.loraStrength ?? 0.6) : 'off'} disabled={running} onChange={(e) => updateNode(id, e.target.value === 'off' ? { imageLora: 'none' } : { imageLora: 'qwen21Realism', loraStrength: Number(e.target.value) })}><option value="off">原模型</option><option value={0.45}>真人化 LoRA · 0.45</option><option value={0.6}>真人化 LoRA · 0.6</option><option value={0.8}>真人化 LoRA · 0.8</option></select><ChevronDown size={11} /></label></>}
@@ -558,7 +575,11 @@ function BuiltinGeneratorNode({ id, data, selected }) {
           {mode === 'swap' && <span className="param-pill active" title="SAM3.1 遮罩直接作用于源视频 latent，而非生成后回填"><Crosshair size={12} />潜空间保护</span>}
         </div>
         <button className="node-share-button nodrag" disabled={running} aria-label="上传此节点" title="上传此节点到节点库" onClick={() => openNodeShare(id)}><Upload size={14} /></button>
-        {running ? <button className="send-button cancel" onClick={() => cancelNode(id)} title="取消生成"><Square size={15} fill="currentColor" /></button> : <button className="send-button node-generate" onClick={() => generateNode(id)} disabled={officialKrea ? Boolean(kreaIssue) : !serverOnline && !(nativeVideoReady && mode === 'text') && !(nativeQwen?.ready && isNativeQwenNode(data))} title={kreaIssue || (mode === 'text' && nativeVideoReason ? nativeVideoReason : nativeQwenReason || (mode === 'imageUpscale' ? '本地高清放大' : '本地生成'))} aria-label={mode === 'characterSheet' ? ((data.characterSheetStage || 'all') === 'all' ? '生成四视图' : '生成当前单格') : '本地生成'}>{mode === 'characterSheet' ? ((data.characterSheetStage || 'all') === 'all' ? '生成四视图' : '生成当前单格') : <ArrowUp size={17} />}</button>}
+        {mode === 'imageUpscale' && nativeSeedvr2 && (data.nativeSeedvr2Pending || data.nativeSeedvr2CancelRequested && data.status === 'error') && !running && !readOnly &&
+          <button type="button" className="param-pill" onClick={() => cancelNode(id)}>取消待确认二采</button>}
+        {running ? <button className="send-button cancel" onClick={() => cancelNode(id)} title="取消生成"><Square size={15} fill="currentColor" /></button> : <button className="send-button node-generate" onClick={() => generateNode(id)} disabled={officialKrea ? Boolean(kreaIssue) : mode === 'imageUpscale' && nativeSeedvr2
+          ? !nativeSeedvr2.ready || (data.upscaleModel || SEEDVR2_MODEL) !== SEEDVR2_MODEL
+          : !serverOnline && !(nativeVideoReady && mode === 'text') && !(nativeQwen?.ready && isNativeQwenNode(data))} title={kreaIssue || (mode === 'text' && nativeVideoReason ? nativeVideoReason : nativeQwenReason || (mode === 'imageUpscale' ? (nativeSeedvr2?.ready === false ? nativeSeedvr2.reason : '本地高清放大') : '本地生成'))} aria-label={mode === 'characterSheet' ? ((data.characterSheetStage || 'all') === 'all' ? '生成四视图' : '生成当前单格') : '本地生成'}>{mode === 'characterSheet' ? ((data.characterSheetStage || 'all') === 'all' ? '生成四视图' : '生成当前单格') : <ArrowUp size={17} />}</button>}
       </div>
       {['image', 'qwenEdit'].includes(mode) && (data.modelPickNote || (data.resultUrl && data.status === 'done')) && <div className="image-model-foot nodrag">
         {data.modelPickNote ? <p className="model-pick-note">{data.modelPickNote}</p> : null}
@@ -975,6 +996,11 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     if (id === paintEditorId) throw new Error('请关闭画板后再删除节点。');
     if (edgesRef.current.some((edge) => edge.source === id && lockedQwenInput(edge))) { setProjectError('此图片正在被生成使用或设有单格裁切，请先完成生成或清除裁切再删除。'); return; }
     const node = nodesRef.current.find((item) => item.id === id);
+    if (seedvr2RequestUnsettled(node?.data)) {
+      const error = '请先确认或取消这次独立二采，再删除节点。';
+      setProjectError(error);
+      return { ok: false, error };
+    }
     if (node?.type === 'generator' && ['image', 'qwenEdit'].includes(node.data?.mode)) {
       const resultKey = imageResultKey(node.data);
       if (node.data.resultUrl && resultKey && node.data.imageReview?.resultKey !== resultKey) {
@@ -1222,20 +1248,86 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     }
   }, [nodes, edges, saveState, persistProject, setNodes]);
 
+  const syncSeedvr2Job = useCallback(async (job) => {
+    if (!job || job.backend !== SEEDVR2_EXECUTOR || job.projectId !== project.id ||
+        projectRef.current.readOnly || switchingRef.current) return;
+    const node = nodesRef.current.find(item => item.id === job.nodeId && item.type === 'generator');
+    const run = node?.data.nativeSeedvr2Run;
+    if (!run || run.id !== job.requestId) return;
+    const id = node.id;
+    const cancelled = job.status === 'cancelled' || job.deliveryCancelled || node.data.nativeSeedvr2CancelRequested;
+    if (cancelled) {
+      if (!job.deliveryCancelled && job.status !== 'cancelled') return;
+      const terminal = ['done', 'error', 'cancelled'].includes(job.status);
+      flushSync(() => updateNode(id, { queueJobId: job.id, nativeSeedvr2Pending: false, nativeSeedvr2CancelRequested: true,
+        status: terminal ? 'cancelled' : 'finishing', stage: terminal ? '二采已取消，未领取结果' : '后台正在取消二采', error: null }));
+      return;
+    }
+    if (job.status !== 'done') {
+      if (node.data.status === 'done' && node.data.queueJobId === job.id) return;
+      flushSync(() => updateNode(id, { queueJobId: job.id, nativeSeedvr2Pending: false, status: job.status,
+        stage: job.stage, progress: job.progress, error: job.error?.message || null }));
+      return;
+    }
+    let checked;
+    try { checked = verifySeedvr2Result(job, run, project.id); }
+    catch (error) {
+      updateNode(id, { queueJobId: job.id, nativeSeedvr2Pending: false, status: 'error', stage: '二采结果待核对', error: error.message });
+      return;
+    }
+    const { file, receipt } = checked;
+    const resultId = 'image-seedvr2-' + job.executionId;
+    const [width, height] = receipt.outputSize;
+    const url = assetUrl(project.id, file.assetPath);
+    const result = { id: resultId, type: 'media',
+      position: findFreePosition(nodesRef.current, { x: node.position.x + 540, y: node.position.y }, 'media'),
+      data: { kind: 'image', title: node.data.title + ' · 独立二采', name: file.filename, filename: file.filename,
+        output: true, assetPath: file.assetPath, url, metadata: { width, height }, seedvr2Receipt: receipt,
+        sourceQueueJobId: job.id, sourcePromptId: job.executionId, sourceGeneratorId: id } };
+    if (nodesRef.current.some(item => item.id === resultId)) return;
+    const runEntry = { jobId: job.id, promptId: job.executionId, resultId, status: 'done',
+      stage: `独立图片二采 · ${receipt.scale}× 已完成`,
+      time: new Date(job.finishedAt ?? Date.now()).toLocaleString('zh-CN') };
+    flushSync(() => {
+      setNodes(items => items.map(item => item.id === id ? { ...item, data: { ...item.data, queueJobId: job.id,
+        promptId: job.executionId, resultUrl: url, nativeSeedvr2Pending: false, status: 'done', progress: 100,
+        stage: '独立图片二采完成', error: null,
+        runs: [runEntry, ...(item.data.runs || []).filter(entry => entry.jobId !== job.id)].slice(0, 12) } } : item).concat(result));
+      setEdges(items => addEdge({ id: 'edge-' + resultId, source: id, target: resultId, sourceHandle: 'image', targetHandle: 'preview' }, items));
+    });
+    try { await persistProject(); }
+    catch (error) { setProjectError('二采成品已保留，画布卡片待保存：' + error.message); }
+  }, [project.id, persistProject, setEdges, setNodes, updateNode]);
+
+  useEffect(() => {
+    if (!server.unifiedNative || !server.backendOnline || project.readOnly) return;
+    let current = true;
+    for (const node of nodesRef.current) {
+      const run = node.data?.nativeSeedvr2Run;
+      if (!run) continue;
+      const action = node.data.nativeSeedvr2CancelRequested ? 'seedvr2Cancel' : 'seedvr2Status';
+      void seedvr2Request(action, project.id, node.id, run.id)
+        .then(({ job }) => { if (current && job) return syncSeedvr2Job(job); })
+        .catch(() => {});
+    }
+    return () => { current = false; };
+  }, [project.id, project.readOnly, server.unifiedNative, server.backendOnline, syncSeedvr2Job]);
+
   const syncQueueJob = useCallback(async (job) => {
+    if (job?.backend === SEEDVR2_EXECUTOR) return syncSeedvr2Job(job);
     if (!job || job.projectId !== project.id || !job.nodeId) return;
     const node = nodesRef.current.find((item) => item.id === job.nodeId && item.type === 'generator');
     const action = queueJobAction(node, job);
     if (action?.type === 'complete') await completeGeneration(node.id, action.promptId, action.history, action.attempt);
     else if (action?.type === 'patch') updateNode(node.id, action.patch);
-  }, [completeGeneration, project.id, updateNode]);
+  }, [completeGeneration, project.id, updateNode, syncSeedvr2Job]);
 
   useEffect(() => {
     const events = openQueueEvents({
       onSnapshot(snapshot) {
         const jobs = Array.isArray(snapshot?.jobs) ? snapshot.jobs : [];
         jobs.forEach((job) => { void syncQueueJob(job); });
-        const patches = absentQueueJobPatches(nodesRef.current, jobs, {
+        const patches = absentQueueJobPatches(nodesRef.current.filter(node => !node.data?.nativeSeedvr2Run), jobs, {
           loadedJobIds: loadedQueueJobIdsRef.current, seenJobIds: seenQueueJobIdsRef.current,
         });
         for (const job of jobs) if (['queued', 'running', 'finishing'].includes(job.status)) seenQueueJobIdsRef.current.add(job.id);
@@ -1608,6 +1700,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       resultNodeId: node?.data.plateResultNodeId || null,
     };
   }, [project.id]);
+  const seedvr2Submitting = useRef(new Set());
   const generateNode = useCallback(async (id) => {
     if (['videoSpeed', 'videoTimeRemap'].includes(nodesRef.current.find(node => node.id === id)?.type)) return videoRhythmRunnerRef.current.run(id);
     if (['videoChromaKey'].includes(nodesRef.current.find(node => node.id === id)?.type)) return videoChromaRunnerRef.current.run(id);
@@ -1618,10 +1711,16 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     if (nodesRef.current.find(n => n.id === id)?.type === 'artDirector') return artRunRef.current?.(id);
     if (nodesRef.current.find(n => n.id === id)?.type === 'native3d') return nativeRunRef.current.run(id);
     if (switchingRef.current || project.readOnly) return;
+    if (seedvr2Submitting.current.has(id)) return { ok: false, error: '图片二采提交正在确认。' };
     const attempt = generationAttemptsRef.current.begin(id);
     const assertCurrent = () => generationAttemptsRef.current.assert(id, attempt);
     let node = nodesRef.current.find((item) => item.id === id);
     if (isImageProcess(node)) return runImageProcess(id);
+    if (!server.unifiedNative && seedvr2RequestUnsettled(node?.data)) {
+      const error = '这个节点有未确认的独立二采，请在独立工作台确认或取消原请求。';
+      updateNode(id, { error });
+      return { ok: false, error };
+    }
     if (!['customWorkflow', 'swap', 'upscale', 'imageUpscale', 'videoSuperResolution'].includes(node?.data.mode) && !node?.data.prompt?.trim()) { updateNode(id, { status: 'error', error: '请先输入画面描述。' }); return; }
     if (mediaWritesRef.current.size) {
       updateNode(id, { status: 'uploading', stage: '正在等待素材写入磁盘', progress: 0, error: null });
@@ -1637,6 +1736,48 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     if (!server.backendOnline || (!server.online && !server.unifiedNative)) {
       updateNode(id, { status: 'error', stage: '未提交', error: server.label || '等待生成执行器连接。' });
       return;
+    }
+    if (server.unifiedNative && node.data.mode === 'imageUpscale') {
+      const before = node.data;
+      let request;
+      let sent = false;
+      seedvr2Submitting.current.add(id);
+      try {
+        if (!server.nativeSeedvr2?.ready) throw new Error(server.nativeSeedvr2?.reason || '未注册独立 SeedVR2 图片二采执行器。');
+        if (before.nativeSeedvr2Run && (isActiveTaskStatus(before.status) && !before.nativeSeedvr2Pending ||
+            before.nativeSeedvr2CancelRequested && before.status !== 'cancelled')) {
+          throw new Error('请等待上一项独立图片二采结束。');
+        }
+        request = prepareSeedvr2Request(before, getReferences(id), crypto.randomUUID().replaceAll('-', ''));
+        flushSync(() => updateNode(id, { nativeSeedvr2Run: request.marker, nativeSeedvr2Pending: true,
+          nativeSeedvr2CancelRequested: false, status: 'uploading', stage: '正在保存二采输入和参数',
+          error: null, queueJobId: null, promptId: null }));
+        await persistProject();
+        assertCurrent();
+        const live = nodesRef.current.find(item => item.id === id)?.data;
+        if (live?.nativeSeedvr2Run?.id !== request.marker.id ||
+            JSON.stringify(prepareSeedvr2Request(live, getReferences(id), request.marker.id).workflow) !== JSON.stringify(request.workflow)) {
+          throw new Error('原图或二采参数已改变，未提交。');
+        }
+        sent = true;
+        const job = await enqueueGeneration({ workflow: request.workflow, projectId: project.id, nodeId: id,
+          clientId, executor: SEEDVR2_EXECUTOR, requestId: request.marker.id });
+        assertCurrent();
+        await syncSeedvr2Job(job);
+        return { ok: true, jobId: job.id };
+      } catch (error) {
+        if (generationAttemptsRef.current.isCurrent(id, attempt)) {
+          const live = nodesRef.current.find(item => item.id === id)?.data;
+          if (sent && live?.queueJobId && !live.nativeSeedvr2Pending) return { ok: true, jobId: live.queueJobId };
+          const uncertain = Boolean(before.nativeSeedvr2Pending || sent && (!error.status || error.status >= 500));
+          const restore = request && !uncertain ? { nativeSeedvr2Run: before.nativeSeedvr2Run ?? null,
+            nativeSeedvr2Pending: false, nativeSeedvr2CancelRequested: before.nativeSeedvr2CancelRequested ?? false,
+            queueJobId: before.queueJobId ?? null, promptId: before.promptId ?? null } : {};
+          flushSync(() => updateNode(id, { ...restore, status: uncertain ? 'error' : before.resultUrl && !before.nativeSeedvr2Pending ? before.status : 'error',
+            stage: uncertain ? '原图片二采请求待确认' : '未提交', error: error.message }));
+        }
+        return { ok: false, error: error.message };
+      } finally { seedvr2Submitting.current.delete(id); }
     }
     if (node.data.qwenNativeProfile && !server.unifiedNative) {
       updateNode(id, { status: 'error', stage: '未提交', error: 'RefMuse 原生图生图需要独立工作台。' });
@@ -1762,7 +1903,8 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     }
     updateNode(id, { status: 'uploading', stage: '正在准备素材', progress: 0, error: null, promptId: null, queueJobId: null,
       ...(node.data.nativeVideoRequestId ? { nativeVideoRequestId: null } : {}),
-      ...(node.data.nativeQwenRun ? { nativeQwenRun: null, nativeQwenUnconfirmed: false } : {}) });
+      ...(node.data.nativeQwenRun ? { nativeQwenRun: null, nativeQwenUnconfirmed: false } : {}),
+      ...(node.data.nativeSeedvr2Run ? { nativeSeedvr2Run: null, nativeSeedvr2Pending: false, nativeSeedvr2CancelRequested: false } : {}) });
     try {
       if (node.data.mode === 'image' && node.data.imageModel === 'moss') {
         updateNode(id, { stage: '正在检查 MOSS 模型依赖' });
@@ -1855,7 +1997,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     } catch (error) {
       if (generationAttemptsRef.current.isCurrent(id, attempt) && error.code !== 'GENERATION_CANCELLED') updateNode(id, { status: 'error', error: error.message, stage: '提交失败' });
     }
-  }, [clientId, getReferences, getQwenMask, project.id, project.readOnly, updateNode, runImageProcess, server, persistProject]);
+  }, [clientId, getReferences, getQwenMask, project.id, project.readOnly, updateNode, runImageProcess, server, persistProject, syncSeedvr2Job]);
 
   const cancelNode = useCallback(async (id) => {
     if (nodesRef.current.find(node => node.id === id)?.type === 'videoLocalRepair') return videoRepairRunnerRef.current.cancel(id);
@@ -1864,6 +2006,28 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     if (node?.type === 'spriteAtlas') return spriteRunRef.current?.cancelSpriteAtlas(id);
     if (localImageJobsRef.current.has(id)) { localImageJobsRef.current.get(id).abort(); return; }
     const cancelledAttempt = generationAttemptsRef.current.cancel(id);
+    if (server.unifiedNative && node?.data.mode === 'imageUpscale') {
+      const run = node.data.nativeSeedvr2Run;
+      if (!run) return { ok: false, error: '当前没有可取消的独立图片二采请求。' };
+      flushSync(() => updateNode(id, { nativeSeedvr2CancelRequested: true, status: 'finishing', stage: '正在向本地队列取消二采' }));
+      try {
+        await persistProject().catch(() => {});
+        const { job } = await seedvr2Request('seedvr2Cancel', project.id, id, run.id);
+        if (!job?.deliveryCancelled || job.requestId !== run.id) throw new Error('后台未确认取消当前二采请求。');
+        await syncSeedvr2Job(job);
+        try { await persistProject(); }
+        catch (error) { setProjectError('后台已接收二采取消，画布状态待保存：' + error.message); }
+        return { ok: true, cancelRequested: true };
+      } catch (error) {
+        if (generationAttemptsRef.current.isCurrent(id, cancelledAttempt)) {
+          flushSync(() => updateNode(id, { status: 'error', stage: '取消尚待后台确认', error: error.message }));
+        }
+        return { ok: false, error: error.message };
+      }
+    }
+    if (seedvr2RequestUnsettled(node?.data)) {
+      return { ok: false, error: '请在独立工作台取消原二采请求。' };
+    }
     try {
       let target = node?.data;
       if (target?.nativeQwenUnconfirmed && target.nativeQwenRun) {
@@ -1893,7 +2057,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     } catch (error) {
       if (generationAttemptsRef.current.isCurrent(id, cancelledAttempt)) updateNode(id, { status: 'error', error: error.message });
     }
-  }, [updateNode, persistProject, project.id]);
+  }, [updateNode, persistProject, project.id, server.unifiedNative, syncSeedvr2Job]);
 
   const applyHistory = useCallback((direction) => {
     if (project.readOnly || switchingRef.current || interactionRef.current || nodesRef.current.some((node) => node.dragging || node.resizing)) return false;
@@ -2644,7 +2808,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     await persistPaintProject();
     return id;
   }, [addNode, persistPaintProject, saveCanvasAsset]);
-  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, nativeVideoReady: supportsNativeVideo(server), nativeVideoReason: nativeVideoUnavailableReason(server), nativeQwen: server.nativeQwen, nativeKrea: server.nativeKrea, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
+  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, nativeVideoReady: supportsNativeVideo(server), nativeVideoReason: nativeVideoUnavailableReason(server), nativeQwen: server.nativeQwen, nativeKrea: server.nativeKrea, nativeSeedvr2: server.nativeSeedvr2, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
   const inspectNode = useCallback((nodeId, stage) => new Promise((resolve, reject) => {
     const node = nodesRef.current.find((item) => item.id === nodeId);
     if (!node) { reject(new Error('找不到要查看的节点。')); return; }
@@ -2827,6 +2991,11 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           onClickConnectStart={(_event, handle) => { setConnecting(true); clickConnection.current = handle; setConnectionNotice('请选择目标端口，或按 Escape 取消连接。'); }} onClickConnectEnd={onClickConnectEnd}
           connectionRadius={24 / Math.max(0.12, zoom / 100)} connectOnClick nodeDragThreshold={5} nodeClickDistance={5} connectionDragThreshold={3}
           onEdgeClick={(event, edge) => { if (event.altKey) { event.preventDefault(); event.stopPropagation(); disconnectEdge(edge.id); } }}
+          onBeforeDelete={({ nodes: removed }) => {
+            if (!removed.some(node => seedvr2RequestUnsettled(node.data))) return true;
+            setProjectError('请先确认或取消这次独立二采，再删除节点。');
+            return false;
+          }}
           deleteKeyCode={project.readOnly || workflowInspection || libraryModalOpen || paintEditorId ? null : ['Backspace', 'Delete']}
           defaultViewport={saved.viewport} fitView={!saved.viewport}
           fitViewOptions={{ padding: 0.16, maxZoom: 0.85 }}
@@ -2925,7 +3094,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: '图生图', randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>{standalonePreview ? 'Qwen Standard 图生图' : '图生图'}<small>{standalonePreview ? '40 步 · 多图参考 · 模型自备' : 'Qwen Research License · 多图参考 · 标准 / Turbo'}</small></span><Plus size={13} /></button>
           {(standalonePreview || server.unifiedNative) && <button onClick={() => addNode(...NODE_PRESETS.qwen_native_reference, addMenu.flow)}><i><WandSparkles size={17} /></i><span>RefMuse 原生图生图<small>Qwen 2.1 Standard · 整图参考编码复用</small></span><Plus size={13} /></button>}
           {server.unifiedNative && server.nativeKrea?.enabled && <button onClick={() => addNode(...NODE_PRESETS.krea_turbo, addMenu.flow)}><i><WandSparkles size={17} /></i><span>Krea 2 Turbo<small>原生文生图 · 768 × 768 · 8 步</small></span><Plus size={13} /></button>}
-          {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'imageUpscale', title: '图片高清', imageScale: 1.5, randomSeed: false }, addMenu.flow)}><i><Maximize2 size={17} /></i><span>图片高清<small>SeedVR2 · Apache-2.0 · 3B / 7B</small></span><Plus size={13} /></button>}
+          {(!standalonePreview || server.unifiedNative) && <button onClick={() => addNode('generator', { mode: 'imageUpscale', title: '图片高清', imageScale: 1.5, randomSeed: false }, addMenu.flow)}><i><Maximize2 size={17} /></i><span>图片高清<small>{server.unifiedNative ? '原生 SeedVR2 3B · Alpha 保留' : 'SeedVR2 · Apache-2.0 · 3B / 7B'}</small></span><Plus size={13} /></button>}
           {!standalonePreview && <button onClick={() => addNode('generator', { mode: 'upscale', title: '视频高清二采', resolution: '720P', randomSeed: false }, addMenu.flow)}><i><Sparkles size={17} /></i><span>视频高清二采<small>H3 Community License + 放大器 Apache-2.0 · 含地域限制</small></span><Plus size={13} /></button>}
           <div className="add-menu-title">本地图片工具与素材</div>
           {!standalonePreview && <button onClick={() => addNode(...NODE_PRESETS.local_mask, addMenu.flow)}><i><Crosshair size={17} /></i><span>局部遮罩修改<small>绘制修改范围 · 连接图生图遮罩输入</small></span><Plus size={13} /></button>}

@@ -67,7 +67,7 @@ def compact_outputs(outputs, limit=12, *, native_project=None, native3d_job=None
                     if asset.startswith("assets/") and re.fullmatch(r"prj_[A-Za-z0-9_-]+", native_project):
                         item["url"] = f"/api/projects/{native_project}/assets/{urllib.parse.quote(filename)}"
                     if (re.fullmatch(r"prj_[A-Za-z0-9_-]+", native_project)
-                            and re.fullmatch(r"outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)", asset)):
+                            and re.fullmatch(r"outputs/(?:H3_Video_[a-f0-9]{32}\.mp4|(?:H3_Image|Qwen21_Image|H3_SeedVR2_Image)_[a-f0-9]{32}\.png)", asset)):
                         item["url"] = f"/api/projects/{native_project}/{asset}"
                     files.append(item)
                     if len(files) >= limit:

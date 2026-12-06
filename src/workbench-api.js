@@ -1401,7 +1401,7 @@ export function getHistory(maxItems = 60) {
 }
 
 export function viewUrl(file) {
-  if (/^prj_[A-Za-z0-9_-]+$/.test(file.nativeProjectId || '') && /^(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png$/.test(file.filename)
+  if (/^prj_[A-Za-z0-9_-]+$/.test(file.nativeProjectId || '') && /^(?:H3_Image|Qwen21_Image|H3_SeedVR2_Image)_[a-f0-9]{32}\.png$/.test(file.filename)
       && (!file.assetPath || file.assetPath === 'outputs/' + file.filename)) {
     return '/api/projects/' + file.nativeProjectId + '/outputs/' + file.filename;
   }

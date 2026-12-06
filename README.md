@@ -46,6 +46,19 @@ Qwen 所需的三份基础权重按原目录放置。扩展 LoRA 可留空。本
 - text_encoders/qwen3vl_8b_int8_convrot.safetensors
 - vae/qwen_image_2.1_vae_bf16.safetensors
 
+### SeedVR2 3B 图片高清
+
+通过现有 Python 环境配置本地 `PotionUI v0.3.0` 和模型根目录。Worker 需要具备 CUDA 的 PyTorch，以及已有的 Pillow、NumPy、safetensors 和 psutil。模型根目录包含 `diffusion_models/seedvr2_3b_int8_convrot.safetensors` 和 `vae/seedvr2_ema_vae_fp16.safetensors`。
+
+~~~powershell
+$env:REFMUSE_SEEDVR2_IMAGE = '1'
+$env:REFMUSE_SEEDVR2_IMAGE_PYTHON = $WorkerPython
+$env:REFMUSE_SEEDVR2_IMAGE_ENGINE = $PotionRoot
+$env:REFMUSE_SEEDVR2_IMAGE_MODELS = $ModelsRoot
+~~~
+
+使用绝对路径并重新启动独立预览。添加 **图片高清** 节点，连接项目内一张已保存的 PNG，并选择 1.5× 或 2×。输出按模型要求向下对齐到 16 像素的倍数，结果卡显示原图和实际成品尺寸。8 位透明输入的 Alpha 随成品保存，半透明边缘保留原图颜色。成品和回执归属当前项目，可在项目重开后从结果卡和生成记录查看。
+
 ### Krea 2 Turbo 本地预览
 
 在按上表配置独立图像 Worker 的 Python 和引擎路径后，准备已有的官方 Turbo FP8 底模、Qwen3-VL 4B FP8 编码器及 Qwen Image VAE。使用 Krea 2 Community License 和各文件适用的条款。包内提供权重校验命令，使用已有文件并生成本机回执。[模型来源](https://huggingface.co/Comfy-Org/Krea-2)
