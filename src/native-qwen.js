@@ -2,6 +2,13 @@ import { buildQwen21EditWorkflow } from './workbench-api.js';
 
 const PROJECT_PICTURE = /^(?:assets\/[a-f0-9]{64}\.(?:png|jpe?g|webp)|outputs\/(?:H3_Image|Qwen21_Image)_[a-f0-9]{32}\.png)$/;
 export const QWEN_NATIVE_REFERENCE_PROFILE = 'reference-reuse-v1';
+export const QWEN_SPEED_MODES = ['standard', 'fast'];
+
+export function normalizeQwenSpeedMode(value) {
+  if (value == null || value === '') return 'standard';
+  if (value === 'standard' || value === 'fast') return value;
+  throw new Error('Qwen 推理速度档位仅支持 standard（标准保真）或 fast（极速 FBCache）。');
+}
 
 export function isNativeQwenNode(data) {
   return data?.mode === 'qwenEdit' && (!data.qwenModel || data.qwenModel === 'standard');
@@ -26,6 +33,7 @@ export function prepareNativeQwen({ data, refs, mask, projectId, requestId, rand
   const maskAsset = mask?.data?.assetPath;
   if (mask && !/^assets\/[a-f0-9]{64}\.png$/.test(maskAsset || '')) throw new Error('请先将局部遮罩保存为项目 PNG。');
   if (Number(data.qwenSteps ?? 40) !== 40) throw new Error('独立 Qwen 2.1 标准版仅支持 40 步。');
+  const speedMode = normalizeQwenSpeedMode(data.qwenSpeedMode);
   if (data.imageLora === 'qwen21Realism' && !Number.isFinite(Number(data.loraStrength ?? .6))) throw new Error('Qwen LoRA 强度无效。');
   if (data.imageLora && !['none', 'qwen21Realism'].includes(data.imageLora)) throw new Error('该 LoRA 不适用于独立 Qwen 2.1。');
   const prefix = '/api/projects/' + projectId + '/';
@@ -47,10 +55,13 @@ export function prepareNativeQwen({ data, refs, mask, projectId, requestId, rand
   const marker = { id: pending?.id ?? requestId, seed, prompt: inputs.prompt, resolution: inputs.resolution,
     references: ordered, loraStrength: workflow.realism?.inputs.strength_model ?? null,
     ...(data.qwenNativeProfile === QWEN_NATIVE_REFERENCE_PROFILE ? { qwenNativeProfile: data.qwenNativeProfile } : {}),
-    ...(maskAsset ? { maskAsset } : {}) };
+    ...(maskAsset ? { maskAsset } : {}),
+    ...(speedMode !== 'standard' ? { qwenSpeedMode: speedMode } : {}) };
   if (maskAsset) workflow.paintMask = { asset: maskAsset };
+  if (speedMode !== 'standard') workflow.speedMode = { mode: speedMode };
   if (pending && (pending.seed !== seed || pending.prompt !== marker.prompt || pending.resolution !== marker.resolution || pending.loraStrength !== marker.loraStrength ||
       pending.qwenNativeProfile !== marker.qwenNativeProfile || pending.maskAsset !== maskAsset ||
+      (pending.qwenSpeedMode || 'standard') !== speedMode ||
       ordered.length !== pending.references.length || ordered.some((name, index) => name !== pending.references[index]))) {
     throw new Error('原提交尚待确认。请在后台队列核对原作业后再修改配方。');
   }

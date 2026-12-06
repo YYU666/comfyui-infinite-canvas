@@ -372,6 +372,144 @@ class Int8ConvRotMathAndEquivalenceTests(unittest.TestCase):
         self.assertEqual(cases, 32)
         self.assertGreater(min_cos, 0.999)
 
+    def test_clear_caches_and_offload_clear_hadamard_cache_and_weakref_check_cache(self):
+        import gc
+        import native_int8_convrot as mod
+        from native_variant_worker import PersistentQwenState
+
+        mod.clear_caches()
+        h = build_convrot_hadamard(torch, 16, device="cpu", dtype=torch.float32)
+        self.assertGreater(len(mod._HADAMARD_CACHE), 0)
+
+        # PersistentQwenState.offload_gpu() and clear_all() must purge _HADAMARD_CACHE too.
+        state = PersistentQwenState()
+        state.offload_gpu()
+        self.assertEqual(len(mod._HADAMARD_CACHE), 0)
+
+        build_convrot_hadamard(torch, 16, device="cpu", dtype=torch.float32)
+        self.assertGreater(len(mod._HADAMARD_CACHE), 0)
+        state.clear_all()
+        self.assertEqual(len(mod._HADAMARD_CACHE), 0)
+
+        # _STANDARD_HADAMARD_CHECK_CACHE must track tensor lifetime via weakref + finalize (no ABA).
+        candidate = build_convrot_hadamard(torch, 16, device="cpu", dtype=torch.float32).clone()
+        self.assertTrue(mod._is_standard_convrot_hadamard(torch, candidate, 16))
+        self.assertEqual(len(mod._STANDARD_HADAMARD_CHECK_CACHE), 1)
+        cached_key, cached_entry = next(iter(mod._STANDARD_HADAMARD_CHECK_CACHE.items()))
+        self.assertIs(cached_entry[0](), candidate)
+        self.assertTrue(cached_entry[1])
+
+        # Simulate stale ABA entry with a dead/mismatched weakref for a non-standard matrix:
+        non_standard = torch.zeros((16, 16), dtype=torch.float32)
+        ver = mod._tensor_version(non_standard)
+        ns_key = (
+            id(non_standard), non_standard.data_ptr(), tuple(non_standard.shape),
+            str(non_standard.device), str(non_standard.dtype), ver, 16,
+        )
+        mod._STANDARD_HADAMARD_CHECK_CACHE[ns_key] = (lambda: candidate, True)
+        self.assertFalse(mod._is_standard_convrot_hadamard(torch, non_standard, 16))
+
+        # Dropping candidate must automatically remove its entry via weakref.finalize.
+        del candidate
+        gc.collect()
+        self.assertNotIn(cached_key, mod._STANDARD_HADAMARD_CHECK_CACHE)
+
+    def test_triton_switch_sm80_gate_runtime_fallback_and_oom_propagation(self):
+        import native_int8_convrot as mod
+
+        mod.clear_caches()
+        mod.reset_triton_state()
+        self.addCleanup(mod.reset_triton_state)
+
+        self.assertTrue(mod.int8_convrot_triton_enabled({}))
+        self.assertTrue(mod.int8_convrot_triton_enabled({mod.TRITON_ENV: "1"}))
+        self.assertTrue(mod.int8_convrot_triton_enabled({mod.TRITON_ENV: "auto"}))
+        self.assertFalse(mod.int8_convrot_triton_enabled({mod.TRITON_ENV: "0"}))
+        self.assertFalse(mod.int8_convrot_triton_enabled({mod.TRITON_ENV: "off"}))
+
+        layer = SyntheticConvRotLinear(64, 32, 16, seed=7)
+        x = torch.randn((8, 64), dtype=torch.bfloat16)
+
+        class FakeCudaTensor:
+            """Minimal wrapper simulating a CUDA tensor on CPU for Triton dispatch gating."""
+            def __init__(self, inner):
+                self._inner = inner
+
+            @property
+            def is_cuda(self):
+                return True
+
+            @property
+            def device(self):
+                return torch.device("cuda", 0)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        fake_x = FakeCudaTensor(x)
+        expected_q, expected_s = rotate_and_quantize_int8_pytorch(torch, x, layer.convrot_hadamard, 16)
+
+        # 1) SM75 (< SM80) must NOT invoke Triton and must safely run PyTorch.
+        with (
+            patch.object(mod, "TRITON_AVAILABLE", True),
+            patch.object(mod, "_cuda_supports_triton_convrot", return_value=False),
+            patch.object(mod, "rotate_and_quantize_int8_triton", side_effect=AssertionError("must not call triton on SM75")),
+            patch.object(mod, "rotate_and_quantize_int8_pytorch", return_value=(expected_q, expected_s)),
+        ):
+            _, _, backend = mod.rotate_and_quantize_int8(torch, fake_x, layer.convrot_hadamard, 16, use_triton=True)
+            self.assertEqual(backend, "pytorch")
+
+        # 2) SM86 + TRITON_AVAILABLE + use_triton=True invokes Triton and records triton_hits.
+        fast = Int8ConvRotFastPath(torch, use_triton=True)
+        with (
+            patch.object(mod, "TRITON_AVAILABLE", True),
+            patch.object(mod, "_cuda_supports_triton_convrot", return_value=True),
+            patch.object(mod, "rotate_and_quantize_int8_triton", return_value=(expected_q, expected_s)) as triton_mock,
+            patch.object(mod, "int8_convrot_linear", wraps=mod.int8_convrot_linear),
+        ):
+            _, _, backend = mod.rotate_and_quantize_int8(torch, fake_x, layer.convrot_hadamard, 16, use_triton=True)
+            self.assertEqual(backend, "triton")
+            self.assertEqual(triton_mock.call_count, 1)
+
+        # 3) Non-OOM Triton failure latches disabled_reason and safely falls back to PyTorch.
+        mod.reset_triton_state()
+        with (
+            patch.object(mod, "TRITON_AVAILABLE", True),
+            patch.object(mod, "_cuda_supports_triton_convrot", return_value=True),
+            patch.object(mod, "rotate_and_quantize_int8_triton", side_effect=RuntimeError("triton compiler missing")) as triton_fail,
+            patch.object(mod, "rotate_and_quantize_int8_pytorch", return_value=(expected_q, expected_s)),
+        ):
+            _, _, b1 = mod.rotate_and_quantize_int8(torch, fake_x, layer.convrot_hadamard, 16, use_triton=True)
+            self.assertEqual(b1, "pytorch_triton_fallback")
+            self.assertIn("triton compiler missing", mod.triton_disabled_reason() or "")
+            # Second call skips Triton immediately because latch is tripped.
+            _, _, b2 = mod.rotate_and_quantize_int8(torch, fake_x, layer.convrot_hadamard, 16, use_triton=True)
+            self.assertEqual(b2, "pytorch")
+            self.assertEqual(triton_fail.call_count, 1)
+
+        # 4) Triton OOM must NEVER be swallowed!
+        mod.reset_triton_state()
+        with (
+            patch.object(mod, "TRITON_AVAILABLE", True),
+            patch.object(mod, "_cuda_supports_triton_convrot", return_value=True),
+            patch.object(mod, "rotate_and_quantize_int8_triton", side_effect=torch.OutOfMemoryError("triton OOM")),
+        ):
+            with self.assertRaises(torch.OutOfMemoryError):
+                mod.rotate_and_quantize_int8(torch, fake_x, layer.convrot_hadamard, 16, use_triton=True)
+            self.assertIsNone(mod.triton_disabled_reason())
+
+        # 5) Receipt includes triton_requested and triton_disabled_reason and tracks triton_fallback.
+        fast_fb = Int8ConvRotFastPath(torch, use_triton=True)
+        with (
+            fast_fb.install(layer, linear_type=SyntheticConvRotLinear),
+            patch.object(mod, "int8_convrot_linear", return_value=(torch.zeros((8, 32), dtype=torch.bfloat16), "pytorch_triton_fallback")),
+        ):
+            layer(x)
+        rec = fast_fb.receipt()
+        self.assertTrue(rec["triton_requested"])
+        self.assertEqual(rec["pytorch_hits"], 1)
+        self.assertEqual(rec["fallbacks"]["triton_fallback"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

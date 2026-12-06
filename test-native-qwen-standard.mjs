@@ -126,3 +126,20 @@ test('native mask input freezes a project PNG without adding a model graph input
   assert.throws(() => prepareNativeQwen({ data: pending, refs, projectId, requestId }), /原提交尚待确认/);
   assert.throws(() => prepareNativeQwen({ data, refs, mask: { data: { assetPath: 'assets/example.png' } }, projectId, requestId }), /项目 PNG/);
 });
+
+test('speed mode defaults to standard without mutating legacy graph and freezes fast FBCache mode cleanly', () => {
+  const stdDefault = prepareNativeQwen({ data, refs, projectId, requestId });
+  assert.equal(stdDefault.marker.qwenSpeedMode, undefined);
+  assert.equal(stdDefault.workflow.speedMode, undefined);
+
+  const stdExplicit = prepareNativeQwen({ data: { ...data, qwenSpeedMode: 'standard' }, refs, projectId, requestId });
+  assert.deepEqual(stdExplicit, stdDefault);
+
+  const fast = prepareNativeQwen({ data: { ...data, qwenSpeedMode: 'fast' }, refs, projectId, requestId });
+  assert.equal(fast.marker.qwenSpeedMode, 'fast');
+  assert.deepEqual(fast.workflow.speedMode, { mode: 'fast' });
+
+  const pendingFast = { ...data, qwenSpeedMode: 'fast', nativeQwenUnconfirmed: true, nativeQwenRun: fast.marker };
+  assert.throws(() => prepareNativeQwen({ data: { ...pendingFast, qwenSpeedMode: 'standard' }, refs, projectId, requestId }), /原提交尚待确认/);
+  assert.throws(() => prepareNativeQwen({ data: { ...data, qwenSpeedMode: 'turbo_illegal' }, refs, projectId, requestId }), /推理速度档位/);
+});

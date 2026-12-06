@@ -86,12 +86,23 @@ if __name__ == "__main__":
                                 is_initialized=lambda: True, max_memory_allocated=lambda: 1100,
                                 max_memory_reserved=lambda: 1300))
     module("safetensors.torch", load_file=lambda p: {})
+    class FakeLoadedModel:
+        def __init__(self, *, kind="diffusion_model", **extra):
+            self.module = object()
+            self.compute_dtype = "fixture-bf16"
+            self.device = "cuda" if kind == "diffusion_model" else "cpu"
+            for k, v in extra.items():
+                setattr(self, k, v)
+
+        def offload(self):
+            self.device = "cpu"
+
     class Loader:
         def __init__(self, **kw): pass
         def load(self, source, kind):
             if kind == "diffusion_model" and Path(source).name == Path(krea.FILES["dit"][0]).name:
-                return SimpleNamespace(spec=SimpleNamespace(family="krea2"), quant_format="fp8_scaled", offload=lambda: None, compute_dtype='fixture-bf16')
-            return SimpleNamespace(module=object(), offload=lambda: None, compute_dtype='fixture-bf16')
+                return FakeLoadedModel(kind=kind, spec=SimpleNamespace(family="krea2"), quant_format="fp8_scaled")
+            return FakeLoadedModel(kind=kind)
     module("src.platform.runtime.native.engine", NativeGenerator=Sampler, NativeEngineLoader=Loader, Conditioning=SimpleNamespace)
     module("src.platform.runtime.native.kernels.operations", fp8_ops=object())
     module("src.platform.runtime.native.lora", apply_loras=lambda *args, **kw: (1, 0))

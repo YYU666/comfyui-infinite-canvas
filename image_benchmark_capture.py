@@ -278,7 +278,15 @@ class Capture:
             record["attempt"]["reference_paths"] = self.child["reference_paths"]
         if "convrot_operand_cache" in self.child:
             record["attempt"]["convrot_operand_cache"] = self.child["convrot_operand_cache"]
-        for extra_key in ("int8_convrot", "persistent_worker", "dit_offload_skipped", "cache_hits"):
+        for extra_key in (
+            "int8_convrot",
+            "persistent_worker",
+            "dit_offload_skipped",
+            "cache_hits",
+            "attention_backend",
+            "speed_mode",
+            "fused_elementwise",
+        ):
             if extra_key in self.child:
                 record["attempt"][extra_key] = self.child[extra_key]
         try:

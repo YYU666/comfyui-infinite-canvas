@@ -14,6 +14,7 @@ import os
 import weakref
 
 FAST_ENV = "REFMUSE_QWEN_INT8_CONVROT_FAST"
+TRITON_ENV = "REFMUSE_QWEN_INT8_CONVROT_TRITON"
 SUPPORTED_GROUPSIZES = frozenset({4, 16, 64, 256})
 _CONVROT_H4 = (
     (1.0, 1.0, 1.0, -1.0),
@@ -25,9 +26,11 @@ _HADAMARD_CACHE: dict[tuple[int, str, str], object] = {}
 _HADAMARD_T_CACHE: dict[tuple, object] = {}
 _WEIGHT_SCALE_CACHE: dict[tuple, object] = {}
 _SM_CAPABILITY_CACHE: dict[int, tuple[int, int]] = {}
-_STANDARD_HADAMARD_CHECK_CACHE: dict[tuple, bool] = {}
+_STANDARD_HADAMARD_CHECK_CACHE: dict[tuple, tuple[object, bool]] = {}
 _MAX_HADAMARD_T_CACHE = 256
 _MAX_WEIGHT_SCALE_CACHE = 4096
+_MAX_STANDARD_HADAMARD_CHECK_CACHE = 256
+_TRITON_DISABLED_REASON: str | None = None
 
 
 def _tensor_version(tensor):
@@ -40,10 +43,22 @@ def _tensor_version(tensor):
 
 
 def clear_caches() -> None:
-    """Clear internal Hadamard/scale lookup caches (primarily for tests)."""
+    """Clear internal Hadamard/scale/check lookup caches (also called on GPU offload)."""
+    _HADAMARD_CACHE.clear()
     _HADAMARD_T_CACHE.clear()
     _WEIGHT_SCALE_CACHE.clear()
     _STANDARD_HADAMARD_CHECK_CACHE.clear()
+
+
+def reset_triton_state() -> None:
+    """Reset runtime Triton fallback latch (primarily for tests)."""
+    global _TRITON_DISABLED_REASON
+    _TRITON_DISABLED_REASON = None
+
+
+def triton_disabled_reason() -> str | None:
+    return _TRITON_DISABLED_REASON
+
 
 try:
     import triton
@@ -59,6 +74,17 @@ except Exception:
 def int8_convrot_fast_enabled(env=None) -> bool:
     source = os.environ if env is None else env
     return str(source.get(FAST_ENV, "")).strip() == "1"
+
+
+def int8_convrot_triton_enabled(env=None) -> bool:
+    """Return whether Triton fused ConvRot kernels are permitted (default: auto/True when available)."""
+    source = os.environ if env is None else env
+    raw = str(source.get(TRITON_ENV, "")).strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on", "auto", ""}:
+        return True
+    return True
 
 
 def is_valid_convrot_groupsize(group_size) -> bool:
@@ -91,16 +117,31 @@ def _is_standard_convrot_hadamard(torch_mod, hadamard, group_size: int) -> bool:
         return False
     if tuple(hadamard.shape) != (group_size, group_size):
         return False
-    ver = None if hadamard.is_inference() else getattr(hadamard, "_version", None)
-    key = (id(hadamard), hadamard.data_ptr(), tuple(hadamard.shape), str(hadamard.device), str(hadamard.dtype), ver, group_size)
-    cached = _STANDARD_HADAMARD_CHECK_CACHE.get(key)
-    if cached is not None:
-        return cached
+    ver = _tensor_version(hadamard)
+    key = (
+        id(hadamard),
+        hadamard.data_ptr(),
+        tuple(hadamard.shape),
+        str(hadamard.device),
+        str(hadamard.dtype),
+        ver,
+        group_size,
+    )
+    if ver is not None:
+        entry = _STANDARD_HADAMARD_CHECK_CACHE.get(key)
+        if entry is not None and entry[0]() is hadamard:
+            return entry[1]
     ref = build_convrot_hadamard(torch_mod, group_size, device=hadamard.device, dtype=torch_mod.float32)
     matches = bool(torch_mod.allclose(hadamard.to(torch_mod.float32), ref, atol=1e-4, rtol=1e-4))
-    if len(_STANDARD_HADAMARD_CHECK_CACHE) > 256:
-        _STANDARD_HADAMARD_CHECK_CACHE.clear()
-    _STANDARD_HADAMARD_CHECK_CACHE[key] = matches
+    if ver is not None:
+        if len(_STANDARD_HADAMARD_CHECK_CACHE) >= _MAX_STANDARD_HADAMARD_CHECK_CACHE:
+            _STANDARD_HADAMARD_CHECK_CACHE.clear()
+        try:
+            ref_weak = weakref.ref(hadamard)
+            _STANDARD_HADAMARD_CHECK_CACHE[key] = (ref_weak, matches)
+            weakref.finalize(hadamard, _STANDARD_HADAMARD_CHECK_CACHE.pop, key, None)
+        except TypeError:
+            pass
     return matches
 
 
@@ -348,11 +389,42 @@ def rotate_and_quantize_int8_pytorch(torch_mod, x_2d, hadamard, group_size: int,
     return x_q, x_scale
 
 
+def _cuda_device_capability(torch_mod, device) -> tuple[int, int]:
+    idx = device.index if device.index is not None else torch_mod.cuda.current_device()
+    cap = _SM_CAPABILITY_CACHE.get(idx)
+    if cap is None:
+        raw = torch_mod.cuda.get_device_capability(device)
+        cap = (int(raw[0]), int(raw[1]))
+        _SM_CAPABILITY_CACHE[idx] = cap
+    return cap
+
+
+def _cuda_supports_triton_convrot(torch_mod, device) -> bool:
+    try:
+        return _cuda_device_capability(torch_mod, device) >= (8, 0)
+    except Exception:
+        return False
+
+
 def rotate_and_quantize_int8(torch_mod, x_2d, hadamard, group_size: int, *, use_triton: bool = True):
-    if (use_triton and TRITON_AVAILABLE and x_2d.is_cuda
-            and _is_standard_convrot_hadamard(torch_mod, hadamard, group_size)):
-        x_q, x_scale = rotate_and_quantize_int8_triton(torch_mod, x_2d, group_size)
-        return x_q, x_scale, "triton"
+    global _TRITON_DISABLED_REASON
+    if (
+        use_triton
+        and TRITON_AVAILABLE
+        and _TRITON_DISABLED_REASON is None
+        and x_2d.is_cuda
+        and _cuda_supports_triton_convrot(torch_mod, x_2d.device)
+        and _is_standard_convrot_hadamard(torch_mod, hadamard, group_size)
+    ):
+        try:
+            x_q, x_scale = rotate_and_quantize_int8_triton(torch_mod, x_2d, group_size)
+            return x_q, x_scale, "triton"
+        except Exception as exc:
+            if _is_oom(torch_mod, exc):
+                raise
+            _TRITON_DISABLED_REASON = f"{type(exc).__name__}: {exc}"[:300]
+            x_q, x_scale = rotate_and_quantize_int8_pytorch(torch_mod, x_2d, hadamard, group_size)
+            return x_q, x_scale, "pytorch_triton_fallback"
     x_q, x_scale = rotate_and_quantize_int8_pytorch(torch_mod, x_2d, hadamard, group_size)
     return x_q, x_scale, "pytorch"
 
@@ -431,12 +503,7 @@ def _normalize_weight_scale(torch_mod, weight_scale, out_features: int, device):
 
 
 def _cuda_supports_int8_tensorcore(torch_mod, device) -> bool:
-    idx = device.index if device.index is not None else torch_mod.cuda.current_device()
-    cap = _SM_CAPABILITY_CACHE.get(idx)
-    if cap is None:
-        cap = torch_mod.cuda.get_device_capability(device)
-        _SM_CAPABILITY_CACHE[idx] = cap
-    return cap >= (7, 5)
+    return _cuda_device_capability(torch_mod, device) >= (7, 5)
 
 
 def int8_convrot_linear(
@@ -574,7 +641,11 @@ class Int8ConvRotFastPath:
             self.fallbacks["kernel_error"] += 1
             return original(x)
         self.counts["hits"] += 1
-        self.counts[f"{backend}_hits"] += 1
+        if backend == "pytorch_triton_fallback":
+            self.counts["pytorch_hits"] += 1
+            self.fallbacks["triton_fallback"] += 1
+        else:
+            self.counts[f"{backend}_hits"] += 1
         return out
 
     @contextmanager
@@ -654,4 +725,6 @@ class Int8ConvRotFastPath:
             "pytorch_hits": int(self.counts.get("pytorch_hits", 0)),
             "fallbacks": dict(self.fallbacks),
             "triton_available": bool(TRITON_AVAILABLE),
+            "triton_requested": bool(self.use_triton),
+            "triton_disabled_reason": _TRITON_DISABLED_REASON,
         }

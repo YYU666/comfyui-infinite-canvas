@@ -8,7 +8,18 @@ import os
 from pathlib import Path
 
 from image_benchmark_capture import CHILD_FLAG, child_phase, child_torch, emit_child, stat_key
-from native_int8_convrot import Int8ConvRotFastPath, int8_convrot_fast_enabled
+from native_int8_convrot import (
+    Int8ConvRotFastPath,
+    clear_caches as clear_convrot_caches,
+    int8_convrot_fast_enabled,
+    int8_convrot_triton_enabled,
+)
+from native_qwen_acceleration import (
+    configure_attention_backend,
+    configure_fused_elementwise,
+    prepare_step_cache_for_generator,
+    resolve_speed_mode,
+)
 from native_qwen_convrot_cache import GIB, ConvRotStepProbe, experiment_budget
 from native_qwen_recipe import NATIVE_PROFILE, REALISM, STANDARD, VAE, reference_size
 from native_qwen_reference_cache import ReferenceCache, cache_key
@@ -120,6 +131,7 @@ class PersistentQwenState:
             except Exception:
                 pass
         self.gpu_resident = False
+        clear_convrot_caches()
         gc.collect()
         try:
             import sys
@@ -149,6 +161,7 @@ class PersistentQwenState:
         self.lora_key = None
         self.vae = None
         self.vae_key = None
+        clear_convrot_caches()
         gc.collect()
         try:
             import sys
@@ -311,7 +324,8 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
 
     cache_hits = {"encoder": False, "dit": False, "vae": False}
     use_int8_fast = int8_convrot_fast_enabled(os.environ)
-    fast_path = Int8ConvRotFastPath(torch) if use_int8_fast else None
+    use_int8_triton = int8_convrot_triton_enabled(os.environ)
+    fast_path = Int8ConvRotFastPath(torch, use_triton=use_int8_triton) if use_int8_fast else None
     linear_type = _load_fp8_linear_type() if use_int8_fast else None
 
     progress("Qwen 正在编码提示词与参考图", 8)
@@ -344,30 +358,34 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
             if (fast_path is not None and encoder_module is not None)
             else nullcontext()
         )
-        with child_phase("vision_text_ms", synchronize=torch), encoder_ctx:
-            try:
-                cond = clip.encode_prompt(request["prompt"], "", images=rgb, do_classifier_free_guidance=False).embeds
-            except Exception as exc:
-                oom_type = getattr(torch, "OutOfMemoryError", None)
-                is_oom = (oom_type is not None and isinstance(exc, oom_type)) or "out of memory" in str(exc).lower()
-                if state is not None and state.dit is not None and is_oom:
-                    _offload_component(state.dit)
-                    _offload_component(state.vae)
-                    gc.collect()
-                    torch.cuda.empty_cache()
-                    retry_budget = max(1, torch.cuda.mem_get_info()[0] / 2**30 - 4)
-                    configure_text_encoder_placement("auto", vram_budget_gb=retry_budget)
+        try:
+            with child_phase("vision_text_ms", synchronize=torch), encoder_ctx:
+                try:
                     cond = clip.encode_prompt(request["prompt"], "", images=rgb, do_classifier_free_guidance=False).embeds
-                else:
-                    raise
-
-        if state is not None and state.encoder is encoder:
-            _offload_component(encoder)
-            del images
-        else:
-            del encoder, clip, images
-        gc.collect()
-        torch.cuda.empty_cache()
+                except Exception as exc:
+                    oom_type = getattr(torch, "OutOfMemoryError", None)
+                    is_oom = (oom_type is not None and isinstance(exc, oom_type)) or "out of memory" in str(exc).lower()
+                    if state is not None and state.dit is not None and is_oom:
+                        _offload_component(state.dit)
+                        _offload_component(state.vae)
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        retry_budget = max(1, torch.cuda.mem_get_info()[0] / 2**30 - 4)
+                        configure_text_encoder_placement("auto", vram_budget_gb=retry_budget)
+                        cond = clip.encode_prompt(request["prompt"], "", images=rgb, do_classifier_free_guidance=False).embeds
+                    else:
+                        raise
+        finally:
+            try:
+                _offload_component(encoder)
+            except Exception:
+                pass
+            if state is not None and state.encoder is encoder:
+                del images
+            else:
+                del encoder, clip, images
+            gc.collect()
+            torch.cuda.empty_cache()
 
         dit_key = _safe_file_fingerprint(dit_path) if state is not None else None
         lora_key = (
@@ -377,13 +395,22 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
         )
         vae_key = _safe_file_fingerprint(vae_path) if state is not None else None
 
-        free_after_te_gb = torch.cuda.mem_get_info()[0] / 2**30
         dit_reused = bool(
             state is not None
             and state.dit is not None
             and state.dit_key == dit_key
             and state.lora_key == lora_key
         )
+        if not dit_reused and state is not None and state.dit is not None:
+            # Release the previous resident DiT BEFORE measuring free VRAM for the new budget.
+            _offload_component(state.dit)
+            state.dit = None
+            state.dit_key = None
+            state.lora_key = None
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        free_after_te_gb = torch.cuda.mem_get_info()[0] / 2**30
         dit_resident_gb = (
             float(getattr(state.dit, "estimated_vram_gb", 0.0) or 0.0)
             if (dit_reused and _is_component_on_cuda(state.dit))
@@ -397,13 +424,6 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
             dit = state.dit
             cache_hits["dit"] = True
         else:
-            if state is not None and state.dit is not None:
-                _offload_component(state.dit)
-                state.dit = None
-                state.dit_key = None
-                state.lora_key = None
-                gc.collect()
-                torch.cuda.empty_cache()
             with child_phase("model_load_ms"):
                 loader = NativeEngineLoader(device="cuda", vram_gb=budget, fp8_quantize="off")
                 dit = loader.load(dit_path, "diffusion_model")
@@ -537,18 +557,64 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
             if (fast_path is not None and hasattr(dit, "module"))
             else nullcontext()
         )
+        requested_speed, requested_fbcache, initial_speed_fallback = resolve_speed_mode(request, os.environ)
+        step_cache_options, speed_telemetry = prepare_step_cache_for_generator(
+            gen, dit, requested_speed, requested_fbcache, initial_fallback=initial_speed_fallback,
+        )
 
         sampled = False
+        attn_telemetry = None
+        fused_telemetry = None
         try:
-            with child_phase("sample_ms", synchronize=torch), operands, dit_fast_ctx:
-                out = gen.sample(Conditioning(cond=cond), shape, seed=request["seed"], steps=steps,
-                                 cfg_scale=1, sampler="euler", sigmas=torch.tensor(sigmas), noise=noise, hooks=hooks)
+            with (
+                configure_attention_backend(os.environ) as attn_info,
+                configure_fused_elementwise(os.environ) as fused_info,
+                child_phase("sample_ms", synchronize=torch),
+                operands,
+                dit_fast_ctx,
+            ):
+                attn_telemetry = attn_info
+                fused_telemetry = fused_info
+                sample_kwargs = dict(
+                    seed=request["seed"],
+                    steps=steps,
+                    cfg_scale=1,
+                    sampler="euler",
+                    sigmas=torch.tensor(sigmas),
+                    noise=noise,
+                    hooks=hooks,
+                )
+                if step_cache_options is not None:
+                    try:
+                        out = gen.sample(
+                            Conditioning(cond=cond),
+                            shape,
+                            step_cache_options=step_cache_options,
+                            **sample_kwargs,
+                        )
+                    except TypeError as exc:
+                        if "step_cache" not in str(exc):
+                            raise
+                        speed_telemetry.update(
+                            speed_mode_active="standard",
+                            fbcache_enabled=False,
+                            fbcache_options=None,
+                            fbcache_fallback_reason=f"runtime_type_error:{str(exc)[:120]}",
+                        )
+                        out = gen.sample(Conditioning(cond=cond), shape, **sample_kwargs)
+                else:
+                    out = gen.sample(Conditioning(cond=cond), shape, **sample_kwargs)
             sampled = True
         finally:
             if probe is not None:
                 emit_child(convrot_operand_cache=probe.receipt(sampled))
             if fast_path is not None:
                 emit_child(int8_convrot=fast_path.receipt())
+            if attn_telemetry is not None:
+                emit_child(attention_backend=attn_telemetry)
+            if fused_telemetry is not None:
+                emit_child(fused_elementwise=fused_telemetry)
+            emit_child(speed_mode=speed_telemetry)
 
         progress("Qwen 解码图片", 92)
         skip_offload = can_keep_dit_for_decode(gen, out, torch)
@@ -561,5 +627,6 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
         if state is not None:
             # Keep DiT resident when decode skipped offload; offload VAE so next run's TE has headroom.
             _offload_component(vae)
-            state.gpu_resident = bool(skip_offload or _is_component_on_cuda(dit))
+            # Reflect actual device residency (handles decode()-internal OOM offload fallback).
+            state.gpu_resident = _is_component_on_cuda(dit)
         return result_img

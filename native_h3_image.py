@@ -84,11 +84,21 @@ class NativeImageAdapter:
         self._daemon = NativeImageDaemonClient(self.scratch / "daemon")
 
     def release_gpu_resources(self, *, reason="explicit", device=None, shutdown=True, timeout=5.0):
-        """Release or shut down any resident image worker before another GPU executor runs."""
+        """Release or shut down any resident image worker before another GPU executor runs.
+
+        When `device` is specified, only release a resident daemon pinned to that device
+        so multi-GPU environments do not preempt workers on unrelated devices.
+        """
+        if device is not None:
+            active_device = self._daemon.device
+            if not self._daemon.is_alive():
+                return False
+            if active_device is not None and str(active_device).lower() != str(device).lower():
+                return False
         if shutdown:
             self._daemon.shutdown(timeout=timeout, reason=reason)
-        else:
-            self._daemon.release(timeout=timeout)
+            return True
+        return bool(self._daemon.release(timeout=timeout))
 
     def image_capabilities(self):
         missing = self.missing() if self.qwen_enabled else ["未启用独立 Qwen 标准版"]
@@ -163,9 +173,14 @@ class NativeImageAdapter:
                 marker["qwenNativeProfile"] = profile
             if options.get("maskAsset"):
                 marker["maskAsset"] = options["maskAsset"]
+            speed_mode = options.get("qwenSpeedMode") or "standard"
+            if speed_mode != "standard":
+                marker["qwenSpeedMode"] = speed_mode
+            node_speed_mode = data.get("qwenSpeedMode") or "standard"
             if (not re.fullmatch(r"[a-f0-9]{32}", str(marker["id"])) or data.get("nativeQwenRun") != marker
                     or data.get("mode") != "qwenEdit" or data.get("qwenModel", "standard") != "standard"
                     or data.get("qwenNativeProfile") != profile
+                    or node_speed_mode not in ("standard", "fast") or node_speed_mode != speed_mode
                     or data.get("qwenCacheDevice", "auto") != "auto" or data.get("qwenSteps", 40) not in (40, "40")
                     or data.get("shotId") or data.get("qwenMaskCrop") or data.get("qwenSourceCrop")):
                 raise ValueError("已保存的原节点、参考缓存或 40 步标准版配方与申请不符。")

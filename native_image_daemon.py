@@ -28,10 +28,34 @@ PROTO_PREFIX = "@@REFMUSE_IPC@@ "
 FORWARDED_JOB_ENV_KEYS = (
     "REFMUSE_QWEN_CONVROT_CACHE_MIB",
     "REFMUSE_QWEN_INT8_CONVROT_FAST",
+    "REFMUSE_QWEN_INT8_CONVROT_TRITON",
+    "REFMUSE_QWEN_ATTENTION_BACKEND",
+    "REFMUSE_QWEN_SAGE_ATTENTION",
+    "REFMUSE_QWEN_FUSED_ELEMENTWISE",
+    "REFMUSE_QWEN_SPEED_MODE",
+    "REFMUSE_QWEN_FBCACHE_THRESHOLD",
+    "REFMUSE_QWEN_FBCACHE_WARMUP",
+    "REFMUSE_QWEN_FBCACHE_MAX_SKIP",
     "REFMUSE_QWEN_KEEP_DIT_ON_DECODE",
     "REFMUSE_QWEN_CACHE_ENCODER",
     CHILD_FLAG,
 )
+
+
+def _set_binary_mode_win32(fd) -> bool:
+    """Explicitly put a real Win32 file descriptor into O_BINARY mode."""
+    if sys.platform != "win32" or not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        return False
+    o_binary = getattr(os, "O_BINARY", None)
+    if o_binary is None:
+        return False
+    try:
+        import msvcrt
+
+        msvcrt.setmode(fd, o_binary)
+        return True
+    except (OSError, ValueError, AttributeError, ImportError):
+        return False
 
 
 def persistent_worker_enabled(env=None) -> bool:
@@ -73,8 +97,9 @@ def open_protocol_channel():
     sys.stdout.flush()
     sys.stderr.flush()
     proto_fd = os.dup(1)
+    _set_binary_mode_win32(proto_fd)
     os.dup2(2, 1)
-    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    proto_out = os.fdopen(proto_fd, "w", encoding="utf-8", newline="\n", buffering=1)
     sys.stdout = sys.stderr
     return proto_out
 
@@ -151,6 +176,7 @@ def _iter_daemon_lines(inp, *, poll_interval: float = 0.01):
                 is_pipe = False
 
             if is_pipe:
+                _set_binary_mode_win32(fd)
                 if not ok:
                     return
                 buf = bytearray()
@@ -313,6 +339,8 @@ def run_daemon_loop(
         cancelled = False
         err_msg = None
         cache_info = {}
+        lease_relinquish_failed = False
+        lease_relinquish_error = None
         try:
             for key in FORWARDED_JOB_ENV_KEYS:
                 if key in job_env and job_env[key] is not None:
@@ -364,9 +392,13 @@ def run_daemon_loop(
                 active_cancel["event"] = None
             if adopted and lease_relinquisher is not None:
                 try:
-                    lease_relinquisher(lease)
-                except Exception:
-                    pass
+                    relinquished = lease_relinquisher(lease)
+                    if not relinquished:
+                        lease_relinquish_failed = True
+                        lease_relinquish_error = "relinquish_worker_lease returned False"
+                except Exception as exc:
+                    lease_relinquish_failed = True
+                    lease_relinquish_error = f"{type(exc).__name__}: {exc}"[:400]
 
         last_active = time.monotonic()
         _emit({
@@ -378,6 +410,8 @@ def run_daemon_loop(
             "pid": os.getpid(),
             "cache": cache_info,
             "resident": _state_summary(),
+            "lease_relinquish_failed": lease_relinquish_failed,
+            "lease_relinquish_error": lease_relinquish_error,
         })
 
 
@@ -404,6 +438,8 @@ class NativeImageDaemonClient:
     def __init__(self, log_root: Path):
         self.log_root = Path(log_root)
         self._lock = threading.RLock()
+        self._proc_lock = threading.Lock()
+        self._shutdown_event = threading.Event()
         self._process: subprocess.Popen | None = None
         self._command: tuple[str, ...] | None = None
         self._device: str | None = None
@@ -415,10 +451,20 @@ class NativeImageDaemonClient:
 
     @property
     def pid(self) -> int | None:
-        with self._lock:
-            if self._process is not None and self._process.poll() is None:
-                return self._process.pid
-            return None
+        with self._proc_lock:
+            proc = self._process
+        if proc is not None and proc.poll() is None:
+            return proc.pid
+        return None
+
+    @property
+    def device(self) -> str | None:
+        with self._proc_lock:
+            proc = self._process
+            dev = self._device
+        if proc is not None and proc.poll() is None:
+            return dev
+        return None
 
     def is_alive(self) -> bool:
         return self.pid is not None
@@ -461,10 +507,11 @@ class NativeImageDaemonClient:
             bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        self._process = proc
-        self._command = daemon_cmd
-        self._device = device
-        self._log_handle = log_handle
+        with self._proc_lock:
+            self._process = proc
+            self._command = daemon_cmd
+            self._device = device
+            self._log_handle = log_handle
         events = self._events
 
         def _stdout_reader():
@@ -519,10 +566,15 @@ class NativeImageDaemonClient:
             raise RuntimeError(f"向常驻 Qwen Worker 写入指令失败：{exc}") from exc
 
     def _cleanup_dead_locked(self) -> None:
-        proc = self._process
-        self._process = None
-        self._command = None
-        self._device = None
+        with self._proc_lock:
+            proc = self._process
+            reader_thread = self._reader_thread
+            log_handle = self._log_handle
+            self._process = None
+            self._command = None
+            self._device = None
+            self._reader_thread = None
+            self._log_handle = None
         if proc is not None:
             for stream in (proc.stdin, proc.stdout):
                 if stream is not None:
@@ -530,21 +582,34 @@ class NativeImageDaemonClient:
                         stream.close()
                     except OSError:
                         pass
-        if self._reader_thread is not None and self._reader_thread.is_alive():
-            self._reader_thread.join(timeout=2.0)
-        self._reader_thread = None
-        if self._log_handle is not None:
+        if reader_thread is not None and reader_thread.is_alive():
+            reader_thread.join(timeout=2.0)
+        if log_handle is not None:
             try:
-                self._log_handle.close()
+                log_handle.close()
             except OSError:
                 pass
-            self._log_handle = None
 
-    def _kill_locked(self) -> None:
-        proc = self._process
+    def _kill_locked(self, *, timeout: float = 5.0) -> None:
+        with self._proc_lock:
+            proc = self._process
         if proc is not None:
-            _kill_process_tree(proc)
+            _kill_process_tree(proc, timeout=timeout)
         self._cleanup_dead_locked()
+
+    @staticmethod
+    def _reconcile_worker_lease(grant) -> bool:
+        if grant is None:
+            return True
+        manager = getattr(grant, "manager", None)
+        reconcile = getattr(manager, "reconcile_worker_release", None)
+        if callable(reconcile):
+            return bool(reconcile(grant.device, grant.owner, token=grant.token))
+        return True
+
+    def _force_kill_and_reconcile_lease(self, grant, *, timeout: float = 5.0) -> bool:
+        self._kill_locked(timeout=timeout)
+        return self._reconcile_worker_lease(grant)
 
     def _wait_reply_locked(self, expected_op: str, req_id: str, timeout: float) -> dict | None:
         deadline = time.monotonic() + timeout
@@ -575,7 +640,10 @@ class NativeImageDaemonClient:
 
     def release(self, *, timeout: float = 5.0) -> bool:
         """Ask the resident worker to offload GPU models without exiting."""
-        with self._lock:
+        lock_wait = max(0.05, float(timeout))
+        if not self._lock.acquire(timeout=lock_wait):
+            return False
+        try:
             if self._process is None or self._process.poll() is not None:
                 self._cleanup_dead_locked()
                 return True
@@ -588,11 +656,14 @@ class NativeImageDaemonClient:
             if reply is not None:
                 self._last_resident = reply.get("resident") or {}
                 return True
-            self._kill_locked()
+            self._kill_locked(timeout=min(float(timeout), 5.0))
             return False
+        finally:
+            self._lock.release()
 
     def _shutdown_locked(self, *, timeout: float = 5.0, reason: str = "requested") -> None:
-        proc = self._process
+        with self._proc_lock:
+            proc = self._process
         if proc is None:
             return
         if proc.poll() is None:
@@ -603,19 +674,51 @@ class NativeImageDaemonClient:
             except RuntimeError:
                 pass
             try:
-                proc.wait(timeout=max(0.5, timeout))
+                proc.wait(timeout=max(0.2, timeout))
             except subprocess.TimeoutExpired:
-                _kill_process_tree(proc)
+                _kill_process_tree(proc, timeout=max(0.2, min(timeout, 5.0)))
         self._cleanup_dead_locked()
 
     def shutdown(self, *, timeout: float = 5.0, reason: str = "requested") -> None:
-        with self._lock:
-            self._shutdown_locked(timeout=timeout, reason=reason)
+        """Shut down the resident daemon within a bounded timeout even if run_job holds _lock."""
+        budget = max(0.05, float(timeout))
+        deadline = time.monotonic() + budget
+        self._shutdown_event.set()
+        lock_wait = min(max(0.05, budget * 0.4), 1.0)
+        if self._lock.acquire(timeout=lock_wait):
+            try:
+                remaining = max(0.1, deadline - time.monotonic())
+                self._shutdown_locked(timeout=remaining, reason=reason)
+                return
+            finally:
+                self._lock.release()
+
+        # Fallback path when run_job is wedged holding self._lock: force-kill the process tree
+        # without waiting indefinitely for self._lock, then release handles/state safely.
+        with self._proc_lock:
+            proc = self._process
+        if proc is not None and proc.poll() is None:
+            try:
+                _kill_process_tree(proc, timeout=max(0.1, deadline - time.monotonic()))
+            except RuntimeError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        remaining = max(0.02, min(0.25, deadline - time.monotonic()))
+        if self._lock.acquire(timeout=remaining):
+            try:
+                self._cleanup_dead_locked()
+            finally:
+                self._lock.release()
+        else:
+            self._cleanup_dead_locked()
 
     def run_job(self, command: list[str], folder: Path, request: dict, grant, cancel, report, label: str, env: dict) -> bool:
         if cancel.is_set():
             return False
         with self._lock:
+            self._shutdown_event.clear()
             self._start_locked(command, grant.device if grant is not None else None, env)
             assert self._process is not None
             req_id = uuid.uuid4().hex
@@ -656,14 +759,17 @@ class NativeImageDaemonClient:
                 with monitor if monitor else nullcontext():
                     try:
                         while True:
-                            if cancel.is_set() and not cancel_sent:
+                            if (cancel.is_set() or self._shutdown_event.is_set()) and not cancel_sent:
                                 cancel_sent = True
-                                (folder / "cancel.requested").touch()
+                                try:
+                                    (folder / "cancel.requested").touch()
+                                except OSError:
+                                    pass
                                 try:
                                     self._send_locked({"op": "cancel", "id": req_id})
                                 except RuntimeError:
                                     pass
-                                cancel_deadline = time.monotonic() + 2.0
+                                cancel_deadline = time.monotonic() + (0.25 if self._shutdown_event.is_set() else 2.0)
 
                             if cancel_deadline is not None and time.monotonic() >= cancel_deadline:
                                 self._kill_locked()
@@ -675,7 +781,7 @@ class NativeImageDaemonClient:
                                 if self._process is None or self._process.poll() is not None:
                                     code = self._process.returncode if self._process is not None else -1
                                     self._cleanup_dead_locked()
-                                    if cancel.is_set():
+                                    if cancel.is_set() or self._shutdown_event.is_set():
                                         return False
                                     detail = f"退出码 {code}" + (f"，最后阶段 {last[0]}" if last else "")
                                     raise RuntimeError(label + " 常驻 Worker 意外退出，" + detail)
@@ -699,7 +805,7 @@ class NativeImageDaemonClient:
                                     except subprocess.TimeoutExpired:
                                         code = -1
                                 self._cleanup_dead_locked()
-                                if cancel.is_set():
+                                if cancel.is_set() or self._shutdown_event.is_set():
                                     return False
                                 detail = f"退出码 {code}" + (f"，最后阶段 {last[0]}" if last else "")
                                 raise RuntimeError(label + " 常驻 Worker 通道关闭，" + detail)
@@ -709,7 +815,13 @@ class NativeImageDaemonClient:
                 if capture and grant is not None:
                     capture.read_child(folder, grant, monitor)
 
-            if cancel.is_set() or (result and result.get("cancelled")):
+            if result and result.get("lease_relinquish_failed"):
+                reconciled = self._force_kill_and_reconcile_lease(grant)
+                if not reconciled:
+                    err_detail = result.get("lease_relinquish_error") or "GPU 租约交还失败"
+                    raise RuntimeError(f"{label} 常驻 Worker 租约交还失败且对账未释放：{err_detail}")
+
+            if cancel.is_set() or self._shutdown_event.is_set() or (result and result.get("cancelled")):
                 return False
             if not result or not result.get("ok"):
                 err = (result or {}).get("error") or "未知错误"

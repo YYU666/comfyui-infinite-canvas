@@ -1,9 +1,11 @@
 """Queue substrate for the opt-in independent host. Model drivers are host-owned."""
 from contextlib import nullcontext
 import copy
+import inspect
 import json
 import re
 import threading
+import time
 import uuid
 
 from image_benchmark_capture import Capture, benchmark_root
@@ -475,14 +477,25 @@ class UnifiedNativeQueue(QueueManager):
             if callable(release_fn):
                 release_fn(reason=f"preempted_by:{active_backend}", device=device)
 
-    def _release_all_gpu_drivers(self, reason="queue_shutdown"):
+    def _release_all_gpu_drivers(self, reason="queue_shutdown", *, timeout=None):
         for driver in self.drivers.values():
             if driver is None:
                 continue
             release_fn = getattr(driver, "release_gpu_resources", None)
             if callable(release_fn):
                 try:
-                    release_fn(reason=reason)
+                    kwargs = {"reason": reason}
+                    if timeout is not None:
+                        try:
+                            sig = inspect.signature(release_fn)
+                            params = sig.parameters
+                            if "timeout" in params or any(
+                                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                            ):
+                                kwargs["timeout"] = max(0.1, float(timeout))
+                        except (TypeError, ValueError):
+                            pass
+                    release_fn(**kwargs)
                 except Exception:
                     pass
 
@@ -495,12 +508,26 @@ class UnifiedNativeQueue(QueueManager):
         return True
 
     def stop(self, timeout=5):
+        budget = max(0.05, float(timeout))
+        deadline = time.monotonic() + budget
         with self._lock:
             self._stop.set()
             active = list(self._running.values())
             for _, cancel, _ in active:
                 cancel.set()
-        super().stop(timeout)
+        super().stop(max(0.05, deadline - time.monotonic()))
+        timed_out_threads = []
         for thread, _, _ in active:
-            thread.join(timeout)
-        self._release_all_gpu_drivers("queue_stop")
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(remaining)
+            if thread.is_alive():
+                timed_out_threads.append(thread)
+        release_reason = "queue_stop_timeout" if timed_out_threads else "queue_stop"
+        driver_timeout = max(0.2, min(budget, max(0.2, deadline - time.monotonic())))
+        self._release_all_gpu_drivers(release_reason, timeout=driver_timeout)
+        if timed_out_threads:
+            grace_deadline = time.monotonic() + min(0.5, budget)
+            for thread in timed_out_threads:
+                remaining = max(0.0, grace_deadline - time.monotonic())
+                if remaining > 0:
+                    thread.join(remaining)
