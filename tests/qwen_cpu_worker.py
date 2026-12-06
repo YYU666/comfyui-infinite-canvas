@@ -101,7 +101,7 @@ if __name__ == "__main__":
     module("src.platform.runtime.native.text_encoders.loader", load_text_encoder=lambda *args, **kw: object())
     module("src.pipelines.pipes.model_loader.qwen_image21.qwen_image21_clip",
            QwenImage21ClipTextEncoder=lambda *args, **kw: SimpleNamespace(encode_prompt=lambda *a, **k: SimpleNamespace(embeds={})))
-    request = json.loads(Path("request.json").read_bytes())
+    request = json.loads(Path("request.json").read_bytes()) if Path("request.json").is_file() else {}
     if request.get("imageFamily") == krea.MODEL:
         def fixture_bytes(role):
             return ("CPU-only Krea fixture " + role).encode()

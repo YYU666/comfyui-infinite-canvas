@@ -383,22 +383,48 @@ class GpuGrant:
     def worker_pid(self, *, require_live=False):
         """The leased GPU child may differ from the Popen PID on Windows."""
         with self.manager._row(self.device) as (_, row):
-            if row and row["token"] == self.token and row["owner"] == self.owner and row["phase"] == "worker":
+            if row and row["token"] == self.token and row["owner"] == self.owner:
                 worker = row.get("worker")
-                if worker and (not require_live or alive(worker)):
+                if row["phase"] == "worker":
+                    if worker and (not require_live or alive(worker)):
+                        return worker["pid"]
+                elif not require_live and row["phase"] == "reserved" and worker:
                     return worker["pid"]
         return None
 
+    def worker_lease_payload(self):
+        return {"root": str(self.manager.root), "device": self.device, "token": self.token}
+
     def worker_environment(self, env):
         return {**env, "CUDA_VISIBLE_DEVICES": "GPU-" + self.device[4:],
-                WORKER_LEASE_ENV: json.dumps({"root": str(self.manager.root), "device": self.device, "token": self.token})}
+                WORKER_LEASE_ENV: json.dumps(self.worker_lease_payload())}
+
+
+def adopt_worker_lease_payload(grant):
+    if not grant:
+        return None
+    manager = GpuLeases(grant["root"])
+    manager._change(grant["device"], grant["token"], phase="worker", worker=process_identity())
+    return grant["device"]
+
+
+def relinquish_worker_lease(grant):
+    """Return an active worker lease to reserved state when a persistent worker becomes idle."""
+    if not grant:
+        return False
+    manager = GpuLeases(grant["root"])
+    me = process_identity()
+    with manager._row(grant["device"]) as (state, row):
+        if (not row or row["token"] != grant["token"] or row["phase"] != "worker"
+                or row.get("worker") != me):
+            return False
+        row["phase"] = "reserved"
+        atomic_write_json(state, row)
+        return True
 
 
 def adopt_worker_lease():
     raw = os.environ.pop(WORKER_LEASE_ENV, None)
     if not raw:
-        return
-    grant = json.loads(raw)
-    manager = GpuLeases(grant["root"])
-    manager._change(grant["device"], grant["token"], phase="worker", worker=process_identity())
-    return grant["device"]
+        return None
+    return adopt_worker_lease_payload(json.loads(raw))

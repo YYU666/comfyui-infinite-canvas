@@ -378,6 +378,7 @@ class UnifiedNativeQueue(QueueManager):
                         if current():
                             self._waiting(job, holder)
                     return
+                self._release_other_gpu_drivers(snapshot["backend"], device)
             if not before_lease:
                 driver.preflight(snapshot)
             with self._lock:
@@ -466,12 +467,32 @@ class UnifiedNativeQueue(QueueManager):
                 if capture:
                     capture.finish(job)
 
+    def _release_other_gpu_drivers(self, active_backend, device):
+        for name, driver in self.drivers.items():
+            if name == active_backend or driver is None:
+                continue
+            release_fn = getattr(driver, "release_gpu_resources", None)
+            if callable(release_fn):
+                release_fn(reason=f"preempted_by:{active_backend}", device=device)
+
+    def _release_all_gpu_drivers(self, reason="queue_shutdown"):
+        for driver in self.drivers.values():
+            if driver is None:
+                continue
+            release_fn = getattr(driver, "release_gpu_resources", None)
+            if callable(release_fn):
+                try:
+                    release_fn(reason=reason)
+                except Exception:
+                    pass
+
     def begin_shutdown(self):
         with self._lock:
             if self._admitting or self._running or any(job["status"] == "queued" for job in self.jobs):
                 return False
             self._closing = True
-            return True
+        self._release_all_gpu_drivers("queue_begin_shutdown")
+        return True
 
     def stop(self, timeout=5):
         with self._lock:
@@ -482,3 +503,4 @@ class UnifiedNativeQueue(QueueManager):
         super().stop(timeout)
         for thread, _, _ in active:
             thread.join(timeout)
+        self._release_all_gpu_drivers("queue_stop")

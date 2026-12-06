@@ -13,6 +13,7 @@ import native_image_receipt
 import native_krea_turbo as krea
 from image_benchmark_capture import cached_sha256, current as benchmark_capture, stat_key, timed_parent
 from gpu_lease import job_owner
+from native_image_daemon import NativeImageDaemonClient, persistent_worker_enabled
 from native_worker_process import run_worker
 from native_qwen_recipe import ENCODER, NATIVE_PROFILE, REALISM, STANDARD, VAE, WEIGHT_BYTES, read_recipe, reference_size
 from native_qwen_paint_mask import composite_paint_mask, saved_paint_mask, validate_mask
@@ -80,6 +81,14 @@ class NativeImageAdapter:
         self.scratch = Path(scratch)
         self.qwen_enabled = qwen_enabled
         self.krea = krea.Admission(krea_models, krea_proof, self.engine, self.python) if krea_models is not None else None
+        self._daemon = NativeImageDaemonClient(self.scratch / "daemon")
+
+    def release_gpu_resources(self, *, reason="explicit", device=None, shutdown=True, timeout=5.0):
+        """Release or shut down any resident image worker before another GPU executor runs."""
+        if shutdown:
+            self._daemon.shutdown(timeout=timeout, reason=reason)
+        else:
+            self._daemon.release(timeout=timeout)
 
     def image_capabilities(self):
         missing = self.missing() if self.qwen_enabled else ["未启用独立 Qwen 标准版"]
@@ -285,8 +294,15 @@ class NativeImageAdapter:
             }
         atomic_write_json(work / "request.json", request)
         command = [str(self.python), "-I", "-B", "-X", "utf8", str(self.worker), str(self.engine), str(os.getpid())]
-        if not run_worker(command, work, grant, cancel, report, "Krea 2 Turbo" if official else "Qwen", dict(os.environ)):
-            return None
+        env = dict(os.environ)
+        if not official and persistent_worker_enabled(env):
+            if not self._daemon.run_job(command, work, request, grant, cancel, report, "Qwen", env):
+                return None
+        else:
+            if self._daemon.is_alive():
+                self.release_gpu_resources(reason="switch_to_cold_worker")
+            if not run_worker(command, work, grant, cancel, report, "Krea 2 Turbo" if official else "Qwen", env):
+                return None
         with timed_parent(capture, "save_verify_ms"):
             size = options["width"], options["height"]
             manifest = work / "artifact.json"

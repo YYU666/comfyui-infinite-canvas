@@ -278,6 +278,9 @@ class Capture:
             record["attempt"]["reference_paths"] = self.child["reference_paths"]
         if "convrot_operand_cache" in self.child:
             record["attempt"]["convrot_operand_cache"] = self.child["convrot_operand_cache"]
+        for extra_key in ("int8_convrot", "persistent_worker", "dit_offload_skipped", "cache_hits"):
+            if extra_key in self.child:
+                record["attempt"][extra_key] = self.child[extra_key]
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             atomic_write_json(self.root / (run + ".json"), record)
@@ -296,14 +299,27 @@ def timed_parent(capture, key):
 
 
 _CHILD = {"pid": os.getpid(), "timing": {}}
+_CHILD_PATH = None
+
+
+def reset_child(path=None, *, enabled=None):
+    """Reset per-attempt child metrics for persistent workers."""
+    global _CHILD, _CHILD_PATH
+    _CHILD = {"pid": os.getpid(), "timing": {}}
+    _CHILD_PATH = Path(path) if path is not None else None
+    if enabled is True:
+        os.environ[CHILD_FLAG] = "1"
+    elif enabled is False:
+        os.environ.pop(CHILD_FLAG, None)
 
 
 def emit_child(**data):
     if os.environ.get(CHILD_FLAG) != "1":
         return
     _CHILD.update(data)
+    target = _CHILD_PATH if _CHILD_PATH is not None else Path("benchmark-worker.json")
     try:
-        atomic_write_json(Path("benchmark-worker.json"), _CHILD)
+        atomic_write_json(target, _CHILD)
     except OSError:
         LOG.exception("could not persist isolated worker measurements")
 
