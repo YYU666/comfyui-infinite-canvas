@@ -69,7 +69,6 @@ def build_experiment_plan(args: argparse.Namespace) -> dict:
         "REFMUSE_H3_IMAGE_ENGINE": str(args.engine),
         "REFMUSE_H3_IMAGE_MODELS": str(args.models),
         "REFMUSE_IMAGE_BENCHMARK_CHILD": "1",
-        "REFMUSE_QWEN_CONVROT_CACHE_MIB": "0",
     }
     if args.text_encoders:
         common_env["REFMUSE_H3_IMAGE_TEXT_ENCODERS"] = str(args.text_encoders)
@@ -83,6 +82,7 @@ def build_experiment_plan(args: argparse.Namespace) -> dict:
             "worker_command": list(base_cmd),
             "env": {
                 **common_env,
+                "REFMUSE_QWEN_CONVROT_CACHE_MIB": "0",
                 "REFMUSE_QWEN_PERSISTENT_WORKER": "0",
                 "REFMUSE_QWEN_INT8_CONVROT_FAST": "0",
                 "REFMUSE_QWEN_KEEP_DIT_ON_DECODE": "0",
@@ -340,6 +340,7 @@ def run_live_experiments(plan: dict, args: argparse.Namespace) -> dict:
         store = ProjectStore(exp_root / "projects")
         leases = GpuLeases(runtime_dir / "leases", probe_legacy_comfy=False)
         saved_env = dict(os.environ)
+        os.environ.pop("REFMUSE_QWEN_CONVROT_CACHE_MIB", None)
         os.environ.update(exp["env"])
         os.environ["REFMUSE_IMAGE_BENCHMARK_QUEUE_DIR"] = str(runtime_dir)
         os.environ["REFMUSE_IMAGE_BENCHMARK_BUILD"] = f"p0-{exp_name}"

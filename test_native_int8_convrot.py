@@ -13,10 +13,14 @@ import torch.nn.functional as F
 from native_int8_convrot import (
     FAST_ENV,
     Int8ConvRotFastPath,
+    _cached_hadamard_t,
+    _normalize_weight_scale,
     build_convrot_hadamard,
+    clear_caches,
     int8_convrot_fast_enabled,
     int8_convrot_linear,
     int8_gemm,
+    rotate_and_quantize_int8_pytorch,
 )
 from native_qwen_reference_cache import ReferenceCache, cache_key
 from native_variant_worker import lookup_cached_reference
@@ -298,6 +302,75 @@ class Int8ConvRotMathAndEquivalenceTests(unittest.TestCase):
             self.assertIsNotNone(loaded)
             self.assertTrue(torch.equal(loaded, expected))
             self.assertEqual(gen.encode_calls, 0)
+
+    def test_weight_scale_and_hadamard_caches_avoid_redundant_sync_and_transpose(self):
+        clear_caches()
+        hadamard = build_convrot_hadamard(torch, 64, device="cpu", dtype=torch.float32).clone()
+        w_scale = torch.tensor(0.02, dtype=torch.float32)
+        weight = torch.randint(-127, 128, (32, 128), dtype=torch.int8)
+        x = torch.randn((7, 128), dtype=torch.bfloat16)
+
+        orig_isfinite = torch.isfinite
+        isfinite_calls = 0
+
+        def counting_isfinite(t):
+            nonlocal isfinite_calls
+            isfinite_calls += 1
+            return orig_isfinite(t)
+
+        with patch.object(torch, "isfinite", side_effect=counting_isfinite):
+            for _ in range(10):
+                out, _ = int8_convrot_linear(torch, x, weight, w_scale, hadamard, 64)
+                self.assertEqual(out.shape, (7, 32))
+        self.assertEqual(isfinite_calls, 1)
+
+        # Cached transposed Hadamard returns the exact same tensor instance on hits.
+        h1 = _cached_hadamard_t(torch, hadamard, torch.device("cpu"), torch.bfloat16)
+        h2 = _cached_hadamard_t(torch, hadamard, torch.device("cpu"), torch.bfloat16)
+        self.assertIs(h1, h2)
+        self.assertEqual(h1.dtype, torch.bfloat16)
+        self.assertTrue(h1.is_contiguous())
+
+        # In-place mutation invalidates both caches cleanly.
+        hadamard.mul_(1.0)
+        h3 = _cached_hadamard_t(torch, hadamard, torch.device("cpu"), torch.bfloat16)
+        self.assertIsNot(h3, h1)
+
+        with patch.object(torch, "isfinite", side_effect=counting_isfinite):
+            w_scale.mul_(2.0)
+            s_updated = _normalize_weight_scale(torch, w_scale, 32, torch.device("cpu"))
+            self.assertAlmostEqual(float(s_updated.item()), 0.04, places=6)
+            w_scale.fill_(float("nan"))
+            self.assertIsNone(_normalize_weight_scale(torch, w_scale, 32, torch.device("cpu")))
+        self.assertEqual(isfinite_calls, 3)
+
+    def test_low_precision_tensorcore_matmul_path_preserves_cosine_similarity(self):
+        """Exercise the CUDA BF16/FP16 Hadamard matmul + FP32 scale path on CPU."""
+        clear_caches()
+        min_cos = 1.0
+        cases = 0
+        for group_size in (4, 16, 64, 256):
+            in_features = max(256, group_size * 2)
+            out_features = 64
+            hadamard = build_convrot_hadamard(torch, group_size, device="cpu", dtype=torch.float32)
+            for m in (1, 7, 16, 33):
+                for dtype in (torch.bfloat16, torch.float16):
+                    gen = torch.Generator(device="cpu").manual_seed(5000 + cases)
+                    x = (torch.randn((m, in_features), generator=gen, dtype=torch.float32) * 0.5).to(dtype)
+                    weight = torch.randint(-127, 128, (out_features, in_features), generator=gen, dtype=torch.int8)
+                    w_scale = torch.tensor(0.015, dtype=torch.float32)
+                    ref = _dequant_convrot_reference(x, weight, w_scale, hadamard, group_size)
+                    x_q, x_scale = rotate_and_quantize_int8_pytorch(
+                        torch, x, hadamard, group_size, low_precision_matmul=True,
+                    )
+                    acc = int8_gemm(torch, x_q, weight)
+                    out = (acc.to(torch.float32) * x_scale * w_scale.reshape(1, 1)).to(dtype)
+                    cos = float(F.cosine_similarity(out.float().reshape(1, -1), ref.float().reshape(1, -1)).item())
+                    min_cos = min(min_cos, cos)
+                    cases += 1
+                    self.assertGreater(cos, 0.999, f"cos={cos:.6f} at G={group_size}, M={m}, dtype={dtype}")
+        self.assertEqual(cases, 32)
+        self.assertGreater(min_cos, 0.999)
 
 
 if __name__ == "__main__":

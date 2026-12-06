@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import contextmanager
 import os
+import weakref
 
 FAST_ENV = "REFMUSE_QWEN_INT8_CONVROT_FAST"
 SUPPORTED_GROUPSIZES = frozenset({4, 16, 64, 256})
@@ -21,8 +22,28 @@ _CONVROT_H4 = (
     (-1.0, 1.0, 1.0, 1.0),
 )
 _HADAMARD_CACHE: dict[tuple[int, str, str], object] = {}
+_HADAMARD_T_CACHE: dict[tuple, object] = {}
+_WEIGHT_SCALE_CACHE: dict[tuple, object] = {}
 _SM_CAPABILITY_CACHE: dict[int, tuple[int, int]] = {}
 _STANDARD_HADAMARD_CHECK_CACHE: dict[tuple, bool] = {}
+_MAX_HADAMARD_T_CACHE = 256
+_MAX_WEIGHT_SCALE_CACHE = 4096
+
+
+def _tensor_version(tensor):
+    if tensor.is_inference():
+        return "inference"
+    try:
+        return int(tensor._version)
+    except RuntimeError:
+        return None
+
+
+def clear_caches() -> None:
+    """Clear internal Hadamard/scale lookup caches (primarily for tests)."""
+    _HADAMARD_T_CACHE.clear()
+    _WEIGHT_SCALE_CACHE.clear()
+    _STANDARD_HADAMARD_CHECK_CACHE.clear()
 
 try:
     import triton
@@ -268,14 +289,59 @@ def rotate_and_quantize_int8_triton(torch_mod, x_2d, group_size: int):
     return x_q, x_scale
 
 
-def rotate_and_quantize_int8_pytorch(torch_mod, x_2d, hadamard, group_size: int):
-    """Deterministic PyTorch reference for grouped ConvRot rotation + rowwise symmetric INT8 quant."""
+def _cached_hadamard_t(torch_mod, hadamard, device, matmul_dtype):
+    """Cache contiguous transposed Hadamard matrices per (tensor, device, dtype, version)."""
+    ver = _tensor_version(hadamard)
+    key = (
+        id(hadamard),
+        hadamard.data_ptr(),
+        tuple(hadamard.shape),
+        str(hadamard.device),
+        str(hadamard.dtype),
+        str(device),
+        str(matmul_dtype),
+        ver,
+    )
+    if ver is not None:
+        entry = _HADAMARD_T_CACHE.get(key)
+        if entry is not None and entry[0]() is hadamard:
+            return entry[1]
+    h_t = hadamard.to(device=device, dtype=matmul_dtype).transpose(0, 1).contiguous()
+    if ver is not None:
+        if len(_HADAMARD_T_CACHE) >= _MAX_HADAMARD_T_CACHE:
+            _HADAMARD_T_CACHE.clear()
+        try:
+            ref = weakref.ref(hadamard)
+            _HADAMARD_T_CACHE[key] = (ref, h_t)
+            weakref.finalize(hadamard, _HADAMARD_T_CACHE.pop, key, None)
+        except TypeError:
+            pass
+    return h_t
+
+
+def rotate_and_quantize_int8_pytorch(torch_mod, x_2d, hadamard, group_size: int, *, low_precision_matmul: bool | None = None):
+    """PyTorch grouped ConvRot rotation + rowwise symmetric INT8 quant.
+
+    On CUDA with BF16/FP16 activations, executes the grouped Hadamard matmul in native
+    half/bfloat16 TensorCore precision using a cached contiguous transposed Hadamard
+    matrix, then promotes to FP32 for accurate rowwise amax/scale and INT8 quantization.
+    CPU and FP32 inputs stay in FP32 throughout.
+    """
     m, k = x_2d.shape
     if k % group_size != 0:
         raise ValueError(f"K={k} not divisible by group_size={group_size}")
     n_groups = k // group_size
-    h_t = hadamard.to(device=x_2d.device, dtype=torch_mod.float32).transpose(0, 1).contiguous()
-    x_rot = torch_mod.matmul(x_2d.to(torch_mod.float32).reshape(m, n_groups, group_size), h_t).reshape(m, k)
+    use_half_tc = (
+        (x_2d.is_cuda if low_precision_matmul is None else bool(low_precision_matmul))
+        and x_2d.dtype in (torch_mod.bfloat16, torch_mod.float16)
+    )
+    if use_half_tc:
+        matmul_dtype = x_2d.dtype
+        h_t = _cached_hadamard_t(torch_mod, hadamard, x_2d.device, matmul_dtype)
+        x_rot = torch_mod.matmul(x_2d.reshape(m, n_groups, group_size), h_t).reshape(m, k).to(torch_mod.float32)
+    else:
+        h_t = _cached_hadamard_t(torch_mod, hadamard, x_2d.device, torch_mod.float32)
+        x_rot = torch_mod.matmul(x_2d.to(torch_mod.float32).reshape(m, n_groups, group_size), h_t).reshape(m, k)
     amax = x_rot.abs().amax(dim=-1, keepdim=True)
     x_scale = amax.clamp(min=1e-8) / 127.0
     x_q = torch_mod.round(x_rot / x_scale).clamp(-127.0, 127.0).to(torch_mod.int8).contiguous()
@@ -328,15 +394,39 @@ def int8_gemm(torch_mod, x_q, weight_q):
 def _normalize_weight_scale(torch_mod, weight_scale, out_features: int, device):
     if weight_scale is None:
         return None
+    ver = _tensor_version(weight_scale)
+    key = (
+        id(weight_scale),
+        weight_scale.data_ptr(),
+        tuple(weight_scale.shape),
+        str(weight_scale.device),
+        str(weight_scale.dtype),
+        out_features,
+        str(device),
+        ver,
+    )
+    if ver is not None:
+        entry = _WEIGHT_SCALE_CACHE.get(key)
+        if entry is not None and entry[0]() is weight_scale:
+            return entry[1]
     numel = weight_scale.numel()
     if numel == 1:
         scale = weight_scale.to(device=device, dtype=torch_mod.float32).reshape(1, 1)
     elif numel == out_features:
         scale = weight_scale.to(device=device, dtype=torch_mod.float32).reshape(1, out_features)
     else:
-        return None
-    if not bool(torch_mod.isfinite(scale).all()):
-        return None
+        scale = None
+    if scale is not None and not bool(torch_mod.isfinite(scale).all()):
+        scale = None
+    if ver is not None:
+        if len(_WEIGHT_SCALE_CACHE) >= _MAX_WEIGHT_SCALE_CACHE:
+            _WEIGHT_SCALE_CACHE.clear()
+        try:
+            ref = weakref.ref(weight_scale)
+            _WEIGHT_SCALE_CACHE[key] = (ref, scale)
+            weakref.finalize(weight_scale, _WEIGHT_SCALE_CACHE.pop, key, None)
+        except TypeError:
+            pass
     return scale
 
 

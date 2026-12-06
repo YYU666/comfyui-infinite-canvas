@@ -604,6 +604,59 @@ class PersistentDaemonQueueIntegrationTests(unittest.TestCase):
         client.shutdown()
         self.assertFalse(client.is_alive())
 
+    def test_windows_daemon_lazy_import_numpy_no_deadlock(self):
+        """Regression test for Windows ReadFile + numpy/OpenBLAS DLL init deadlock."""
+        lazy_worker = self.root / "lazy_numpy_daemon_worker.py"
+        lazy_worker.write_text(
+            "import sys\n"
+            "assert 'numpy' not in sys.modules\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from native_image_daemon import run_daemon_loop\n"
+            "def execute_job(request, progress, *, state=None):\n"
+            "    progress('导入 numpy', 20)\n"
+            "    import numpy as np\n"
+            "    arr = np.arange(16, dtype=np.float32)\n"
+            "    progress('计算完成', 90)\n"
+            "    return {'sum': float(arr.sum()), 'tag': request.get('tag')}\n"
+            "run_daemon_loop(execute_job)\n",
+            encoding="utf-8",
+        )
+        client = NativeImageDaemonClient(self.runtime / "lazy-numpy-daemon")
+        self.addCleanup(client.shutdown)
+        cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(lazy_worker)]
+        cancel = threading.Event()
+
+        # Run inside a helper thread with strict timeout so a deadlock fails fast instead of hanging.
+        errors = []
+        stages = []
+
+        def _run_two():
+            try:
+                for idx in (1, 2):
+                    work = self.runtime / f"lazy_np_{idx}"
+                    work.mkdir()
+                    ok = client.run_job(
+                        cmd, work, {"tag": idx}, None, cancel,
+                        lambda s, p: stages.append((s, p)), "LazyNumpy", dict(os.environ),
+                    )
+                    if not ok:
+                        errors.append(f"run {idx} returned False")
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_run_two, daemon=True)
+        t.start()
+        t.join(timeout=15.0)
+        if t.is_alive():
+            client.shutdown(timeout=1.0, reason="deadlock_timeout")
+            self.fail("Daemon deadlocked while lazily importing numpy with active stdin reader!")
+        self.assertEqual(errors, [])
+        self.assertIn(("计算完成", 90), stages)
+        pong = client.ping(timeout=3.0)
+        self.assertIsNotNone(pong)
+        client.shutdown()
+        self.assertFalse(client.is_alive())
+
 
 class BenchDryRunTests(unittest.TestCase):
     def test_bench_qwen_p0_dry_run_cpu(self):
@@ -639,8 +692,10 @@ class BenchDryRunTests(unittest.TestCase):
             self.assertEqual(by_name["exp0"]["env"]["REFMUSE_QWEN_CONVROT_CACHE_MIB"], "0")
             self.assertEqual(by_name["exp1"]["env"]["REFMUSE_QWEN_PERSISTENT_WORKER"], "1")
             self.assertEqual(by_name["exp1"]["env"]["REFMUSE_QWEN_INT8_CONVROT_FAST"], "0")
+            self.assertNotIn("REFMUSE_QWEN_CONVROT_CACHE_MIB", by_name["exp1"]["env"])
             self.assertEqual(by_name["exp2"]["env"]["REFMUSE_QWEN_PERSISTENT_WORKER"], "1")
             self.assertEqual(by_name["exp2"]["env"]["REFMUSE_QWEN_INT8_CONVROT_FAST"], "1")
+            self.assertNotIn("REFMUSE_QWEN_CONVROT_CACHE_MIB", by_name["exp2"]["env"])
             self.assertIn("--daemon", by_name["exp1"]["worker_command"])
             self.assertIn("--daemon", by_name["exp2"]["worker_command"])
             self.assertTrue((out_dir / "dry-run-plan.json").is_file())

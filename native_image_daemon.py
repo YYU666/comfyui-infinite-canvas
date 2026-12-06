@@ -109,6 +109,84 @@ def _kill_process_tree(process: subprocess.Popen, *, timeout: float = 5.0) -> No
             pass
 
 
+def _iter_daemon_lines(inp, *, poll_interval: float = 0.01):
+    """Yield NDJSON lines from inp without blocking Windows ReadFile during DLL loads.
+
+    On Windows, a background thread blocked in synchronous ReadFile on an anonymous
+    stdin pipe can deadlock with main-thread DLL initialization (e.g. numpy/OpenBLAS).
+    Polling the OS pipe with PeekNamedPipe avoids holding a blocked ReadFile call.
+    """
+    if sys.platform == "win32" and hasattr(inp, "fileno"):
+        try:
+            fd = inp.fileno()
+        except (OSError, ValueError):
+            fd = None
+        if fd is not None:
+            is_pipe = False
+            ok = 0
+            try:
+                import ctypes
+                from ctypes import wintypes
+                import msvcrt
+
+                handle = msvcrt.get_osfhandle(fd)
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                peek = kernel32.PeekNamedPipe
+                peek.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.c_void_p,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD),
+                    ctypes.POINTER(wintypes.DWORD),
+                    ctypes.POINTER(wintypes.DWORD),
+                ]
+                peek.restype = wintypes.BOOL
+
+                avail = wintypes.DWORD(0)
+                ok = peek(wintypes.HANDLE(handle), None, 0, None, ctypes.byref(avail), None)
+                err = ctypes.get_last_error() if not ok else 0
+                # ERROR_BROKEN_PIPE (109) / ERROR_PIPE_NOT_CONNECTED (233) indicate a valid pipe at EOF.
+                is_pipe = bool(ok) or err in (109, 233)
+            except Exception:
+                is_pipe = False
+
+            if is_pipe:
+                if not ok:
+                    return
+                buf = bytearray()
+                while True:
+                    avail = wintypes.DWORD(0)
+                    ok = peek(wintypes.HANDLE(handle), None, 0, None, ctypes.byref(avail), None)
+                    if not ok:
+                        if buf:
+                            yield buf.decode("utf-8", errors="replace")
+                        return
+                    if avail.value == 0:
+                        time.sleep(poll_interval)
+                        continue
+                    try:
+                        chunk = os.read(fd, min(int(avail.value), 65536))
+                    except OSError:
+                        if buf:
+                            yield buf.decode("utf-8", errors="replace")
+                        return
+                    if not chunk:
+                        if buf:
+                            yield buf.decode("utf-8", errors="replace")
+                        return
+                    buf.extend(chunk)
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl < 0:
+                            break
+                        line_bytes = bytes(buf[:nl + 1])
+                        del buf[:nl + 1]
+                        yield line_bytes.decode("utf-8", errors="replace")
+
+    for raw in inp:
+        yield raw
+
+
 def run_daemon_loop(
     execute_job,
     *,
@@ -134,7 +212,7 @@ def run_daemon_loop(
 
     def _reader() -> None:
         try:
-            for raw in inp:
+            for raw in _iter_daemon_lines(inp):
                 line = raw.strip()
                 if not line:
                     continue
@@ -368,6 +446,7 @@ class NativeImageDaemonClient:
         if device:
             child_env["CUDA_VISIBLE_DEVICES"] = "GPU-" + device[4:]
         child_env.pop("H3_LOCAL_WORKER_GPU_LEASE", None)
+        child_env.pop("REFMUSE_QWEN_CONVROT_CACHE_MIB", None)
 
         self._drain_events()
         proc = subprocess.Popen(
