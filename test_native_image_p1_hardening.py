@@ -36,6 +36,7 @@ from native_qwen_acceleration import (
     SPEED_MODE_ENV,
     configure_attention_backend,
     configure_fused_elementwise,
+    observe_step_cache_stats,
     prepare_step_cache_for_generator,
     resolve_speed_mode,
 )
@@ -527,10 +528,13 @@ class Hardening3ResidentBudgetAndCleanupTests(unittest.TestCase):
                 self.assertGreaterEqual(empty_cache_calls["count"], 1)
 
                 # 2) Decode-internal OOM fallback offloads DiT -> state.gpu_resident MUST sync to False!
+                # Also verify empty_cache() is invoked both before and after decode to avoid WDDM fragmentation spikes.
+                empty_before_run2 = empty_cache_calls["count"]
                 encode_should_fail["flag"] = False
                 generate_variant(dict(req), lambda s, p: None, state=state)
                 self.assertFalse(state.gpu_resident)
                 self.assertFalse(state.is_gpu_resident())
+                self.assertGreaterEqual(empty_cache_calls["count"] - empty_before_run2, 3)
 
 
 class Hardening4Win32BinaryModeAndDeviceFilterTests(unittest.TestCase):
@@ -643,6 +647,8 @@ class P1AccelerationSwitchesAndDryRunTests(unittest.TestCase):
 
         # 3) SAGE_ATTENTION=1 with sageattention v2 + triton + sage2 available -> activates sage2 unpinned & restores!
         d3 = FakeDispatch(["sage2", "sage", "sdpa"])
+        d3._broken_kernels = {}
+        d3._resolve_dispatch = lambda *a, **kw: "sage2" if not kw.get("masked") else "sdpa"
         d3.set_backend_override("sdpa")
         with configure_attention_backend(
             {SAGE_ATTENTION_ENV: "1"},
@@ -654,7 +660,13 @@ class P1AccelerationSwitchesAndDryRunTests(unittest.TestCase):
             self.assertIsNone(info["fallback_reason"])
             # Unpinned (None) when sage2 is top priority so PotionUI keeps runtime KernelLoadError fallback!
             self.assertIsNone(d3.get_backend_override())
+            self.assertEqual(d3._resolve_dispatch(), "sage2")
+            self.assertEqual(d3._resolve_dispatch(), "sage2")
+            self.assertEqual(d3._resolve_dispatch(masked=True), "sdpa")
         self.assertEqual(d3.get_backend_override(), "sdpa")
+        self.assertEqual(info["dispatch_counts"], {"sage2": 2, "sdpa": 1})
+        self.assertEqual(info["broken_kernels"], {})
+        self.assertEqual(info["active_after"], "sage2")
 
         # 4) Fused elementwise opt-in guard: off by default, safe fallback without triton, toggles & restores with triton.
         flags_store = {"native_fused_elementwise": False}
@@ -739,6 +751,36 @@ class P1AccelerationSwitchesAndDryRunTests(unittest.TestCase):
         self.assertEqual(tel3["speed_mode_active"], "fast")
         self.assertTrue(tel3["fbcache_enabled"])
         self.assertIsNone(tel3["fbcache_fallback_reason"])
+
+        # Gate 4: observe_step_cache_stats captures FirstBlockCache computed/skipped counts & restores forward cleanly.
+        class FakeStepCache:
+            def __init__(self):
+                self.c = 0
+                self.s = 0
+
+            def stats(self):
+                return {"computed": self.c, "skipped": self.s}
+
+        class FakeDitModule:
+            def forward(self, x, **kwargs):
+                sc = kwargs.get("step_cache")
+                if sc is not None:
+                    if x % 2 == 0:
+                        sc.c += 1
+                    else:
+                        sc.s += 1
+                return x
+
+        fake_dit = SimpleNamespace(module=FakeDitModule())
+        cache_obj = FakeStepCache()
+        with observe_step_cache_stats(fake_dit, tel3):
+            for step in range(10):
+                fake_dit.module.forward(step, step_cache=cache_obj)
+        self.assertNotIn("forward", vars(fake_dit.module))
+        self.assertEqual(
+            tel3["fbcache_stats"],
+            {"branches": 1, "computed_steps": 5, "skipped_steps": 5, "total_steps": 10, "skip_ratio": 0.5},
+        )
 
     def test_bench_qwen_p1_dry_run_and_four_region_crops(self):
         with tempfile.TemporaryDirectory() as tmp:

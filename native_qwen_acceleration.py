@@ -54,7 +54,7 @@ def probe_acceleration_modules() -> dict:
     sage_is_v2 = bool(sage_version and str(sage_version).startswith("2"))
     return {
         "triton_available": triton_installed,
-        "triton_version": _package_version("triton") if triton_installed else None,
+        "triton_version": (_package_version("triton") or _package_version("triton-windows")) if triton_installed else None,
         "sageattention_installed": sage_installed,
         "sageattention_version": sage_version,
         "sageattention_is_v2": sage_is_v2,
@@ -131,6 +131,9 @@ def configure_attention_backend(env=None, *, dispatch_mod=None, probe: dict | No
 
     applied_override = None
     override_changed = False
+    dispatch_counts: dict[str, int] = {}
+    orig_resolve = getattr(mod, "_resolve_dispatch", None)
+    wrapped_resolve = False
     try:
         if requested == "sdpa":
             applied_override = "sdpa"
@@ -166,15 +169,42 @@ def configure_attention_backend(env=None, *, dispatch_mod=None, probe: dict | No
             mod.set_backend_override(applied_override)
             override_changed = True
 
+        if callable(orig_resolve):
+            def _counted_resolve(*args, **kwargs):
+                chosen = orig_resolve(*args, **kwargs)
+                key = str(chosen)
+                dispatch_counts[key] = dispatch_counts.get(key, 0) + 1
+                return chosen
+
+            try:
+                setattr(mod, "_resolve_dispatch", _counted_resolve)
+                wrapped_resolve = True
+            except Exception:
+                wrapped_resolve = False
+
         if hasattr(mod, "get_attention_backend"):
             active = str(mod.get_attention_backend())
         else:
             active = applied_override or available[0]
         telemetry["active"] = active
+        telemetry["dispatch_counts"] = dispatch_counts
         if requested not in ("sdpa", "auto") and active != requested and telemetry["fallback_reason"] is None:
             telemetry["fallback_reason"] = f"resolved_to_{active}"
         yield telemetry
     finally:
+        if wrapped_resolve:
+            try:
+                setattr(mod, "_resolve_dispatch", orig_resolve)
+            except Exception:
+                pass
+        broken = getattr(mod, "_broken_kernels", None)
+        if isinstance(broken, dict):
+            telemetry["broken_kernels"] = {str(k): str(v) for k, v in broken.items()}
+        if hasattr(mod, "get_attention_backend"):
+            try:
+                telemetry["active_after"] = str(mod.get_attention_backend())
+            except Exception:
+                pass
         if override_changed and has_override_api:
             try:
                 mod.set_backend_override(prev_override)
@@ -331,3 +361,57 @@ def prepare_step_cache_for_generator(
         fbcache_fallback_reason=None,
     )
     return opts, telemetry
+
+
+@contextmanager
+def observe_step_cache_stats(dit, speed_telemetry: dict):
+    """Observe FirstBlockCache instances passed into dit.module.forward and record skip stats."""
+    if not isinstance(speed_telemetry, dict) or not speed_telemetry.get("fbcache_enabled"):
+        yield speed_telemetry
+        return
+    module = getattr(dit, "module", None)
+    orig_forward = getattr(module, "forward", None) if module is not None else None
+    if module is None or not callable(orig_forward):
+        yield speed_telemetry
+        return
+
+    had_instance_attr = "forward" in vars(module)
+    seen_caches: dict[int, object] = {}
+
+    def _observed_forward(*args, **kwargs):
+        sc = kwargs.get("step_cache")
+        if sc is not None:
+            seen_caches[id(sc)] = sc
+        return orig_forward(*args, **kwargs)
+
+    setattr(module, "forward", _observed_forward)
+    try:
+        yield speed_telemetry
+    finally:
+        if had_instance_attr:
+            setattr(module, "forward", orig_forward)
+        else:
+            try:
+                delattr(module, "forward")
+            except AttributeError:
+                pass
+
+        computed = 0
+        skipped = 0
+        for cache in seen_caches.values():
+            stats_fn = getattr(cache, "stats", None)
+            if callable(stats_fn):
+                try:
+                    st = stats_fn()
+                    computed += int(st.get("computed", 0))
+                    skipped += int(st.get("skipped", 0))
+                except Exception:
+                    pass
+        total = computed + skipped
+        speed_telemetry["fbcache_stats"] = {
+            "branches": len(seen_caches),
+            "computed_steps": computed,
+            "skipped_steps": skipped,
+            "total_steps": total,
+            "skip_ratio": round(skipped / total, 4) if total > 0 else 0.0,
+        }

@@ -17,6 +17,7 @@ from native_int8_convrot import (
 from native_qwen_acceleration import (
     configure_attention_backend,
     configure_fused_elementwise,
+    observe_step_cache_stats,
     prepare_step_cache_for_generator,
     resolve_speed_mode,
 )
@@ -569,6 +570,7 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
             with (
                 configure_attention_backend(os.environ) as attn_info,
                 configure_fused_elementwise(os.environ) as fused_info,
+                observe_step_cache_stats(dit, speed_telemetry),
                 child_phase("sample_ms", synchronize=torch),
                 operands,
                 dit_fast_ctx,
@@ -617,16 +619,24 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
             emit_child(speed_mode=speed_telemetry)
 
         progress("Qwen 解码图片", 92)
+        del cond, latents, noise
+        if hasattr(torch, "cuda") and hasattr(torch.cuda, "empty_cache"):
+            torch.cuda.empty_cache()
         skip_offload = can_keep_dit_for_decode(gen, out, torch)
         if not skip_offload:
             dit.offload()
+            if hasattr(torch, "cuda") and hasattr(torch.cuda, "empty_cache"):
+                torch.cuda.empty_cache()
         emit_child(dit_offload_skipped=skip_offload)
         with child_phase("decode_ms", synchronize=torch):
             result_img = Image.fromarray(gen.decode(out)[0])
+        del out
 
         if state is not None:
             # Keep DiT resident when decode skipped offload; offload VAE so next run's TE has headroom.
             _offload_component(vae)
             # Reflect actual device residency (handles decode()-internal OOM offload fallback).
             state.gpu_resident = _is_component_on_cuda(dit)
+        if hasattr(torch, "cuda") and hasattr(torch.cuda, "empty_cache"):
+            torch.cuda.empty_cache()
         return result_img

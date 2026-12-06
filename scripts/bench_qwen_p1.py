@@ -200,6 +200,8 @@ def build_p1_experiment_plan(args: argparse.Namespace) -> dict:
     }
     if args.text_encoders:
         common_env["REFMUSE_H3_IMAGE_TEXT_ENCODERS"] = str(args.text_encoders)
+    if os.environ.get("TRITON_CACHE_DIR"):
+        common_env["TRITON_CACHE_DIR"] = str(os.environ["TRITON_CACHE_DIR"])
 
     fbcache_opts = {
         "rel_threshold": float(args.fbcache_threshold),
@@ -450,12 +452,17 @@ def run_live_p1_experiments(plan: dict, args: argparse.Namespace) -> dict:
                     receipt = json.loads(receipt_path.read_bytes()) if receipt_path.is_file() else {}
                     attempt = receipt.get("attempt") or {}
                     out_png = store.native_output_folder(project_id) / f"H3_Image_{exec_id}.png"
+                    from PIL import Image as _PilImage
+                    with _PilImage.open(out_png) as _im:
+                        actual_w, actual_h = _im.size
+                    active_boxes = boxes if (actual_w, actual_h) == (res_plan["width"], res_plan["height"]) else resolve_crop_boxes(actual_w, actual_h, _load_crop_specs(args.crop_spec))
                     crops_dir = exp_root / "review_crops" / f"run{run_idx}"
-                    crops = extract_review_crops(out_png, crops_dir, boxes, prefix=f"{exp_name}_run{run_idx}_")
+                    crops = extract_review_crops(out_png, crops_dir, active_boxes, prefix=f"{exp_name}_run{run_idx}_")
                     record = {
                         "run": run_idx,
                         "execution_id": exec_id,
                         "wall_ms": wall_ms,
+                        "output_size": [actual_w, actual_h],
                         "output_png": str(out_png),
                         "receipt_path": str(receipt_path),
                         "review_crops": crops,
@@ -472,7 +479,7 @@ def run_live_p1_experiments(plan: dict, args: argparse.Namespace) -> dict:
                     if anchor_image is None and run_idx == 1:
                         anchor_image = out_png
                     elif anchor_image is not None and out_png.is_file():
-                        record["vs_anchor"] = compare_images_with_regions(anchor_image, out_png, boxes)
+                        record["vs_anchor"] = compare_images_with_regions(anchor_image, out_png, active_boxes)
                     run_records.append(record)
             finally:
                 queue.stop()
