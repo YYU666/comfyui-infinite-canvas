@@ -1,6 +1,8 @@
 """T11P acceptance through the standalone HTTP server and real CPU FFmpeg."""
+import base64
 import hashlib
 from fractions import Fraction
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from PIL import Image
+from PIL import Image, ImageStat
 import av
 import psutil
 from video_edit_ffmpeg import Runner, probe
@@ -21,6 +23,7 @@ from video_edit_testmedia import audio_marks, make_video, read_indices
 
 BOOT = """
 import os, sys
+assert os.environ.get('CUDA_VISIBLE_DEVICES') == '-1'
 sys.path.insert(0, os.getcwd())
 from video_frame_export import FrameExporter
 from standalone_preview import main
@@ -106,6 +109,7 @@ def check_owned_process_crash(work):
     program = """
 import os, subprocess, sys, time
 from pathlib import Path
+assert os.environ.get('CUDA_VISIBLE_DEVICES') == '-1'
 sys.path.insert(0, os.getcwd())
 from video_edit_ffmpeg import Runner
 runner = Runner()
@@ -129,12 +133,16 @@ time.sleep(30)
 
 
 def main(receipt_path):
+    os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
     with tempfile.TemporaryDirectory(prefix="t11p-") as work_dir:
         work = Path(work_dir)
         check_owned_process_crash(work)
         state = work / "state"
         state.mkdir()
-        source = make_video(work / "numbered.mp4", frames=48, text=False)
+        clean = make_video(work / "numbered.mp4", frames=48, text=False)
+        source = work / "watermarked.mp4"
+        Runner().run(["-i", str(clean), "-vf", "drawbox=x=54:y=32:w=19:h=8:color=white:t=fill",
+                      "-c:v", "libx264", "-crf", "10", "-c:a", "copy", str(source)])
         bg = work / "bg.png"
         Image.new("RGB", (128, 72), (60, 10, 30)).save(bg)
         host = Host(state)
@@ -166,13 +174,22 @@ def main(receipt_path):
                      status=401, authenticated=False)
             host.req("/api/video-plate/jobs", {}, status=409)
             host.req("/api/video-edit/auto-cut", {"mode":"transcript"}, status=409)
+            host.req("/api/video-edit/openmotion/create", {}, status=409)
             host.req("/api/video-edit/probe", {"projectId": pid, "assetPath": native})
             host.req("/api/comfy/system_stats", status=409)
             settings = {"schemaVersion": 1, "rect":{"x":0.4,"y":0.4,"width":0.2,"height":0.2}, "start":0, "end":1}
             preview = host.req("/api/video-repair/preview", {"projectId":pid, "nodeId":"repair",
                                "source":imported, "settings":settings})
             assert preview["pngBase64"].startswith("iVBOR")
+            def watermark_luma(mode):
+                preview = host.req("/api/video-repair/preview", {"projectId": pid, "nodeId": "repair",
+                                   "source": native, "settings": settings, "mode": mode})
+                with Image.open(BytesIO(base64.b64decode(preview["pngBase64"], validate=True))) as image:
+                    assert image.format == "PNG" and image.size == (128, 72)
+                    return ImageStat.Stat(image.convert("L").crop((58, 34, 68, 38))).mean[0]
 
+            original_luma, repaired_luma = watermark_luma("original"), watermark_luma("repaired")
+            assert original_luma > 220 and repaired_luma < 190, (original_luma, repaired_luma)
 
             def complete(family, payload):
                 prefix = "/api/video-" + family + "/jobs"
@@ -191,6 +208,12 @@ def main(receipt_path):
             keyed = complete("chroma", {"nodeId":"chroma", "foreground":native, "background":background,
                                       "settings":{"schemaVersion":1}})
             assert keyed.startswith("assets/")
+            native_background = "outputs/H3_Image_" + "b" * 32 + ".png"
+            simulated_output.with_name(Path(native_background).name).write_bytes(bg.read_bytes())
+            native_keyed = host.req("/api/video-chroma/preview", {"projectId": pid, "nodeId": "chroma",
+                                    "foreground": native, "background": native_background,
+                                    "settings": {"schemaVersion": 1}})
+            assert native_keyed["pngBase64"].startswith("iVBOR")
             rhythm = complete("rhythm", {"nodeId":"rhythm", "input":native, "operation":"speed",
                                         "settings":{"schemaVersion":1,"speed":1,"audio":"preserve"}})
             document = {"schemaVersion":1, "outputProfile":{"fps":{"num":24,"den":1},"audio":"clips","crf":14},
@@ -233,7 +256,9 @@ def main(receipt_path):
                       "resumedFrames": 24, "frames": 48, "audioOffset": 0, "codecs": codecs,
                       "timelineReopened": True, "sourcePreserved": True,
                       "frameOrderVerified": True, "audioMarkersAligned": True,
-                      "onlyFinalAndReceiptRetained": True, "orphanFfmpegExited": True, "cpuRepairPreview": True}
+                      "onlyFinalAndReceiptRetained": True, "orphanFfmpegExited": True, "cpuRepairPreview": True,
+                      "nativeRepairPreview": {"originalLuma": original_luma, "repairedLuma": repaired_luma},
+                      "nativeChromaBackgroundPreview": True, "openMotion409": True, "transcript409": True}
             Path(receipt_path).write_text(json.dumps(report, indent=2) + "\n")
             print(json.dumps(report))
         except BaseException:

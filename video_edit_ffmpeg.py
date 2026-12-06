@@ -52,15 +52,19 @@ class Runner:
     def cancel(self):
         self.cancelled.set()
         with self.lock:
-            for process, close_job in self.processes.items():
-                if close_job is not None:
-                    close_job()
-                    self.processes[process] = None
-                else:
-                    try:
-                        process.kill()
-                    except OSError:
-                        pass
+            for process in self.processes:
+                self._stop_process(process)
+
+    def _stop_process(self, process):
+        close_job = self.processes[process]
+        if close_job is not None:
+            close_job()
+            self.processes[process] = None
+        else:
+            try:
+                process.kill()
+            except OSError:
+                pass
 
     def check(self):
         if self.cancelled.is_set():
@@ -90,10 +94,7 @@ class Runner:
             self.processes[process] = close_job
             # Cancellation can arrive between check() and process creation.
             if self.cancelled.is_set():
-                try:
-                    process.kill()
-                except OSError:
-                    pass
+                self._stop_process(process)
         return process
 
     def release(self, process):

@@ -1,4 +1,6 @@
 """Live export frames and continuation after the worker is interrupted."""
+import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -8,10 +10,10 @@ from pathlib import Path
 from PIL import Image
 
 from project_store import ProjectStore
-from video_edit_ffmpeg import Runner
+from video_edit_ffmpeg import FFmpegError, Runner
 from video_edit_jobs import VideoEditJobs
 from video_edit_testmedia import _frame, make_video, read_indices
-from video_frame_export import FrameExporter, atomic_json, write_job_record, write_preview_jpeg
+from video_frame_export import FrameExporter, atomic_json, cleanup_workdir, write_job_record, write_preview_jpeg
 from video_rhythm_jobs import VideoRhythmJobs
 
 
@@ -20,6 +22,15 @@ class SimulatedInterrupt(BaseException):
 
 
 class PreviewFrameTests(unittest.TestCase):
+    def test_rejects_nonpositive_dimensions(self):
+        for width, height in ((0, 2), (2, 0), (-2, 0), (-2, -2)):
+            with self.subTest(width=width, height=height):
+                with self.assertRaises(FFmpegError):
+                    write_preview_jpeg(b'', width, height, None)
+                with self.assertRaises(FFmpegError):
+                    FrameExporter(None, None, width=width, height=height, fps=None,
+                                  preset=None, crf=None, total=1, identity=None, progress=None)
+
     def test_jpeg_keeps_the_frame_luma_block(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "preview.jpg"
@@ -58,6 +69,113 @@ class PreviewFrameTests(unittest.TestCase):
                                      preset="medium", crf=14, total=48, identity="new", progress=lambda *args: None)
             self.assertEqual(exporter.resume_from, 0)
             self.assertFalse((workdir / "chunk-00000.ts").exists())
+
+
+class WorkdirCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.base / 'Long export root'
+        self.root.mkdir()
+        self.job = self.root / 'Long export job'
+        self.job.mkdir()
+        self.outside = self.base / 'outside'
+        self.outside.mkdir()
+        for directory in (self.job, self.outside):
+            for name in ('job.json', 'output.mp4', 'partial.tmp'):
+                (directory / name).write_text('fixture')
+
+    def junction(self, link, target):
+        subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/j', str(link), str(target)],
+                       check=True, capture_output=True)
+        self.assertTrue(link.is_junction())
+
+    def symlink(self, link, target, *, directory=False):
+        try:
+            link.symlink_to(target, target_is_directory=directory)
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 1314:
+                raise
+            self.skipTest('Windows symlink creation privilege is unavailable')
+
+    def test_outside_root_and_parent_traversal_are_rejected(self):
+        for path in (self.outside, self.root, self.root / '..' / self.outside.name):
+            with self.subTest(path=path):
+                cleanup_workdir(path, 'cancelled', root=self.root)
+                self.assertTrue((self.outside / 'job.json').exists())
+                self.assertTrue((self.job / 'job.json').exists())
+
+    def test_symlink_as_job_or_root_is_rejected_even_when_target_is_inside(self):
+        link = self.root / 'linked job'
+        self.symlink(link, self.job, directory=True)
+        alias = self.base / 'linked root'
+        self.symlink(alias, self.root, directory=True)
+        cleanup_workdir(link, 'completed', root=self.root)
+        cleanup_workdir(alias / self.job.name, 'cancelled', root=alias)
+        self.assertTrue((self.job / 'partial.tmp').exists())
+        self.assertTrue(link.is_symlink())
+
+    def test_cleanup_refuses_paths_flagged_as_symlinks(self):
+        for flagged in (self.job, self.root, self.base):
+            with self.subTest(flagged=flagged), mock.patch.object(Path, 'is_symlink', lambda path: path == flagged):
+                cleanup_workdir(self.job, 'cancelled', root=self.root)
+                self.assertTrue((self.job / 'job.json').exists())
+
+    def test_nested_symlinks_do_not_touch_targets_during_cleanup(self):
+        file_link = self.job / 'linked file'
+        self.symlink(file_link, self.outside / 'job.json')
+        self.symlink(self.job / 'linked directory', self.outside, directory=True)
+        cleanup_workdir(self.job, 'completed', root=self.root)
+        self.assertTrue(file_link.is_symlink())
+        self.assertFalse((self.job / 'partial.tmp').exists())
+        cleanup_workdir(self.job, 'cancelled', root=self.root)
+        self.assertFalse(self.job.exists())
+        self.assertTrue((self.outside / 'job.json').exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows junction semantics')
+    def test_cleanup_via_junction_to_job_or_root_inside_boundary(self):
+        alias = self.base / 'junction root'
+        self.junction(alias, self.root)
+        link = alias / 'junction job'
+        self.junction(link, self.job)
+        cleanup_workdir(link, 'completed', root=self.root)
+        self.assertEqual({item.name for item in self.job.iterdir()}, {'job.json', 'output.mp4'})
+        cleanup_workdir(link, 'cancelled', root=alias)
+        self.assertFalse(self.job.exists())
+        self.assertFalse(link.is_junction())
+        self.assertTrue(self.root.is_dir())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows junction semantics')
+    def test_external_junction_is_rejected_at_entry_and_not_followed_inside_job(self):
+        link = self.root / 'external junction'
+        self.junction(link, self.outside)
+        cleanup_workdir(link, 'completed', root=self.root)
+        cleanup_workdir(link, 'cancelled', root=self.root)
+        self.assertTrue(link.is_junction())
+        self.assertTrue((self.outside / 'partial.tmp').exists())
+        self.junction(self.job / 'nested junction', self.outside)
+        cleanup_workdir(self.job, 'cancelled', root=self.root)
+        self.assertFalse(self.job.exists())
+        self.assertTrue((self.outside / 'job.json').exists())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows 8.3 alias semantics')
+    def test_cleanup_via_real_short_path_when_volume_supports_it(self):
+        import ctypes
+        from ctypes import wintypes
+
+        get_short_path = ctypes.WinDLL('kernel32', use_last_error=True).GetShortPathNameW
+        get_short_path.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        get_short_path.restype = wintypes.DWORD
+        buffer = ctypes.create_unicode_buffer(32768)
+        size = get_short_path(str(self.job), buffer, len(buffer))
+        self.assertGreater(size, 0)
+        if Path(buffer.value).name == self.job.name:
+            self.skipTest('Temporary volume did not assign an 8.3 alias to the test directory')
+        short_path = Path(buffer.value)
+        self.assertTrue(short_path.samefile(self.job))
+        cleanup_workdir(short_path, 'completed', root=self.root)
+        self.assertEqual({item.name for item in self.job.iterdir()}, {'job.json', 'output.mp4'})
+        cleanup_workdir(short_path, 'cancelled', root=self.root)
+        self.assertFalse(self.job.exists())
 
 
 class InterruptedExportTests(unittest.TestCase):

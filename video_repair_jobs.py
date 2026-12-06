@@ -20,6 +20,7 @@ TERMINAL = {"completed", "failed", "cancelled"}
 MIN_FREE_BYTES = 1024 ** 3
 MAX_ROOT_BYTES = 2 * 1024 ** 3
 JOB_ID = re.compile(r"vrp_[a-f0-9]{32}")
+SOURCE_PATH = re.compile(r"(?i:assets/[a-f0-9]{64}\.(?:mp4|mov|webm))|outputs/H3_Video_[a-f0-9]{32}\.mp4")
 
 
 def bad(message):
@@ -53,20 +54,22 @@ class VideoRepairJobs:
         allowed = {"projectId", "nodeId", "source", "settings"} | ({"time", "mode"} if preview else set())
         if not isinstance(payload, dict) or set(payload) - allowed:
             raise bad("局部修复请求字段无效。")
-        for key, pattern in (("projectId", r"prj_[A-Za-z0-9_-]{1,96}"), ("nodeId", r"[A-Za-z0-9_-]{1,100}"),
-                             ("source", r"assets/[a-f0-9]{64}\.(?:mp4|mov|webm)")):
+        for key, pattern in (("projectId", r"prj_[A-Za-z0-9_-]{1,96}"), ("nodeId", r"[A-Za-z0-9_-]{1,100}")):
             if not isinstance(payload.get(key), str) or not re.fullmatch(pattern, payload[key]):
-                raise bad(f"{key} 无效；仅接受当前项目的素材。")
+                raise bad(f"{key} 无效。")
+        project_id, relative = payload["projectId"], payload.get("source")
+        if not isinstance(relative, str) or not SOURCE_PATH.fullmatch(relative):
+            raise bad("只接受当前项目的视频素材路径（assets/<sha256>.<ext>）或原生生成视频路径（outputs/H3_Video_<id>.mp4）。")
         try:
             document = normalize_repair_document(payload.get("settings"))
             request = normalize_preview_request(payload.get("time", 0), payload.get("mode", "repaired"))
         except RepairDocumentError as error:
             raise StoreError("REPAIR_DOCUMENT_INVALID", str(error)) from error
-        # Both the manifest and the store's resolved asset path must agree.
-        project = self.store.get(payload["projectId"])
-        if not any(a.get("path") == payload["source"] for a in project.get("assets", [])):
-            raise bad("素材未登记在当前项目。")
-        source = self.store.asset_file(payload["projectId"], payload["source"])
+        if not relative.startswith("outputs/"):
+            project = self.store.get(project_id)
+            if not any(asset.get("path") == relative for asset in project.get("assets", [])):
+                raise bad("素材未登记在当前项目。")
+        source = self.store.asset_file(project_id, relative)
         if source.stat().st_size > MAX_OUTPUT_BYTES:
             raise bad("局部修复输入不能超过 512 MiB。")
         return document, source, request
