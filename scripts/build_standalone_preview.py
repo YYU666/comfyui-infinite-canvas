@@ -23,7 +23,7 @@ RUNTIME = {
 }
 REQUIRED_CLOSURE = {
     "native_image_daemon.py", "native_int8_convrot.py", "video_process_lifetime.py",
-    "native_h3_pika.py", "pcg_legacy_scene.py",
+    "native_h3_pika.py", "native_qwen_acceleration.py", "pcg_legacy_scene.py",
 }
 EXCLUDED_ENTRYPOINTS = {
     "install.bat", "install.py", "workbench_start.py", "stop.py",
@@ -93,7 +93,7 @@ def verify_members(members):
         parts = name.casefold().split("/")
         if name in EXCLUDED_ENTRYPOINTS or any(x in parts for x in ("comfy-nodes", "node_modules", "fixtures", "test-fixtures", "verification", "runtime")):
             raise RuntimeError("Excluded distribution member: " + name)
-        if name.endswith((".exe", ".dll", ".pyd", ".so", ".lib", ".dylib", ".whl", ".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".onnx", ".mp4", ".png", ".log", ".map")):
+        if name.casefold().endswith((".exe", ".dll", ".pyd", ".so", ".lib", ".dylib", ".whl", ".safetensors", ".gguf", ".bin", ".pt", ".pth", ".ckpt", ".onnx", ".mp4", ".png", ".log", ".map")):
             raise RuntimeError("Excluded binary or private media member: " + name)
         for category, pattern in SENSITIVE.items():
             counts[category] += len(pattern.findall(name.encode("utf-8"))) + len(pattern.findall(content))

@@ -479,11 +479,13 @@ class NativeImageDaemonClient:
 
     def _start_locked(self, command: list[str], device: str | None, env: dict) -> None:
         daemon_cmd = tuple(command) + ("--daemon",)
-        if (self._process is not None and self._process.poll() is None
-                and self._command == daemon_cmd and self._device == device):
+        with self._proc_lock:
+            proc, current_command, current_device = self._process, self._command, self._device
+        if (proc is not None and proc.poll() is None
+                and current_command == daemon_cmd and current_device == device):
             return
-        if self._process is not None:
-            self._shutdown_locked(timeout=5.0, reason="reconfigure")
+        if proc is not None:
+            self._shutdown_locked(deadline=time.monotonic() + 5.0, reason="reconfigure")
 
         self.log_root.mkdir(parents=True, exist_ok=True)
         log_path = self.log_root / f"daemon-{uuid.uuid4().hex[:12]}.log"
@@ -544,29 +546,33 @@ class NativeImageDaemonClient:
                 event = events.get(timeout=min(0.2, remaining))
             except queue.Empty:
                 if proc.poll() is not None:
-                    self._cleanup_dead_locked()
+                    self._cleanup_dead_locked(deadline=deadline)
                     raise RuntimeError(f"常驻 Qwen Worker 启动失败（退出码 {proc.returncode}）。")
                 continue
             if event.get("op") == "ready":
                 return
             if event.get("op") == "eof":
-                code = proc.wait(timeout=2) if proc.poll() is None else proc.returncode
-                self._cleanup_dead_locked()
+                timeout = min(2.0, max(0.0, deadline - time.monotonic()))
+                code = proc.wait(timeout=timeout) if proc.poll() is None else proc.returncode
+                self._cleanup_dead_locked(deadline=deadline)
                 raise RuntimeError(f"常驻 Qwen Worker 启动即退出（退出码 {code}）。")
 
-        self._kill_locked()
+        self._kill_locked(deadline=deadline)
         raise RuntimeError("常驻 Qwen Worker 启动超时。")
 
     def _send_locked(self, payload: dict) -> None:
-        if self._process is None or self._process.poll() is not None or self._process.stdin is None:
+        with self._proc_lock:
+            proc = self._process
+        if proc is None or proc.poll() is not None or proc.stdin is None:
             raise RuntimeError("常驻 Qwen Worker 进程不可用。")
+        line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
         try:
-            self._process.stdin.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
-            self._process.stdin.flush()
-        except OSError as exc:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+        except (OSError, ValueError) as exc:
             raise RuntimeError(f"向常驻 Qwen Worker 写入指令失败：{exc}") from exc
 
-    def _cleanup_dead_locked(self) -> None:
+    def _cleanup_dead_locked(self, *, deadline: float | None = None) -> None:
         with self._proc_lock:
             proc = self._process
             reader_thread = self._reader_thread
@@ -584,19 +590,23 @@ class NativeImageDaemonClient:
                     except OSError:
                         pass
         if reader_thread is not None and reader_thread.is_alive():
-            reader_thread.join(timeout=2.0)
+            timeout = 2.0 if deadline is None else min(2.0, max(0.0, deadline - time.monotonic()))
+            if timeout > 0:
+                reader_thread.join(timeout=timeout)
         if log_handle is not None:
             try:
                 log_handle.close()
             except OSError:
                 pass
 
-    def _kill_locked(self, *, timeout: float = 5.0) -> None:
+    def _kill_locked(self, *, timeout: float = 5.0, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + timeout
         with self._proc_lock:
             proc = self._process
         if proc is not None:
-            _kill_process_tree(proc, timeout=timeout)
-        self._cleanup_dead_locked()
+            _kill_process_tree(proc, timeout=min(timeout, max(0.0, deadline - time.monotonic())))
+        self._cleanup_dead_locked(deadline=deadline)
 
     @staticmethod
     def _reconcile_worker_lease(grant) -> bool:
@@ -619,7 +629,9 @@ class NativeImageDaemonClient:
             try:
                 event = self._events.get(timeout=min(0.1, remaining))
             except queue.Empty:
-                if self._process is None or self._process.poll() is not None:
+                with self._proc_lock:
+                    proc = self._process
+                if proc is None or proc.poll() is not None:
                     return None
                 continue
             if event.get("op") == expected_op and event.get("id") == req_id:
@@ -630,7 +642,7 @@ class NativeImageDaemonClient:
 
     def ping(self, *, timeout: float = 5.0) -> dict | None:
         with self._lock:
-            if self._process is None or self._process.poll() is not None:
+            if not self.is_alive():
                 return None
             req_id = uuid.uuid4().hex
             self._send_locked({"op": "ping", "id": req_id})
@@ -642,27 +654,28 @@ class NativeImageDaemonClient:
     def release(self, *, timeout: float = 5.0) -> bool:
         """Ask the resident worker to offload GPU models without exiting."""
         lock_wait = max(0.05, float(timeout))
+        deadline = time.monotonic() + lock_wait
         if not self._lock.acquire(timeout=lock_wait):
             return False
         try:
-            if self._process is None or self._process.poll() is not None:
-                self._cleanup_dead_locked()
+            if not self.is_alive():
+                self._cleanup_dead_locked(deadline=deadline)
                 return True
             req_id = uuid.uuid4().hex
             try:
                 self._send_locked({"op": "release", "id": req_id})
-                reply = self._wait_reply_locked("released", req_id, timeout)
+                reply = self._wait_reply_locked("released", req_id, max(0.0, deadline - time.monotonic()))
             except RuntimeError:
                 reply = None
             if reply is not None:
                 self._last_resident = reply.get("resident") or {}
                 return True
-            self._kill_locked(timeout=min(float(timeout), 5.0))
+            self._kill_locked(deadline=deadline)
             return False
         finally:
             self._lock.release()
 
-    def _shutdown_locked(self, *, timeout: float = 5.0, reason: str = "requested") -> None:
+    def _shutdown_locked(self, *, deadline: float, reason: str = "requested") -> None:
         with self._proc_lock:
             proc = self._process
         if proc is None:
@@ -671,14 +684,14 @@ class NativeImageDaemonClient:
             req_id = uuid.uuid4().hex
             try:
                 self._send_locked({"op": "shutdown", "id": req_id, "reason": reason})
-                self._wait_reply_locked("bye", req_id, min(timeout, 3.0))
+                self._wait_reply_locked("bye", req_id, min(3.0, max(0.0, deadline - time.monotonic())))
             except RuntimeError:
                 pass
             try:
-                proc.wait(timeout=max(0.2, timeout))
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                _kill_process_tree(proc, timeout=max(0.2, min(timeout, 5.0)))
-        self._cleanup_dead_locked()
+                _kill_process_tree(proc, timeout=min(5.0, max(0.0, deadline - time.monotonic())))
+        self._cleanup_dead_locked(deadline=deadline)
 
     def shutdown(self, *, timeout: float = 5.0, reason: str = "requested") -> None:
         """Shut down the resident daemon within a bounded timeout even if run_job holds _lock."""
@@ -688,8 +701,7 @@ class NativeImageDaemonClient:
         lock_wait = min(max(0.05, budget * 0.4), 1.0)
         if self._lock.acquire(timeout=lock_wait):
             try:
-                remaining = max(0.1, deadline - time.monotonic())
-                self._shutdown_locked(timeout=remaining, reason=reason)
+                self._shutdown_locked(deadline=deadline, reason=reason)
                 return
             finally:
                 self._lock.release()
@@ -700,20 +712,20 @@ class NativeImageDaemonClient:
             proc = self._process
         if proc is not None and proc.poll() is None:
             try:
-                _kill_process_tree(proc, timeout=max(0.1, deadline - time.monotonic()))
+                _kill_process_tree(proc, timeout=max(0.0, deadline - time.monotonic()))
             except RuntimeError:
                 try:
                     proc.kill()
                 except OSError:
                     pass
-        remaining = max(0.02, min(0.25, deadline - time.monotonic()))
+        remaining = min(0.25, max(0.0, deadline - time.monotonic()))
         if self._lock.acquire(timeout=remaining):
             try:
-                self._cleanup_dead_locked()
+                self._cleanup_dead_locked(deadline=deadline)
             finally:
                 self._lock.release()
         else:
-            self._cleanup_dead_locked()
+            self._cleanup_dead_locked(deadline=deadline)
 
     def run_job(self, command: list[str], folder: Path, request: dict, grant, cancel, report, label: str, env: dict) -> bool:
         if cancel.is_set():
@@ -721,7 +733,6 @@ class NativeImageDaemonClient:
         with self._lock:
             self._shutdown_event.clear()
             self._start_locked(command, grant.device if grant is not None else None, env)
-            assert self._process is not None
             req_id = uuid.uuid4().hex
             capture = benchmark_capture()
             job_env = {key: env.get(key) for key in FORWARDED_JOB_ENV_KEYS if key in env}
@@ -743,12 +754,20 @@ class NativeImageDaemonClient:
             try:
                 self._send_locked(payload)
             except RuntimeError:
+                if self._shutdown_event.is_set():
+                    return False
                 # Respawn once if a stale idle daemon exited right before dispatch.
                 self._cleanup_dead_locked()
                 self._start_locked(command, grant.device if grant is not None else None, env)
                 self._send_locked(payload)
 
-            active_proxy = _ActiveJobProcess(self._process)
+            with self._proc_lock:
+                proc = self._process
+            if proc is None:
+                if self._shutdown_event.is_set():
+                    return False
+                raise RuntimeError(label + " 常驻 Worker 进程不可用。")
+            active_proxy = _ActiveJobProcess(proc)
             monitor = (MemorySampler(grant.device, active_proxy,
                                      worker_pid=lambda: grant.worker_pid(require_live=True))
                        if capture and grant is not None and grant.device else None)
@@ -779,9 +798,9 @@ class NativeImageDaemonClient:
                             try:
                                 event = self._events.get(timeout=0.05)
                             except queue.Empty:
-                                if self._process is None or self._process.poll() is not None:
-                                    code = self._process.returncode if self._process is not None else -1
-                                    self._cleanup_dead_locked()
+                                if proc.poll() is not None:
+                                    code = proc.returncode
+                                    self._cleanup_dead_locked(deadline=cancel_deadline)
                                     if cancel.is_set() or self._shutdown_event.is_set():
                                         return False
                                     detail = f"退出码 {code}" + (f"，最后阶段 {last[0]}" if last else "")
@@ -800,12 +819,15 @@ class NativeImageDaemonClient:
                                 break
                             elif op == "eof":
                                 code = event.get("returncode")
-                                if code is None and self._process is not None:
+                                if code is None:
+                                    timeout = 2.0
+                                    if cancel_deadline is not None:
+                                        timeout = min(timeout, max(0.0, cancel_deadline - time.monotonic()))
                                     try:
-                                        code = self._process.wait(timeout=2)
+                                        code = proc.wait(timeout=timeout)
                                     except subprocess.TimeoutExpired:
                                         code = -1
-                                self._cleanup_dead_locked()
+                                self._cleanup_dead_locked(deadline=cancel_deadline)
                                 if cancel.is_set() or self._shutdown_event.is_set():
                                     return False
                                 detail = f"退出码 {code}" + (f"，最后阶段 {last[0]}" if last else "")

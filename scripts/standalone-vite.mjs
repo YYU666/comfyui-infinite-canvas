@@ -51,13 +51,16 @@ export function standaloneDistribution() {
       if (git('rev-parse', 'HEAD') !== commit || git('status', '--porcelain=v1')) {
         this.error('The source changed during the standalone build.');
       }
-      const files = {};
+      const entries = [];
       for (const file of readdirSync(dir, { recursive: true, withFileTypes: true })) {
         if (!file.isFile() || file.name === 'standalone-preview.json') continue;
-        const path = join(file.parentPath, file.name);
+        const path = join(file.parentPath ?? file.path, file.name);
         const name = relative(dir, path).replaceAll('\\', '/');
-        files[name] = createHash('sha256').update(readFileSync(path)).digest('hex');
+        const sha256 = createHash('sha256').update(readFileSync(path)).digest('hex');
+        entries.push([name, sha256]);
       }
+      entries.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+      const files = Object.fromEntries(entries);
       const marker = { version, base, commit, inventory, files };
       writeFileSync(join(dir, 'standalone-preview.json'), JSON.stringify(marker, null, 2) + '\n');
     },

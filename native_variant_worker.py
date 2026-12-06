@@ -368,6 +368,7 @@ def generate_variant(request, progress, *, state: PersistentQwenState | None = N
                     is_oom = (oom_type is not None and isinstance(exc, oom_type)) or "out of memory" in str(exc).lower()
                     if state is not None and state.dit is not None and is_oom:
                         _offload_component(state.dit)
+                        state.gpu_resident = False
                         _offload_component(state.vae)
                         gc.collect()
                         torch.cuda.empty_cache()

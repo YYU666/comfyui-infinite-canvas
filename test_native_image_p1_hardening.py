@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 import tempfile
@@ -193,6 +194,86 @@ class Hardening2ShutdownDecouplingTests(unittest.TestCase):
             finally:
                 release_lock.set()
                 holder_thread.join(timeout=2.0)
+
+    def test_run_job_keeps_process_snapshot_during_shutdown_fallback(self):
+        run_thread = threading.current_thread()
+        waiting_for_event = threading.Event()
+        at_process_read = threading.Event()
+        shutdown_done = threading.Event()
+
+        def overlap_shutdown():
+            if threading.current_thread() is run_thread and waiting_for_event.is_set():
+                waiting_for_event.clear()
+                at_process_read.set()
+                self.assertTrue(shutdown_done.wait(timeout=3.0))
+
+        class Client(NativeImageDaemonClient):
+            def __getattribute__(self, name):
+                value = super().__getattribute__(name)
+                if name == "_process" and not self._proc_lock.locked():
+                    # Pause an unsafe reader just after it tests the shared handle.
+                    overlap_shutdown()
+                return value
+
+        def poll():
+            overlap_shutdown()
+            return proc.returncode
+
+        def no_event(*, timeout):
+            waiting_for_event.set()
+            raise queue.Empty
+
+        proc = SimpleNamespace(pid=42, poll=poll, returncode=None, stdin=None, stdout=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            client = Client(work)
+            client._process = proc
+
+            def shutdown():
+                if at_process_read.wait(timeout=3.0):
+                    client.shutdown(timeout=0.1, reason="read_race_test")
+                    shutdown_done.set()
+
+            with (
+                patch.object(client, "_start_locked"),
+                patch.object(client, "_send_locked"),
+                patch.object(client._events, "get", side_effect=no_event),
+                patch("native_image_daemon._kill_process_tree", side_effect=lambda child, **_: setattr(child, "returncode", 0)),
+            ):
+                shutdown_thread = threading.Thread(target=shutdown, daemon=True)
+                shutdown_thread.start()
+                try:
+                    self.assertFalse(client.run_job([], work, {}, None, threading.Event(), MagicMock(), "Qwen", {}))
+                finally:
+                    waiting_for_event.clear()
+                    shutdown_thread.join(timeout=3.0)
+            self.assertTrue(shutdown_done.is_set())
+            self.assertIsNone(client._process)
+
+    def test_reader_join_uses_remaining_deadline_on_release_and_shutdown(self):
+        for action in ("release", "shutdown", "shutdown_fallback"):
+            for budget, elapsed, expected in ((1.0, 0.75, 0.25), (5.0, 1.0, 2.0), (1.0, 1.0, 0.0)):
+                with self.subTest(action=action, budget=budget, elapsed=elapsed):
+                    client = NativeImageDaemonClient(ROOT)
+                    client._process = SimpleNamespace(poll=lambda: 0, pid=42, stdin=None, stdout=None)
+                    reader = MagicMock()
+                    reader.is_alive.return_value = True
+                    client._reader_thread = reader
+                    clock = MagicMock(side_effect=[10.0, 10.0 + elapsed, 10.0 + elapsed])
+                    client._lock = MagicMock()
+                    client._lock.acquire.return_value = action != "shutdown_fallback"
+
+                    with patch("native_image_daemon.time.monotonic", clock):
+                        if action == "release":
+                            self.assertTrue(client.release(timeout=budget))
+                        else:
+                            client.shutdown(timeout=budget)
+
+                    if expected:
+                        reader.join.assert_called_once_with(timeout=expected)
+                    else:
+                        reader.join.assert_not_called()
+                    self.assertIsNone(client._reader_thread)
 
     def test_unified_queue_stop_advances_after_worker_thread_join_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -413,13 +494,12 @@ class Hardening3ResidentBudgetAndCleanupTests(unittest.TestCase):
                 # Budget must reflect freed 14 GiB - 4 = 10 GiB (NOT 6 - 4 = 2 GiB!).
                 self.assertEqual(loader_budgets, [10.0])
 
-    def test_encoder_offloads_in_finally_on_exception_and_decode_oom_syncs_gpu_resident(self):
+    def test_encoder_and_decode_failures_sync_gpu_residency(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             _, req = self._build_fixture(root)
             encoder_offloads = {"count": 0}
             empty_cache_calls = {"count": 0}
-            encode_should_fail = {"flag": True}
 
             class FakeEncoder:
                 def __init__(self):
@@ -479,10 +559,7 @@ class Hardening3ResidentBudgetAndCleanupTests(unittest.TestCase):
                 def manual_seed(self, seed):
                     return np.random.default_rng(seed)
 
-            def encode_prompt(*a, **kw):
-                if encode_should_fail["flag"]:
-                    raise RuntimeError("encoder syntax boom")
-                return SimpleNamespace(embeds={})
+            encode_prompt = MagicMock(side_effect=RuntimeError("encoder syntax boom"))
 
             fake_torch = ModuleType("torch")
             fake_torch.__dict__.update(
@@ -527,11 +604,32 @@ class Hardening3ResidentBudgetAndCleanupTests(unittest.TestCase):
                 self.assertEqual(encoder_offloads["count"], 1)
                 self.assertGreaterEqual(empty_cache_calls["count"], 1)
 
-                # 2) Decode-internal OOM fallback offloads DiT -> state.gpu_resident MUST sync to False!
+                # 2) The retry offloads DiT and VAE even if encoding raises again.
+                state.dit = FakeModel("dit")
+                state.vae = FakeModel("vae")
+                state.vae.device = "cuda"
+                state.gpu_resident = True
+                encode_prompt.reset_mock()
+                encode_prompt.side_effect = [RuntimeError("out of memory"), RuntimeError("encoder retry boom")]
+                with self.assertRaisesRegex(RuntimeError, "encoder retry boom"):
+                    generate_variant(dict(req), lambda s, p: None, state=state)
+                self.assertEqual(encode_prompt.call_count, 2)
+                self.assertEqual(state.dit.device, "cpu")
+                self.assertEqual(state.vae.device, "cpu")
+                self.assertEqual(state.encoder.device, "cpu")
+                self.assertFalse(state.gpu_resident)
+                self.assertFalse(state.is_gpu_resident())
+
+                # 3) A successful retry reaches decode, whose internal offload also updates residency.
                 # Also verify empty_cache() is invoked both before and after decode to avoid WDDM fragmentation spikes.
                 empty_before_run2 = empty_cache_calls["count"]
-                encode_should_fail["flag"] = False
-                generate_variant(dict(req), lambda s, p: None, state=state)
+                state.dit.device = "cuda"
+                state.gpu_resident = True
+                encode_prompt.reset_mock()
+                encode_prompt.side_effect = [RuntimeError("out of memory"), SimpleNamespace(embeds={})]
+                image = generate_variant(dict(req), lambda s, p: None, state=state)
+                self.assertEqual(encode_prompt.call_count, 2)
+                self.assertEqual(image.size, (64, 64))
                 self.assertFalse(state.gpu_resident)
                 self.assertFalse(state.is_gpu_resident())
                 self.assertGreaterEqual(empty_cache_calls["count"] - empty_before_run2, 3)
