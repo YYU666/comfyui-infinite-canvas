@@ -15,6 +15,7 @@ const krea = mode.startsWith('browser-krea');
 const image = krea || mode.startsWith('browser-qwen');
 const imageReopen = image && mode.endsWith('-reopen');
 const pixal = mode.startsWith('browser-3d-pixal');
+const legacyHost = mode === 'browser-h3-legacy-host';
 const sourceId = pixal ? 'surface' : image ? 'generator' : 'g';
 const dist = path.resolve(process.env.H3_TEST_DIST_DIR);
 let last = Promise.resolve();
@@ -127,8 +128,9 @@ try {
     } while (Date.now() < end);
     throw new Error('Timed out waiting for current canvas: ' + JSON.stringify(state));
   }
-  await waitForCanvas(({ server }) => server?.backendOnline === true && server.unifiedNative === true
-    && (!image || (krea ? server.nativeKrea?.ready === true : server.nativeQwen?.ready === true)));
+  await waitForCanvas(({ server }) => legacyHost ? server?.label === '请连接独立工作台服务'
+    : server?.backendOnline === true && server.unifiedNative === true
+      && (!image || (krea ? server.nativeKrea?.ready === true : server.nativeQwen?.ready === true)));
   if (pixal) {
     const invoke = (name,args) => page.evaluate(async ({name,args}) => JSON.parse(await window.tools.get(name).execute(args)),{name,args});
     const ports=['image','viewRight','viewRear','viewLeft','viewLid','viewBase'];
@@ -223,8 +225,18 @@ try {
     assert.deepEqual(errors,[]);
   } else if (imageReopen) {
     enqueued = job.id;
-  } else if (mode === 'browser-h3-dependencies') {
-    const reason = health.executors['native-h3-video'].reason;
+  } else if (legacyHost) {
+    const response = await page.evaluate(async nodeId =>
+      JSON.parse(await window.tools.get('canvas_generate_node').execute({ nodeId, wait: false })), sourceId);
+    assert.equal(response.ok, false, JSON.stringify(response));
+    assert.match(response.error, /请连接独立工作台服务/);
+    assert.equal(submitted, 0);
+    assert.deepEqual(forbidden, []);
+    result = { submitted, forbidden };
+  } else if (mode === 'browser-h3-dependencies' || mode === 'browser-pi-h3-missing') {
+    const slot = health.executors['native-h3-video'];
+    const reason = mode === 'browser-h3-dependencies' ? slot.reason
+      : slot.recipes[project.canvas.nodes.find(node => node.id === sourceId).data.nativeVideoRecipe].reason;
     const source = page.getByTestId('rf__node-' + sourceId);
     await source.getByRole('status').waitFor();
     assert.equal(await source.getByRole('status').innerText(), reason);
@@ -236,7 +248,7 @@ try {
     const response = await page.evaluate(async nodeId =>
       JSON.parse(await window.tools.get('canvas_generate_node').execute({ nodeId, wait: false })), sourceId);
     assert.equal(response.ok, false, JSON.stringify(response));
-    assert.match(JSON.stringify(response), /jsonschema/);
+    assert.ok(response.error?.includes(reason), JSON.stringify(response));
     assert.equal(submitted, 0);
     assert.deepEqual(forbidden, []);
     assert.deepEqual(errors, []);

@@ -1147,7 +1147,7 @@ def configure_generation(server, enabled, *, drivers=None, leases=None, device=N
         missing = []
         if VideoAdapter.backend_id not in drivers:
             locations, missing = video_configuration()
-            if locations and not missing:
+            if locations:
                 drivers[VideoAdapter.backend_id] = VideoAdapter(server.project_store, runtime_dir() / "h3-video-jobs", *locations)
         image_reason = None
         if ("native-h3-image" not in drivers and

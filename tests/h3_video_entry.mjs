@@ -50,6 +50,8 @@ globalThis.fetch = async (path, options) => {
 };
 const ctx = { describeNodeModels, project, server, nodesRef, edgesRef, setNodes, setEdges, updateNode, persistProject,
   assertCurrent: () => {}, isImageProcess: () => false, switchingRef: { current: false },
+  standalonePreview: false, getReferences: () => [], seedvr2Submitting: { current: new Set() },
+  seedvr2RequestUnsettled: () => false,
   mediaWritesRef: { current: new Set() }, generationAttemptsRef: { current: {
     begin: () => 1, cancel: () => 2, assert: () => {}, isCurrent: () => true } },
   localImageJobsRef: { current: new Map() }, clientId: 'contract-page',
@@ -91,7 +93,7 @@ if (mode === 'finish') {
       a => a.name?.name === 'className' && a.value?.value === 'send-button node-generate'));
     const disabled = bind(el.attributes.find(a => a.name?.name === 'disabled').value.expression,
       { serverOnline: false, nativeVideoReady: supportsNativeVideo(server), nativeQwen: null, mode: node.data.mode,
-        officialKrea: isNativeKreaTurbo(node.data), kreaIssue: nativeKreaIssue(server.nativeKrea) });
+        officialKrea: isNativeKreaTurbo(node.data), kreaIssue: nativeKreaIssue(server.nativeKrea), nativeSeedvr2: null });
     assert.equal(disabled, false);
     await bind(el.attributes.find(a => a.name?.name === 'onClick').value.expression, { generateNode, id: node.id })();
   }

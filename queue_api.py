@@ -78,6 +78,11 @@ class QueueAPI:
                         raise ValueError("当前工作台没有独立图片二采队列。")
                     handler.send_json(200, self.manager.seedvr2_request(payload, cancel=action == "seedvr2Cancel"))
                     return True
+                if action == "cancelNativeVideoRequest":
+                    if not hasattr(self.manager, "cancel_video_request"):
+                        raise ValueError("当前工作台没有独立视频队列。")
+                    handler.send_json(200, self.manager.cancel_video_request(payload))
+                    return True
                 if action == "pause":
                     self.manager.pause(True)
                 elif action == "resume":

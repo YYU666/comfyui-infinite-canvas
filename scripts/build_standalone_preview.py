@@ -132,10 +132,11 @@ def build(output, *, integration_candidate=False, node_candidate=False, krea_can
     recipe = json.loads(members["native_h3_video_recipe.json"])
     weights = {value for node in recipe.values() for value in node["inputs"].values()
                if isinstance(value, str) and value.endswith(".safetensors")}
+    weights.add("minimax_h3_ref2va_pruned_int8_convrot.safetensors")
     original = json.loads(members["models/manifest.json"])
     rows = [row for row in original["files"] if Path(row["path"]).name in weights]
-    if len(rows) != 5 or {Path(row["path"]).name for row in rows} != weights:
-        raise RuntimeError("The standalone H3 five-weight manifest must be complete.")
+    if {Path(row["path"]).name for row in rows} != weights:
+        raise RuntimeError("The standalone H3 video weight manifest must be complete.")
     members["models/manifest.json"] = json_bytes({"files": rows})
     members["requirements-h3-worker-bridge.lock"] = worker_bridge_lock(members["requirements.lock"])
     version = json.loads(git("show", "HEAD:package.json"))["version"]

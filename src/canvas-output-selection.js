@@ -48,12 +48,16 @@ export function selectFirstPassVideo(files) {
   return selectSavedVideo(files, SAVED_VIDEO_PREFIX.reference, MISSING_VIDEO.reference);
 }
 
-export function selectCompletedVideo(mode, files) {
-  if (mode === 'text') {
+export function selectCompletedVideo(mode, files, expectedNative = null) {
+  if (['text', 'frames', 'reference'].includes(mode)) {
     const native = files.find(file => file.type === 'output' && file.videoReceipt && file.nativeProjectId
-      && /^H3_Video_[a-f0-9]{32}\.mp4$/.test(file.filename) && file.assetPath === `outputs/${file.filename}`);
+      && /^H3_Video_[a-f0-9]{32}\.mp4$/.test(file.filename) && file.assetPath === `outputs/${file.filename}`
+      && (!expectedNative || (file.nativeProjectId === expectedNative.projectId
+        && file.videoReceipt.owner?.projectId === expectedNative.projectId
+        && file.videoReceipt.owner?.run === expectedNative.executionId)));
     if (native) return native;
   }
+  if (expectedNative) throw new Error('未找到属于本项目和本次作业的原生视频成片。');
   if (mode === 'videoSuperResolution') {
     return selectVideoSuperResolutionVideo(files);
   }

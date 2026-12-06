@@ -12,7 +12,11 @@ from image_benchmark_capture import CHILD_FLAG, MemorySampler, current as benchm
 def stop_worker(process, folder):
     # Let a stage boundary acknowledge the request; an acknowledgement alone
     # is never a reason to hand off the GPU.
-    (folder / "cancel.requested").touch()
+    try:
+        (folder / "cancel.requested").touch()
+    except OSError:
+        # A disk failure cannot leave the process (and its device) running.
+        pass
     try:
         process.wait(timeout=2)
     except subprocess.TimeoutExpired:

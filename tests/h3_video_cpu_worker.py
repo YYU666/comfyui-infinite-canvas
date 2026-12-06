@@ -10,12 +10,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import native_h3_video_worker as worker
 from video_edit_ffmpeg import find_ffmpeg
 from workbench_lifecycle import atomic_write_json
+from native_h3_pika import MOTION
 
 
 def generate(config, plan, run, progress):
     folder = Path.cwd()
+    (folder / "temporary-frames").mkdir()
+    (folder / "temporary-frames" / "frame-001.png").write_bytes(b"fixture")
     assert "torch" not in sys.modules
-    assert config["loras"][0]["weight"] == 1 and plan["steps"] == 8
+    assert config["loras"][0]["weight"] == 1
+    motion = plan.get("recipeId") == MOTION
+    assert plan["steps"] == (6 if motion else 8)
     assert os.environ["CUDA_VISIBLE_DEVICES"].startswith("GPU-")
     atomic_write_json(folder / "entered.json", {"pid": os.getpid(), "at": time.monotonic()})
     if plan["prompt"] == "hold until cancel":
@@ -41,8 +46,12 @@ def generate(config, plan, run, progress):
     if plan["prompt"] == "intentional failure":
         raise RuntimeError("controlled failure")
     path = folder / "synthetic.mp4"
+    audio_source = [] if motion else ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"]
+    if motion:
+        assert plan["prompt"] == "Follow <Video 1> with <Picture 1> to <Audio 1>"
+        atomic_write_json(folder / "adapter-application.json", [{"matched": 1, "unmatched": 0}])
     subprocess.run([find_ffmpeg(), "-v", "error", "-nostdin", "-f", "lavfi", "-i",
-                    "testsrc2=size=832x480:rate=24", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                    "testsrc2=size=832x480:rate=24", *audio_source,
                     "-t", str(124 / 24), "-c:v", "libx264", "-threads", "2", "-preset", "ultrafast",
                     "-pix_fmt", "yuv420p", "-c:a", "aac", str(path)], check=True)
     return path

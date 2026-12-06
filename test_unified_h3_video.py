@@ -20,7 +20,7 @@ from unittest.mock import Mock, patch
 
 import psutil
 import native_h3_video as h3
-from native_h3_video_worker import generate_video
+from native_h3_video_worker import generate_video, reference_pcm
 from gpu_lease import GpuLeases
 from project_api import ProjectAPI
 from project_store import ProjectStore
@@ -80,6 +80,7 @@ class VideoFixture(unittest.TestCase):
             path.write_bytes(b"X")
             sizes[f"{group}/{name}"] = 1
         self.enterContext(patch.dict(h3.WEIGHT_BYTES, sizes))
+        self.enterContext(patch.dict(h3.MODEL_DIGESTS, dict.fromkeys(sizes, hashlib.sha256(b"X").hexdigest())))
         self.enterContext(patch.dict(os.environ, {"REFMUSE_H3_VIDEO_ENGINE": str(engine),
             "REFMUSE_H3_VIDEO_MODELS": str(models), "REFMUSE_H3_VIDEO_PYTHON": sys.executable,
             "H3_WORKBENCH_DATA_DIR": str(self.root), "H3_WORKBENCH_RUNTIME_DIR": str(self.root / "runtime"),
@@ -206,6 +207,163 @@ class VideoFixture(unittest.TestCase):
 
 
 class VideoBoundary(VideoFixture):
+    @unittest.skipUnless((Path(os.environ.get("H3_TEST_DIST_DIR", ".")) / "standalone-preview.json").is_file(),
+                         "requires the standalone Vite build")
+    def test_standalone_does_not_use_a_legacy_host(self):
+        self.health.pop("runtimeMode")
+        self.health["comfy"]["enabled"] = True
+        self.assertEqual(self.entry("browser-h3-legacy-host"), {"submitted": 0, "forbidden": []})
+
+    @unittest.skipUnless(os.environ.get("H3_TEST_DIST_DIR"), "set H3_TEST_DIST_DIR to the matching Vite build")
+    def test_pika_motion_button_binds_saved_assets_and_keeps_audio_packets(self):
+        from PIL import Image
+        from native_h3_pika import MOTION
+        from video_edit_ffmpeg import find_ffmpeg
+
+        raw = self.root / "inputs"
+        raw.mkdir()
+        png, mp4, m4a = (raw / name for name in ("picture.png", "motion.mp4", "music.m4a"))
+        Image.new("RGB", (64, 64), (120, 60, 30)).save(png)
+        ffmpeg = find_ffmpeg()
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24",
+                        "-frames:v", "124", "-c:v", "libx264", "-threads", "1", str(mp4)], check=True)
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                        "-t", str(124 / 24), "-c:a", "aac", str(m4a)], check=True)
+        pcm = reference_pcm(m4a, 32000)
+        self.assertEqual(pcm.shape[0], 2)
+        self.assertLess(abs(pcm.shape[1] / 32000 - 124 / 24), 1 / 24)
+        self.assertGreater(abs(pcm).max(), 0)
+        titles = {"image": "Start", "video": "Moves", "audio": "Music"}
+        nodes, edges = [], []
+        for index, (kind, file) in enumerate(zip(titles, (png, mp4, m4a), strict=True)):
+            with file.open("rb") as stream:
+                asset = self.store.put_asset(self.id, file.name, stream)["asset"]
+            nodes.append({"id": kind, "type": "media", "position": {"x": -450, "y": index * 250},
+                          "data": {"kind": kind, "assetPath": asset["path"], "title": titles[kind]}})
+            edges.append({"id": kind + "-g", "source": kind, "target": "g", "targetHandle": "references"})
+        doc = self.store.get(self.id)
+        data = doc["canvas"]["nodes"][0]["data"]
+        data.update(mode="reference", nativeVideoRecipe=MOTION, turbo=False, prompt="Follow @Moves with @Start to @Music")
+        doc["canvas"]["nodes"].extend(nodes)
+        doc["canvas"]["edges"].extend(edges)
+        self.store.save(self.id, doc, doc["revision"])
+        expected = hashlib.sha256(b"X").hexdigest()
+        ref = "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors"
+        (self.driver.models / ref).write_bytes(b"X")
+        adapter = self.driver.models / "loras/pika_h3_flex_ref2va_v1_bf16.safetensors"
+        adapter.write_bytes(b"X")
+        with (patch.object(h3.pika, "SIZE", 1), patch.dict(h3.WEIGHT_BYTES, {ref: 1}),
+              patch.dict(h3.MODEL_DIGESTS, {ref: expected}), patch.dict(h3.pika.ADAPTERS, {MOTION: (adapter.name, expected)}),
+              patch.dict(h3.ENGINE_DIGESTS, dict.fromkeys(h3.ENGINE_DIGESTS, hashlib.sha256(b"").hexdigest()))):
+            self.health = self.route("GET", "/api/health")[1]
+            self.q.start()
+            result = self.entry("browser")
+            self.assertEqual(result["submitted"], 1)
+            job, = self.q.jobs
+            receipt = job["outputs"]["save"]["videos"][0]["videoReceipt"]
+            self.assertEqual(set(receipt["recipe"]["inputs"]), set(titles))
+            self.assertEqual(receipt["recipe"]["sourcePrompt"], data["prompt"])
+            self.assertEqual(receipt["flexAdapterApplication"], [{"matched": 1, "unmatched": 0}])
+            self.assertRegex(receipt["audioPacketDigest"], r"^SHA256=[a-f0-9]{64}$")
+
+    def test_pi_h3_missing_and_wrong_byte_count_remain_outside_queue(self):
+        from native_pih3_admission import ADAPTER, RECIPE
+        request = {
+            "executor": h3.VideoAdapter.backend_id, "projectId": self.id, "nodeId": "g", "requestId": "f" * 32,
+            "promptDialect": "h3-video-v2", "workflow": {
+                "nativeVideoRecipe": RECIPE, "prompt": "synthetic first frame", "seed": 1, "ratio": "16:9",
+                "inputs": {"image": {"sourceNodeId": "reference", "assetPath": "assets/" + "1" * 64 + ".png",
+                                     "sha256": "1" * 64}},
+            },
+        }
+        location = self.driver.models / ADAPTER
+        with patch.dict(os.environ, {"REFMUSE_PI_H3_ADAPTER": str(location),
+                                     "REFMUSE_PI_H3_BASE": str(self.driver.models / "MiniMax-H3-Pruned")}):
+            weights = location / "diffusion_pytorch_model.safetensors"
+            code, error = self.route("POST", "/api/queue", request)
+            self.assertEqual(code, 400)
+            self.assertIn(str(weights), error["message"])
+            weights.parent.mkdir()
+            weights.write_bytes(b"short")
+            code, error = self.route("POST", "/api/queue", request)
+            self.assertEqual(code, 400)
+            self.assertIn("实际 5 字节，需要 503383808 字节", error["message"])
+            self.assertIn("MiniMax-H3-Pruned", error["message"])
+            self.assertEqual(self.q.jobs, [])
+            self.assertFalse(self.driver.scratch.exists())
+            self.assertEqual(self.q.leases.status(DEVICE)["state"], "free")
+            if os.environ.get("H3_TEST_DIST_DIR"):
+                self.change_prompt("synthetic first frame", mode="frames", turbo=False, nativeVideoRecipe=RECIPE)
+                self.health = self.route("GET", "/api/health")[1]
+                self.assertEqual(self.entry("browser-pi-h3-missing")["submitted"], 0)
+
+    def test_cancel_during_admission_and_retry_queued_cancellation(self):
+        self.q.pause()
+        graph = copy.deepcopy(h3.TEMPLATE)
+        graph["7"]["inputs"]["prompt"] = "synthetic source"
+        request = {"executor": self.driver.backend_id, "workflow": graph,
+                   "projectId": self.id, "nodeId": "g", "requestId": "b" * 32, "promptDialect": "h3-video-v2"}
+        self.change_prompt("synthetic source", nativeVideoRequestId=request["requestId"])
+        entered, resume = threading.Event(), threading.Event()
+        preflight = self.driver.preflight
+
+        def hold(job):
+            preflight(job)
+            entered.set()
+            if not resume.wait(5):
+                raise RuntimeError("fixture did not finish its admission race")
+
+        with patch.object(self.driver, "preflight", side_effect=hold), ThreadPoolExecutor(max_workers=1) as pool:
+            admission = pool.submit(self.route, "POST", "/api/queue", request)
+            try:
+                self.assertTrue(entered.wait(5))
+                cancel = {"action": "cancelNativeVideoRequest",
+                          **{key: request[key] for key in ("projectId", "nodeId", "requestId")}}
+                self.assertEqual(self.route("POST", "/api/queue", cancel)[1]["status"], "cancelled")
+            finally:
+                resume.set()
+            self.assertEqual(admission.result()[0], 400)
+        self.assertEqual(self.q.snapshot()["jobs"], [])
+        self.assertFalse(self.driver.scratch.exists())
+        self.assertEqual(self.q.leases.status(DEVICE)["state"], "free")
+
+        request["requestId"] = "c" * 32
+        self.change_prompt("synthetic source", nativeVideoRequestId=request["requestId"])
+        code, queued = self.route("POST", "/api/queue", request)
+        self.assertEqual(code, 201)
+        job = self.q.cancel(queued["id"])
+        self.assertEqual((job["status"], job["attempts"]), ("cancelled", 0))
+        self.assertFalse(self.driver.scratch.exists())
+        self.assertEqual(self.q.retry(job["id"])["status"], "queued")
+        self.q.start()
+        self.q.pause(False)
+        done = self.wait_job(job["id"], "done")
+        self.assertEqual(done["attempts"], 1)
+        folder = self.driver.scratch / done["executionId"]
+        self.assertFalse((folder / "temporary-frames").exists())
+        self.assertEqual(self.q.leases.status(DEVICE)["state"], "free")
+
+    def test_restart_cleans_interrupted_video_attempt(self):
+        self.q.pause()
+        node = self.entry("button")
+        old = self.q.jobs[0]
+        run = "e" * 32
+        old.update(status="running", attempts=1, executionId=run, leaseOwner={"run": run})
+        with self.q._lock:
+            self.q._persist_locked()
+        folder = self.driver.scratch / run
+        frames = folder / "temporary-frames"
+        frames.mkdir(parents=True)
+        (frames / "00001.png").write_bytes(b"fixture")
+        (folder / "worker.log").write_text("previous attempt", encoding="utf-8")
+        self.q.stop()
+        self.configure()
+        recovered = self.q.get(node["queueJobId"])
+        self.assertEqual((recovered["status"], recovered["executionId"]), ("error", run))
+        self.assertEqual(recovered["error"]["code"], "NATIVE_INTERRUPTED")
+        self.assertEqual(list(folder.glob("*")), [folder / "worker.log"])
+        self.assertEqual(self.q.leases.status(DEVICE)["state"], "free")
+
     @unittest.skipUnless(os.environ.get("H3_TEST_DIST_DIR") and os.environ.get("H3_TEST_MISSING_DEPS_PYTHON"),
                          "requires matching Vite build and the existing incomplete worker interpreter")
     def test_incomplete_worker_is_disabled_before_queue_from_ui_and_agent(self):
@@ -340,6 +498,11 @@ class VideoBoundary(VideoFixture):
         self.assertIn(lora.name, info["message"])
         self.assertEqual(len(self.q.jobs), 1)
         self.assertFalse(self.driver.scratch.exists())
+        lora.write_bytes(b"Y")
+        wrong_bytes, info = self.route("POST", "/api/queue", candidate)
+        self.assertEqual(wrong_bytes, 400)
+        self.assertIn(str(lora), info["message"])
+        self.assertEqual(len(self.q.jobs), 1)
         self.http.assert_not_called()
         self.legacy.assert_not_called()
 
@@ -396,6 +559,7 @@ class VideoBoundary(VideoFixture):
         allowed = time.monotonic()
         (folder / "allow-exit").touch()
         self.wait_job(held, "cancelled")
+        self.assertFalse((folder / "temporary-frames").exists())
         for peer_id in others:
             self.wait_job(peer_id, "done")
         self.assertEqual(len(self.peer_entries), 2)
@@ -404,6 +568,8 @@ class VideoBoundary(VideoFixture):
         failed = self.entry("button")
         failure = self.wait_job(failed["queueJobId"], "error")
         self.assertIn("controlled failure", str(failure))
+        self.assertFalse((self.driver.scratch / failure["executionId"] / "temporary-frames").exists())
+        self.assertEqual(self.q.leases.status(DEVICE)["state"], "free")
         count = len(self.posts)
         self.change_prompt("unsupported", turbo=False)
         self.assertEqual(self.entry("button")["status"], "error")
@@ -492,7 +658,7 @@ class FrozenRecipe(unittest.TestCase):
             def __init__(self, config):
                 self.config = config
 
-            def process(self, inputs, report):
+            def process(self, inputs, report, *, is_cancelled):
                 report(SimpleNamespace(current_step_num=1, total_steps=self.config["steps"]))
                 return SimpleNamespace(output={"video":["fixture.mp4"]})
 

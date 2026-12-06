@@ -61,6 +61,10 @@ async function probeReadiness({ fetchImpl = fetch, signal } = {}) {
         reason: seedvr2?.reason || '独立 SeedVR2 3B 尚未通过后端预检。' },
       state: 'unified_native', label: '独立工作台已连接', executors: health.executors || {}, metrics: { ...EMPTY_METRICS } };
   }
+  if (standalonePreview) {
+    return { online: false, backendOnline: false, unifiedNative: true, comfyEnabled: false,
+      label: '请连接独立工作台服务', metrics: { ...EMPTY_METRICS } };
+  }
   if (health.native3dOnly === true) {
     const unavailable = async (label, sessionRefreshed = false) => ({ online: false, backendOnline: true,
       native3dOnly: true, native3dOnline: false, comfyEnabled: false, sessionRefreshed, label, metrics: await readHardware() });

@@ -3,6 +3,7 @@ import { PCG_PRESETS, isPcgNode } from './pcg-registry.js';
 import { pcgAgentState, pcgTaskHandle } from './pcg-runtime.js';
 import { planNativeQwenModel, QWEN_NATIVE_REFERENCE_PROFILE } from './native-qwen.js';
 import { KREA_TURBO, planNativeKreaTurbo } from './native-krea-turbo.js';
+import { PIKA_FIRST_RECIPE, PIKA_MOTION_RECIPE, PI_H3_RECIPE } from './native-h3-video.js';
 
 function planNativeImageModel(data, model, server) {
   return data.mode === 'image'
@@ -70,6 +71,9 @@ export const NODE_PRESETS = {
   reference_video: ['generator', { mode: 'reference', title: '视频生成' }],
   character_swap: ['generator', { mode: 'swap', title: '精准角色替换' }],
   text_video: ['generator', { mode: 'text', title: '文生视频' }],
+  pika_first_video: ['generator', { mode: 'frames', title: 'Pika 首帧', nativeVideoRecipe: PIKA_FIRST_RECIPE, resolution: '480P', ratio: '16:9', duration: 5, turbo: false }],
+  pika_motion_video: ['generator', { mode: 'reference', title: 'Pika 动作参考', nativeVideoRecipe: PIKA_MOTION_RECIPE, resolution: '480P', ratio: '16:9', duration: 5, turbo: false }],
+  pih3_first_video: ['generator', { mode: 'frames', title: 'pi-H3 1.5 首帧', nativeVideoRecipe: PI_H3_RECIPE, resolution: '480P', ratio: '16:9', duration: 5, turbo: false }],
   frames_video: ['generator', { mode: 'frames', title: '视频生成' }],
   h3_image: ['generator', { mode: 'image', title: 'H3-Image · 文生图', imageModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP', ratio: '1:1' }],
   h3_image_edit: ['generator', { mode: 'qwenEdit', title: 'H3-Image · 多图编辑', qwenModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP' }],
@@ -317,6 +321,8 @@ export function nodeSummary(node, includeContent = true, graph = {}) {
     ...(node.type === 'spriteAtlas' ? { spriteInputPath: node.data.spriteInputPath, spriteOptions: node.data.spriteOptions, spriteJobId: node.data.spriteJobId, spriteFiles: node.data.spriteFiles } : {}),
     ...(node.data.mediaRole === 'mask' ? { mediaRole: 'mask', maskSourceId: node.data.maskSourceId } : {}),
     mode: node.data.mode,
+    ...(node.data.nativeVideoRecipe ? { nativeVideoRecipe: node.data.nativeVideoRecipe,
+      ratio: node.data.ratio, resolution: node.data.resolution, duration: node.data.duration, seed: node.data.seed } : {}),
     ...(isImageProcess(node) ? { processingSettings: imageProcessSettings(node.data), processedAssetPath: node.data.processedAssetPath, processedTgaAssetPath: node.data.processedTgaAssetPath, processedResultId: node.data.processedResultId } : {}),
     ...(node.data.mode === 'customWorkflow' ? { extensionDigest: node.data.extensionDigest, nodeDefinitionId: node.data.nodeDefinitionId, workflowDefinition: node.data.workflowDefinition, workflowParameters: node.data.workflowParameters } : {}),
     ...(node.data.mode === 'videoSuperResolution' ? { videoUpscaleModel: node.data.videoUpscaleModel || 'rtx', videoUpscaleScale: node.data.videoUpscaleScale ?? 2, rtxQuality: node.data.rtxQuality || 'ULTRA', rtxStrength: node.data.rtxStrength ?? 1 } : {}),

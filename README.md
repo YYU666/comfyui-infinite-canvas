@@ -39,8 +39,12 @@ ZIP 内含 Refmuse 的 Qwen Standard 和 H3 Worker 启动脚本、配方、队�
 | --- | --- | --- |
 | Qwen Standard | REFMUSE_QWEN_IMAGE=1；REFMUSE_H3_IMAGE_PYTHON、REFMUSE_H3_IMAGE_ENGINE、REFMUSE_H3_IMAGE_MODELS。编码器另置时可设 REFMUSE_H3_IMAGE_TEXT_ENCODERS。独立解释器需要 psutil、Pillow 和其引擎依赖。 | Standard 40 步图生图，项目内有序参考。 |
 | H3 八步 | REFMUSE_H3_VIDEO_PYTHON、REFMUSE_H3_VIDEO_ENGINE、REFMUSE_H3_VIDEO_MODELS。独立解释器需要前述项目校验依赖、psutil 和引擎依赖。 | 纯文生视频，16:9、480P、界面 5 秒，Turbo 八步。 |
+| Pika Flex 六步 | 共用 H3 视频配置。首帧用 FL2VA 和 `loras/pika_h3_flex_fl2va_v1_bf16.safetensors`。动作参考用 REF2VA 和 `loras/pika_h3_flex_ref2va_v1_bf16.safetensors`。 | 480P、16:9 或 9:16、124 帧、24fps。首帧配方连接一张图片。动作配方连接人物图、动作 MP4 和独立原曲各一份。 |
+| pi-H3 1.5 四步 | 缺件检查默认读取视频模型根目录下的 `MiniMax-H3-Pruned` 和 `pi_h3_1_5_4step_adapter`。可以用 `REFMUSE_PI_H3_BASE` 和 `REFMUSE_PI_H3_ADAPTER` 指定本地绝对路径。 | 画布显示原生底模、原生 503,383,808 字节 adapter 及加载器的缺项。四步执行在设备验收后开放。 |
 
-Qwen 所需的三份基础权重按原目录放置。扩展 LoRA 可留空。本包内 models/manifest.json 列出 H3 的五份精确文件及字节数。仅以这里指定的文件核对预检，使用前在各上游确认条款。 [Qwen 转换权重](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/tree/main) · [H3 转换权重](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main)
+在独立画布「视频生成」节点的「视频配方」选择执行路径。Pika 动作参考需要 124 帧恒定 24fps 的 MP4 和与之等长的独立音轨，例如原片无损抽取的 AAC/M4A。原曲参与参考编码，结果封装同一份压缩音频。画布在入队前核对已保存连线与项目素材，第一次提交逐字节核对所选模型，耗时取决于本机磁盘。结果实际时长为 124/24 秒。
+
+Qwen 所需的三份基础权重按原目录放置。扩展 LoRA 可留空。本包内 models/manifest.json 列出 H3 底模、编码器、VAE、Turbo 的文件和字节数。使用前在各上游确认条款。 [Qwen 转换权重](https://huggingface.co/Comfy-Org/Qwen-Image-2.1/tree/main) · [H3 转换权重](https://huggingface.co/Comfy-Org/MiniMax-H3/tree/main)
 
 - diffusion_models/qwen_image_2.1_int8_convrot.safetensors
 - text_encoders/qwen3vl_8b_int8_convrot.safetensors
