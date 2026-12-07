@@ -7,6 +7,7 @@ import mimetypes
 import os
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
@@ -248,11 +249,24 @@ def _safe_project_file(path):
     return path, document
 
 
+CLOUD_OUTPUT = re.compile(r"outputs/Cloud_Image_[a-f0-9]{32}\.png")
+
+
+def plain_project_path(path, *, directory=False):
+    """Reject symlinks and Windows junctions at the project asset boundary."""
+    info = path.lstat()
+    if (getattr(info, "st_file_attributes", 0) & 0x400
+            or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))):
+        raise StoreError("BAD_REQUEST", "项目素材不支持链接或重解析路径。")
+    return path
+
+
 class ProjectStore:
-    def __init__(self, root=None, owner_id=None, defaults=None):
+    def __init__(self, root=None, owner_id=None, defaults=None, validate_document=None):
         self.root = Path(root or default_projects_root()).resolve()
         self.owner_id = owner_id or f"backend-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.defaults = dict(defaults or {})
+        self.validate_document = validate_document
         self._locks = {}
         self._locks_guard = threading.Lock()
         self._held = set()
@@ -319,6 +333,8 @@ class ProjectStore:
 
     def _write(self, path, document, expected_revision=None, backup=True):
         with self._guard(path):
+            if self.validate_document:
+                self.validate_document(document)
             _, current = _safe_project_file(path)
             current_revision = int(current.get("revision", 0))
             if expected_revision is not None and current_revision != expected_revision:
@@ -342,6 +358,8 @@ class ProjectStore:
 
     def create(self, name, canvas=None, template="blank", directory=None):
         document = new_document(name, canvas, template, self.defaults)
+        if self.validate_document:
+            self.validate_document(document)
         path = Path(directory).expanduser() if directory else self.root / document["name"]
         if not path.is_absolute():
             path = self.root / path
@@ -784,6 +802,8 @@ class ProjectStore:
             return result
 
     def asset_file(self, project_id, relative):
+        if isinstance(relative, str) and CLOUD_OUTPUT.fullmatch(relative):
+            return self.cloud_image_file(project_id, relative)
         path = self._project_path(project_id)
         pure = PurePosixPath(str(relative).replace("\\", "/"))
         if pure.is_absolute() or ".." in pure.parts or len(pure.parts) != 2 or pure.parts[0] != "assets":
@@ -792,6 +812,29 @@ class ProjectStore:
         if file_path.parent != (path.parent / "assets").resolve() or not file_path.is_file() or file_path.is_symlink():
             raise StoreError("NOT_FOUND", "素材不存在。", 404)
         return file_path
+
+    def cloud_project(self, project_id, *, writable=False):
+        path = self._project_path(project_id).absolute()
+        for parent in reversed(path.parents):
+            plain_project_path(parent, directory=True)
+        plain_project_path(path)
+        if writable:
+            self._require_writable(path)
+            with self._locks_guard:
+                if (path.parent / ".lock", self.owner_id) not in self._held:
+                    raise StoreError("READ_ONLY", "请先打开可写的项目画布。", 403)
+        return path.parent
+
+    def cloud_image_file(self, project_id, relative):
+        project = self.cloud_project(project_id)
+        if not (CLOUD_OUTPUT.fullmatch(relative) or re.fullmatch(r"assets/[a-f0-9]{64}\.(?:png|jpe?g|webp)", relative)):
+            raise StoreError("BAD_REQUEST", "项目图片路径无效。")
+        candidate = project / relative
+        try:
+            plain_project_path(candidate.parent, directory=True)
+            return plain_project_path(candidate)
+        except FileNotFoundError:
+            raise StoreError("NOT_FOUND", "项目图片不存在。", 404) from None
 
     @staticmethod
     def range_response(file_path, range_header=None):
@@ -830,6 +873,8 @@ class ProjectStore:
     def export(self, project_id):
         path = self._project_path(project_id)
         document = self._read(path)
+        if self.validate_document:
+            self.validate_document(document)
         exports = path.parent / "exports"
         exports.mkdir(exist_ok=True)
         target = exports / f"{document['name']}-r{document['revision']}.zip"
@@ -880,6 +925,8 @@ class ProjectStore:
                     raise StoreError("BAD_REQUEST", "项目包超过导入大小限制。")
             document = json.loads(archive.read("project.json").decode("utf-8"))
             document, _ = _migrate(document)
+            if self.validate_document:
+                self.validate_document(document)
             target = (self.root / document["name"]).resolve()
             if self.root not in target.parents or target.exists():
                 raise StoreError("BAD_REQUEST", "导入目标无效或同名项目已存在。")

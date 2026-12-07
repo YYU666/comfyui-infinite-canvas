@@ -128,6 +128,9 @@ export function pasteCanvasSelection(clipboard, existingNodes, idFactory) {
       Object.assign(data, { status: 'idle', progress: 0, stage: '', runs: [] });
       ['promptId', 'resultUrl', 'error', 'hasMedia', 'inlineImageOutputId'].forEach((field) => { delete data[field]; });
     }
+    if (data.mode === 'cloudImage') {
+      for (const field of ['cloudJobId', 'cloudResultId', 'cloudAssetPath', 'cloudReceipt']) delete data[field];
+    }
     return {
       id: idMap.get(source.id),
       type: source.type,

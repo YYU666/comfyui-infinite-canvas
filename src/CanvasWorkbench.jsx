@@ -108,6 +108,9 @@ import { defaultRepairSettings, repairSourceSignature } from './video-repair-doc
 import VideoPlateNode from './VideoPlateNode';
 import { createVideoPlateRunner } from './video-plate-runtime';
 import { defaultPlateSettings } from './video-plate-document';
+import CloudImageNode from './CloudImageNode.jsx';
+import CloudSettingsDialog from './CloudSettingsDialog.jsx';
+import { CLOUD_OUTPUT, cloudRequest, validateCloudImageSettings } from './cloud-image.js';
 import VideoEditorNode from './VideoEditorNode';
 import { defaultVideoEditDocument, videoEditInputView } from './video-edit-document';
 import { createVideoEditRunner } from './video-edit-runtime';
@@ -374,6 +377,7 @@ function CustomWorkflowNode({ id, data, selected }) {
 
 function GeneratorNode(props) {
   const actions = useContext(NodeContext);
+  if (props.data.mode === 'cloudImage') return <CloudImageNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} nodeActions={<NodeActions id={props.id} data={props.data} selected={props.selected} />} />;
   if (props.data.mode === 'mossPose') return <MossPoseNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} nodeActions={<NodeActions id={props.id} data={props.data} selected={props.selected} generator />} />;
   if (props.data.mode === 'videoSuperResolution') return <VideoSuperResolutionNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} nodeActions={<NodeActions id={props.id} data={props.data} selected={props.selected} generator />} />;
   return props.data.mode === 'customWorkflow' ? <CustomWorkflowNode {...props} /> : <BuiltinGeneratorNode {...props} />;
@@ -601,6 +605,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   const [projectError, setProjectError] = useState('');
   const [projectConnectionError, setProjectConnectionError] = useState('');
   const [creativeOpen, setCreativeOpen] = useState(false);
+  const [cloudSettingsOpen, setCloudSettingsOpen] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [workflowInspection, setWorkflowInspection] = useState(null);
   const [referenceLibrary, setReferenceLibrary] = useState(null);
@@ -920,7 +925,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   }, [project.id, project.readOnly, setNodes]);
 
   const promoteToShot = useCallback(async () => {
-    const selected = nodesRef.current.filter((node) => node.selected && node.type === 'generator');
+    const selected = nodesRef.current.filter((node) => node.selected && node.type === 'generator' && node.data.mode !== 'cloudImage');
     if (selected.length !== 1) { setProjectError('请先选中一个生成节点，再提升为镜头。'); return; }
     const source = selected[0];
     try {
@@ -940,6 +945,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
 
   const lockedQwenInput = useCallback((edge) => {
     const target = nodesRef.current.find((node) => node.id === edge.target);
+    if (target?.data.mode === 'cloudImage' && edge.targetHandle === 'references') return isActiveTaskStatus(target.data.status);
     if (isMaskNode(target)) return edgesRef.current.some((out) => out.source === target.id && out.targetHandle === 'mask' && ['uploading', 'queued', 'running', 'finishing'].includes(nodesRef.current.find((node) => node.id === out.target)?.data.status));
     return target?.data.mode === 'qwenEdit' && ['references', 'guide', 'identity', 'mask'].includes(edge.targetHandle)
       && (['uploading', 'queued', 'running', 'finishing'].includes(target.data.status)
@@ -963,6 +969,10 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     if (id === paintEditorId) throw new Error('请关闭画板后再删除节点。');
     if (edgesRef.current.some((edge) => edge.source === id && lockedQwenInput(edge))) { setProjectError('此图片正在被生成使用或设有单格裁切，请先完成生成或清除裁切再删除。'); return; }
     const node = nodesRef.current.find((item) => item.id === id);
+    if (node?.data.mode === 'cloudImage' && isActiveTaskStatus(node.data.status)) {
+      setProjectError('请先等待或取消云端任务，再删除此节点。');
+      return;
+    }
     if (node?.type === 'generator' && ['image', 'qwenEdit'].includes(node.data?.mode)) {
       const resultKey = imageResultKey(node.data);
       if (node.data.resultUrl && resultKey && node.data.imageReview?.resultKey !== resultKey) {
@@ -1586,7 +1596,86 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       resultNodeId: node?.data.plateResultNodeId || null,
     };
   }, [project.id]);
+  const submitCloud = useCallback(async (node) => {
+    const { id, data } = node;
+    if (project.readOnly || switchingRef.current || isActiveTaskStatus(data.status)) return;
+    flushSync(() => updateNode(id, { status: 'uploading', stage: '正在保存云端图片设置', progress: 0, error: null, cloudJobId: null }));
+    try {
+      validateCloudImageSettings(data);
+      await persistProject();
+      const job = await cloudRequest('/api/cloud/generate-image', { projectId: project.id, nodeId: id, requestId: globalThis.crypto.randomUUID() });
+      flushSync(() => updateNode(id, { status: job.status, stage: job.stage, cloudJobId: job.id }));
+      return { ok: true, jobId: job.id };
+    } catch (error) {
+      flushSync(() => updateNode(id, { status: 'error', stage: '提交失败', error: error.message }));
+      return { ok: false, error: error.message };
+    }
+  }, [project.id, project.readOnly, persistProject, updateNode]);
+
+  useEffect(() => {
+    if (project.readOnly) return;
+    let alive = true;
+    let polling = false;
+    const timer = setInterval(async () => {
+      if (polling || switchingRef.current) return;
+      const active = nodesRef.current.filter(node => node.data.mode === 'cloudImage' && node.data.cloudJobId && node.data.status === 'running');
+      if (!active.length) return;
+      polling = true;
+      try {
+        await Promise.all(active.map(async ({ id, data: { cloudJobId } }) => {
+          let job;
+          try {
+            job = await cloudRequest('/api/cloud/job', { jobId: cloudJobId });
+          } catch (error) {
+            if (error.code !== 'CLOUD_JOB_MISSING') return;
+            job = { status: 'error', stage: '后台任务已结束', error: error.message };
+          }
+          const source = nodesRef.current.find(node => node.id === id);
+          if (!alive || !source || source.data.cloudJobId !== cloudJobId || source.data.status !== 'running') return;
+          if (job.status !== 'done') {
+            if (source.data.stage !== job.stage || source.data.progress !== job.progress || source.data.status !== job.status) {
+              updateNode(id, { status: job.status, stage: job.stage, progress: job.progress ?? 0, error: job.error || null });
+            }
+            return;
+          }
+          const { assetPath, filename, receipt } = job.result || {};
+          if (!CLOUD_OUTPUT.test(assetPath || '')) {
+            updateNode(id, { status: 'error', error: '云端图片缺少可验证的项目结果。' });
+            return;
+          }
+          const url = assetUrl(project.id, assetPath);
+          const resultId = 'cloud-result-' + cloudJobId;
+          const position = findFreePosition(nodesRef.current, { x: source.position.x + 540, y: source.position.y }, 'media');
+          flushSync(() => {
+            updateNode(id, { status: 'finishing', stage: '正在登记云端图片', progress: 100, cloudAssetPath: assetPath,
+              cloudResultId: resultId, cloudReceipt: receipt, resultUrl: url });
+            setNodes(items => items.some(node => node.id === resultId) ? items : [...items, {
+              id: resultId, type: 'media', position,
+              data: { kind: 'image', output: true, title: source.data.title + ' · 成品', name: filename,
+                assetPath, url, cloudReceipt: receipt, sourceGeneratorId: id },
+            }]);
+            const edgeId = 'cloud-output-' + cloudJobId;
+            setEdges(items => items.some(edge => edge.id === edgeId) ? items : [...items, {
+              id: edgeId, source: id, target: resultId, sourceHandle: 'image', targetHandle: 'preview', type: 'default',
+            }]);
+          });
+          try {
+            await persistProject();
+            if (alive) updateNode(id, { status: 'done', stage: job.stage });
+          } catch {
+            if (alive) updateNode(id, { status: 'error', stage: '项目登记失败', error: '请重试保存项目，以登记已生成的图片。' });
+          }
+        }));
+      } finally {
+        polling = false;
+      }
+    }, 550);
+    return () => { alive = false; clearInterval(timer); };
+  }, [project.id, project.readOnly, persistProject, setEdges, setNodes, updateNode]);
+
   const generateNode = useCallback(async (id) => {
+    const target = nodesRef.current.find(node => node.id === id);
+    if (target?.data.mode === 'cloudImage') return submitCloud(target);
     if (['videoSpeed', 'videoTimeRemap'].includes(nodesRef.current.find(node => node.id === id)?.type)) return videoRhythmRunnerRef.current.run(id);
     if (['videoChromaKey'].includes(nodesRef.current.find(node => node.id === id)?.type)) return videoChromaRunnerRef.current.run(id);
     if (['videoLocalRepair'].includes(nodesRef.current.find(node => node.id === id)?.type)) return videoRepairRunnerRef.current.run(id);
@@ -1742,11 +1831,17 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     } catch (error) {
       if (generationAttemptsRef.current.isCurrent(id, attempt) && error.code !== 'GENERATION_CANCELLED') updateNode(id, { status: 'error', error: error.message, stage: '提交失败' });
     }
-  }, [clientId, getReferences, getQwenMask, project.id, project.readOnly, updateNode, runImageProcess]);
+  }, [clientId, getReferences, getQwenMask, project.id, project.readOnly, updateNode, runImageProcess, submitCloud]);
 
   const cancelNode = useCallback(async (id) => {
     if (nodesRef.current.find(node => node.id === id)?.type === 'videoLocalRepair') return videoRepairRunnerRef.current.cancel(id);
     const node = nodesRef.current.find((item) => item.id === id);
+    if (node?.data.mode === 'cloudImage') {
+      if (!node.data.cloudJobId || node.data.status !== 'running') return;
+      try { await cloudRequest('/api/cloud/cancel', { jobId: node.data.cloudJobId }); }
+      catch (error) { updateNode(id, { error: error.message }); }
+      return;
+    }
     if (node?.type === 'native3d') return nativeRunRef.current?.cancel(id);
     if (node?.type === 'spriteAtlas') return spriteRunRef.current?.cancelSpriteAtlas(id);
     if (localImageJobsRef.current.has(id)) { localImageJobsRef.current.get(id).abort(); return; }
@@ -2728,6 +2823,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           <button onClick={() => fitView({ duration: 350, padding: 0.15 })} title="适应画布"><Crosshair size={17} /></button>
           <button className={snapEnabled ? 'active' : ''} aria-pressed={snapEnabled} onClick={() => { const next = !snapEnabled; setSnapEnabled(next); localStorage.setItem(SNAP_KEY, String(next)); }} title="自动吸附"><Magnet size={16} /></button>
           <button onClick={async () => { if (!switchingRef.current && !hasActiveTask()) { try { await persistProject(); onSimpleMode(); } catch { /* Keep the unsaved canvas open. */ } } }} title="工作台设置与简易模式"><Settings2 size={17} /></button>
+          <button onClick={() => setCloudSettingsOpen(true)} title="云服务设置" aria-label="云服务设置"><Settings2 size={17} /></button>
           <button className={pinOpen ? 'active' : ''} onClick={() => { setPinOpen(!pinOpen); setLibraryOpen(false); }} title={`Pin 节点 ${pinnedNodes.length}`}><Pin size={16} /></button>
         </div>
           <div className="hardware-monitor" aria-label="硬件状态" title={`${server.label} · 系统内存 ${formatGb(metrics.ramUsed)} / ${formatGb(metrics.ramTotal)} GB · 每 3 秒刷新`}>
@@ -2764,6 +2860,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           <div className="add-menu-title">本地模型节点</div>
           <button onClick={() => addNode('generator', {}, addMenu.flow)}><i><WandSparkles size={17} /></i><span>视频生成<small>MiniMax H3 · Community License · 地域限制：欧盟/英国/韩国/美国</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('generator', { mode: 'image', title: '文生图' }, addMenu.flow)}><i><ImageIcon size={17} /></i><span>文生图<small>Krea2：Community + 作者许可待核实 · MOSS：Apache-2.0</small></span><Plus size={13} /></button>
+          <button onClick={() => addNode(...NODE_PRESETS.cloud_image, addMenu.flow)}><i><ImageIcon size={17} /></i><span>云端图片生成<small>OpenAI / Gemini</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('generator', { mode: 'image', title: 'H3-Image · 文生图', imageModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP', ratio: '1:1' }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>H3-Image 文生图<small>H3-Image Community License · 地域限制：欧盟/英国/韩国/美国</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: 'H3-Image · 多图编辑', qwenModel: 'h3_image', imageLora: 'none', h3ImageResolution: '4MP' }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>H3-Image 多图编辑<small>H3-Image Community License · 含地域限制 · 图1决定比例</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('generator', { mode: 'qwenEdit', title: '图生图', randomSeed: true, qwenSteps: 40, qwenRefResolution: 1024 }, addMenu.flow)}><i><WandSparkles size={17} /></i><span>图生图<small>Qwen Research License · 多图参考 · 标准 / Turbo</small></span><Plus size={13} /></button>
@@ -2858,6 +2955,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
         onClose={() => { pureRefBusyRef.current = false; setPureRefSelection(null); }} />}
       {imagePreview && <ImageLightbox preview={imagePreview} onClose={() => setImagePreview(null)} closeRef={previewCloseRef} />}
       {workflowInspection && <WorkflowInspector key={workflowInspection.nonce} request={workflowInspection} onClose={() => setWorkflowInspection(null)} />}
+      {cloudSettingsOpen && <CloudSettingsDialog onClose={() => setCloudSettingsOpen(false)} />}
       {workflowLibraryOpen && <WorkflowLibrary onClose={() => setWorkflowLibraryOpen(false)} onAdd={async (bundle, definitionId) => { if (project.readOnly || switchingRef.current) throw new Error('当前画布不可写。'); flushSync(() => addNode('generator', extensionNodeData(bundle, definitionId))); await persistProject(); }} />}
       {nodeLibraryMounted && <NodeLibrary open={nodeLibraryOpen} onClose={() => { if (!catalogBusyRef.current) setNodeLibraryOpen(false); }} onOpenLocal={() => { if (!catalogBusyRef.current) { setNodeLibraryOpen(false); setWorkflowLibraryOpen(true); } }} onImport={importCatalogNode} sharePacket={sharePacket} onShareResult={data=>getPublishLedger().result(data)} onShareSent={async (requestId) => { await getPublishLedger().sent(requestId); setSharePacket((value) => value?.requestId === requestId ? null : value); }} />}
       {dependencyRequest && <WorkflowDependencies request={dependencyRequest} onClose={closeDependencies} onAdd={async (bundle, definitionId, parameters, report) => {

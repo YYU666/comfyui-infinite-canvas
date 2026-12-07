@@ -2,6 +2,7 @@ import { assetUrl } from './project-store-http.js';
 import { settleSavedNode } from './canvas-task-state.js';
 import { qwenCanvasReferences, bindQwenPrompt } from './qwen-references.js';
 import { ensureReferenceTags } from './reference-tags.js';
+import { CLOUD_IMAGE_PRESET, CLOUD_OUTPUT } from './cloud-image.js';
 
 export const DEFAULT_GENERATOR = {
   title: '视频生成', mode: 'reference', prompt: '', ratio: '16:9', resolution: '480P', duration: 5,
@@ -28,6 +29,16 @@ export function migrateCanvas(value, projectId) {
       const mode = node.data.mode || 'reference';
       const title = ['reference', 'frames', 'text'].includes(mode) && ['全能参考', 'H3 视频生成', '首尾帧生成视频', '文生视频'].includes(node.data.title) ? '视频生成' : mode === 'image' && node.data.title === '本地生图' ? '文生图' : node.data.title;
       const data = { ...DEFAULT_GENERATOR, ...node.data, title: title || DEFAULT_GENERATOR.title, mode };
+      if (mode === 'cloudImage') {
+        Object.assign(data, CLOUD_IMAGE_PRESET, node.data);
+        if (projectId && CLOUD_OUTPUT.test(data.cloudAssetPath || '')) {
+          data.resultUrl = assetUrl(projectId, data.cloudAssetPath);
+          if (data.status === 'finishing' && value.nodes.some(result => result.id === data.cloudResultId
+            && result.data?.sourceGeneratorId === node.id && result.data?.assetPath === data.cloudAssetPath)) {
+            Object.assign(data, { status: 'done', stage: '云端图片已保存', progress: 100 });
+          }
+        }
+      }
       if (data.mode === 'reference' && node.data.referenceSettingsVersion !== 3) Object.assign(data, { turbo: false, refImageSize: 'max', referenceSettingsVersion: 3 });
       return { ...node, type: 'generator', data };
     }

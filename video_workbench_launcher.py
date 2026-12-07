@@ -50,6 +50,9 @@ from paint_lan_bridge import LanBridge
 from native3d_api import Native3DAPI
 from native3d_jobs import Native3DJobs
 from project_store import ProjectStore
+from cloud_api import CloudAPI
+from cloud_provider_secrets import CloudSecrets
+from native_cloud_image import CloudImage
 from queue_api import QueueAPI
 from workbench_doctor import WorkbenchDoctor
 from workbench_comfy_lifecycle import ComfyLifecycle
@@ -593,7 +596,7 @@ class WorkbenchServer(ThreadingHTTPServer):
 
 class WorkbenchHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store" if self.path.startswith("/api/cloud/") else "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
         port = self.server.server_port
         self.send_header("Content-Security-Policy", "; ".join([
@@ -629,7 +632,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if not valid_origin(self.headers.get("Origin"), self.server.server_port):
             self.send_json(403, {"code": "ORIGIN_FORBIDDEN", "message": "Origin 不在本地白名单内。"})
             return False
-        if path.startswith("/api/") and path != "/api/health" and not valid_token(self.headers, self.server.token, self.server.server_port):
+        cloud = getattr(self.server, "cloud_api", None)
+        cloud_token = cloud and path.startswith("/api/cloud/") and path != "/api/cloud/session" and cloud.authorized(self)
+        if path.startswith("/api/") and path != "/api/health" and not cloud_token and not valid_token(self.headers, self.server.token, self.server.server_port):
             self.send_json(401, {"code": "UNAUTHORIZED", "message": "本地访问令牌无效或缺失。"})
             return False
         if write and path.startswith("/api/") and not valid_content_type(self.command, path, self.headers):
@@ -645,6 +650,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if not self.guard_request():
             return
         path = urllib.parse.urlparse(self.path).path
+        if getattr(self.server, "cloud_api", None) and self.server.cloud_api.handle(self, "GET", path):
+            return
         if getattr(self.server, "video_rhythm_api", None) and self.server.video_rhythm_api.handle_get(self, path): return
         if getattr(self.server, "video_chroma_api", None) and self.server.video_chroma_api.handle_get(self, path): return
         if getattr(self.server, "video_repair_api", None) and self.server.video_repair_api.handle_get(self, path): return
@@ -777,6 +784,8 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
         if not self.guard_request(write=True):
             return
         path = urllib.parse.urlparse(self.path).path
+        if getattr(self.server, "cloud_api", None) and self.server.cloud_api.handle(self, "POST", path):
+            return
         if getattr(self.server, "video_rhythm_api", None) and self.server.video_rhythm_api.handle_post(self, path): return
         if getattr(self.server, "video_chroma_api", None) and self.server.video_chroma_api.handle_post(self, path): return
         if getattr(self.server, "video_repair_api", None) and self.server.video_repair_api.handle_post(self, path): return
@@ -838,6 +847,9 @@ class WorkbenchHandler(SimpleHTTPRequestHandler):
                 self.send_json(500, {"code": "INTERNAL", "message": "诊断暂时无法完成，请查看运行日志。", "details": {}})
             return
         if path == "/api/shutdown":
+            if getattr(self.server, "cloud_api", None) and self.server.cloud_api.jobs.busy():
+                self.send_json(409, {"code": "CLOUD_BUSY", "message": "请先完成或取消云端图片任务。"})
+                return
             if native3d_busy(self.server):
                 self.send_json(409, {"code":"NATIVE3D_BUSY", "message":"Cancel or finish native3D jobs before shutdown."})
                 return
@@ -1020,6 +1032,8 @@ def validate_settings_change(server, candidate):
         raise SettingsError("Native3D queue has active jobs.", status=409, code="NATIVE3D_BUSY")
     if Path(candidate["projectsRoot"]).resolve() == server.project_store.root:
         return
+    if getattr(server, "cloud_api", None) and server.cloud_api.jobs.busy():
+        raise SettingsError("云端图片任务进行中，请完成或取消后再切换项目根目录。", status=409, code="QUEUE_BUSY")
     if getattr(server, "video_chroma_api", None) and server.video_chroma_api.jobs.active_count():
         raise SettingsError("视频处理仍在导出，请完成或取消后重试。", status=409, code="QUEUE_BUSY")
     if getattr(server, "video_rhythm_api", None) and server.video_rhythm_api.jobs.active_count():
@@ -1042,9 +1056,11 @@ def apply_server_settings(server):
     if server.project_store.root != projects_root:
         projects_root.mkdir(parents=True, exist_ok=True)
         previous = server.project_store
-        replacement = ProjectStore(projects_root, previous.owner_id, defaults)
+        replacement = ProjectStore(projects_root, previous.owner_id, defaults, previous.validate_document)
         server.project_store = replacement
         server.project_api.store = replacement
+        if getattr(server, "cloud_api", None):
+            server.cloud_api.driver.store = replacement
         if getattr(server, 'pureref_sessions', None):
             server.pureref_sessions.store = replacement
         if getattr(server, 'sprite_atlas_api', None):
@@ -1134,6 +1150,9 @@ def main(argv=None):
             enabled, allow_start = comfy_launch_switches(ROOT)
             logging.getLogger().setLevel(server.settings.data["logLevel"])
             server.project_store = ProjectStore(server.settings.data["projectsRoot"], defaults=server.settings.data["defaults"])
+            cloud_secrets = CloudSecrets(runtime_dir())
+            server.cloud_api = CloudAPI(cloud_secrets, CloudImage(server.project_store, cloud_secrets))
+            server.project_store.validate_document = server.cloud_api.validate_project_data
             server.project_api = ProjectAPI(server.project_store)
             server.video_rhythm_api = VideoRhythmAPI(VideoRhythmJobs(runtime_dir() / "video-rhythm-jobs", server.project_store))
             server.video_chroma_api = VideoChromaAPI(VideoChromaJobs(runtime_dir() / "video-chroma-jobs", server.project_store))
@@ -1158,6 +1177,7 @@ def main(argv=None):
             server.queue_manager.set_concurrency(server.settings.data["queue"]["concurrency"])
             server.queue_api = QueueAPI(server.queue_manager)
             server.agent_api = AgentAPI(server.project_store, server.queue_manager)
+            server.agent_api.canvas.validate_cloud_values = server.cloud_api.validate_project_data
             server.extension_api = ExtensionAPI(ExtensionStore(runtime_dir() / "extensions"), COMFY_URL, comfy_root=ROOT)
             server.update_manager = WorkbenchUpdateManager(HERE, lambda: validate_update_ready(server))
             if not server.native3d_only:

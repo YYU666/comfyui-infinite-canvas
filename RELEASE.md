@@ -1,4 +1,9 @@
-# Refmuse 本地工作台 v1.1.0
+# Refmuse 本地工作台 v1.2.1
+
+- 增加 OpenAI 与 Google Gemini 云服务设置、云端图片生成节点和结构化审图。生成支持项目图片参考，结果保存在项目中。详见 [云端图片与审图](docs/CLOUD_IMAGE.md)。
+- 已有安装使用对应版本的更新包。全新安装使用便携包和单独的 Windows amd64 Python runtime。
+
+## v1.1.0
 
 本次更新将本地 3D 资产加工带到默认画布，并收录可手动导入的 Pixal3D 图生 3D 工作流。
 

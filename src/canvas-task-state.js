@@ -80,6 +80,7 @@ export function promptExecutingPatch(data = {}) {
 export function backingJobId(node) {
   const data = node?.data || {};
   if (node?.type === 'generator') {
+    if (data.mode === 'cloudImage') return data.cloudJobId || null;
     if (typeof data.queueJobId === 'string' && data.queueJobId) return data.queueJobId;
     if (typeof data.promptId === 'string' && data.promptId) return data.promptId;
     return null;
@@ -120,6 +121,9 @@ function hasExportResult(node) {
 export function settleSavedNode(node) {
   if (!node?.data || !isActiveTaskStatus(node.data.status)) return node;
   const data = node.data;
+  if (data.mode === 'cloudImage' && data.cloudJobId && data.status === 'finishing') {
+    return { ...node, data: { ...data, status: 'running' } };
+  }
   if (node.type === 'native3d' && data.status === 'uploading' && data.nativeSourceImport) {
     const previous = data.nativeSourceImport.previous || {};
     const status = isActiveTaskStatus(previous.status) ? 'idle' : previous.status || 'idle';

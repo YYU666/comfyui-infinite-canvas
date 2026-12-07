@@ -96,6 +96,7 @@ const suites = {
     'test-update-offer.mjs',
   ],
   browser: [
+    'test-cloud-image-ui.mjs',
     'test-paint-e2e.mjs',
     'test-native3d-release-ui.mjs',
     'test-image-inline-compact-ui.mjs',

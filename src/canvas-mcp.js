@@ -28,9 +28,11 @@ import { imageCompactArgs } from './image-inline-output.js';
 import { publicDownloadError, validatePublicVideoUrl, videoDownloadState } from './video-download.js';
 import {validPlanPreviews} from './native3d-runtime.js';
 import {nativeOutputNode} from './native3d-output.js';
+import { CLOUD_IMAGE_PRESET, CLOUD_SETTING_KEYS, CLOUD_PROVIDERS, cloudRequest, validateCloudImageSettings } from './cloud-image.js';
 
 export const NODE_PRESETS = {
   ...NATIVE3D_PRESETS,
+  cloud_image: ['generator', CLOUD_IMAGE_PRESET],
 
   moss_pose: ['generator', { ...MOSS_POSE_DEFAULTS, mode: 'mossPose', title: 'MOSS 姿势控制' }],
   sprite_atlas: ['spriteAtlas', { title: '3D 角色转多方向图集', spriteInputPath: '', spriteOptions: { ...DEFAULT_SPRITE_OPTIONS } }],
@@ -80,6 +82,7 @@ export const NODE_PRESETS = {
 };
 
 const EDITABLE_SETTINGS = new Set([
+  ...CLOUD_SETTING_KEYS,
   'adapterId', 'nativeParameters',
   ...CHARACTER_SHEET_SETTING_KEYS,
   'poseInput', 'poseResolution', 'poseSteps', 'poseCfg', 'poseLoraStrength',
@@ -310,6 +313,9 @@ export function nodeSummary(node, includeContent = true, graph = {}) {
     progress: node.data.progress,
     promptId: node.data.promptId,
     queueJobId: node.data.queueJobId,
+    ...(node.data.mode === 'cloudImage' ? { cloudJobId: node.data.cloudJobId, cloudResultId: node.data.cloudResultId,
+      ...Object.fromEntries(CLOUD_SETTING_KEYS.map(key => [key, node.data[key]])) } : {}),
+    ...(node.data.cloudReceipt ? { cloudReceipt: node.data.cloudReceipt } : {}),
     ...(includeContent ? { prompt: node.data.prompt, text: node.data.text } : {}),
     ...(node.data.mode === 'image' ? { imageModel: node.data.imageModel || 'krea2', ...(node.data.imageModel === 'h3_image' ? { h3ImageResolution: node.data.h3ImageResolution || '4MP' } : {}) } : {}),
     ...(node.data.mode === 'outfitEdit' ? { outfitLayout: node.data.outfitLayout || 'legacy', outfitPanel: node.data.outfitPanel || node.data.panelId || null, outfitPanels: node.data.outfitPanels || null } : {}),
@@ -430,6 +436,12 @@ async function waitForNative3D(latest, nodeId, timeoutMs, waitImpl) {
 export async function generateNodeForMcp(latest, { nodeId, wait = false, timeoutMs = 300000 }, waitImpl = waitFor) {
   const initial = mcpNode(latest, nodeId);
   if (['uploading', 'queued', 'running', 'finishing'].includes(initial.data.status)) throw new Error('节点已经在生成，请使用 canvas_wait_for_node 等待，避免重复提交。');
+  if (initial.data.mode === 'cloudImage') {
+    const result = await latest.current.actions.generateNode(nodeId);
+    if (!result?.ok) throw new Error(result?.error || '云端图片提交失败。');
+    if (wait) return waitForNodeForMcp(latest, { nodeId, jobId: result.jobId, timeoutMs }, waitImpl);
+    return { node: nodeSummary(mcpNode(latest, nodeId)), jobId: result.jobId };
+  }
   if (initial.type === 'spriteAtlas') {
     const result = await latest.current.actions.generateNode(nodeId);
     if (!result?.ok) throw new Error(result?.error || '精灵图提交失败。');
@@ -502,6 +514,24 @@ export async function generateNodeForMcp(latest, { nodeId, wait = false, timeout
 
 export async function waitForNodeForMcp(latest, { nodeId, jobId, timeoutMs = 300000 }, waitImpl = waitFor) {
   const initial = mcpNode(latest, nodeId);
+  if (initial.data.mode === 'cloudImage') {
+    const currentJob = initial.data.cloudJobId;
+    if (!currentJob || (jobId && jobId !== currentJob)) throw new Error('找不到此节点的云端任务，或任务已更换。');
+    try {
+      const finished = await waitImpl(() => {
+        const current = mcpNode(latest, nodeId);
+        if (current.data.cloudJobId !== currentJob) throw new Error('云端任务已更换。');
+        return ['done', 'error', 'cancelled'].includes(current.data.status) ? current : null;
+      }, timeoutMs, 300);
+      if (finished.data.status === 'error') throw new Error(finished.data.error || '云端图片未交付。');
+      const result = finished.data.status === 'done' ? mcpNode(latest, finished.data.cloudResultId) : null;
+      if (finished.data.status === 'done' && !result?.data.assetPath) throw new Error('当前画布没有已保存的云端图片结果。');
+      return { pending: false, jobId: currentJob, node: nodeSummary(finished), resultNode: nodeSummary(result) };
+    } catch (error) {
+      if (!/^(等待画布状态更新超时|Timed out|timeout)/i.test(error.message)) throw error;
+      return { pending: true, jobId: currentJob, node: nodeSummary(mcpNode(latest, nodeId)), resultNode: null };
+    }
+  }
   if (isVideoEdit(initial) || isVideoRhythm(initial) || isVideoChroma(initial) || isVideoRepair(initial) || isVideoPlate(initial)) {
     const jobKey = isVideoEdit(initial) ? 'videoEditJobId' : isVideoRhythm(initial) ? 'rhythmJobId' : isVideoChroma(initial) ? 'chromaJobId' : isVideoRepair(initial) ? 'repairJobId' : 'plateJobId';
     try {
@@ -1005,6 +1035,10 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
           if ('editDocument' in settings && !isVideoEdit(current)) throw new Error('editDocument 仅适用于视频编辑节点。');
           validateModelSettings(settings, current.data.mode ?? '');
           const patch = { ...settings };
+          if (CLOUD_SETTING_KEYS.some(key => key in settings)) {
+            if (current.data.mode !== 'cloudImage') throw new Error('云端参数仅用于云端图片生成节点。');
+            validateCloudImageSettings({ ...current.data, ...patch });
+          }
           if (PLATE_FIELDS.some(key => key in settings)) { if (!isVideoPlate(current)) throw new Error('绿幕白模参数仅用于白模节点。'); const normalized = plateDocumentFromNode({ ...current.data, ...settings }); for (const key of PLATE_FIELDS) if (key in settings) patch[key] = normalized[key]; }
           if ('repairSettings' in settings && !isVideoRepair(current)) throw new Error('repairSettings 仅用于局部修补。');
           if (isVideoRepair(current)) { if ('repairSettings' in settings) patch.repairSettings = normalizeRepairDocument(settings.repairSettings); if ('previewTime' in settings) patch.previewTime = normalizeRepairPreviewTime(settings.previewTime); }
@@ -1086,6 +1120,21 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         }),
       },
       {
+        name: 'canvas_cloud_review_image',
+        description: '使用已配置的 OpenAI 或 Gemini 审查当前项目的一张图片，并返回结构化结论。',
+        inputSchema: schema({
+          nodeId: nodeIdProperty, assetPath: { type: 'string' }, requirements: { type: 'string' },
+          provider: { type: 'string', enum: Object.keys(CLOUD_PROVIDERS) }, model: { type: 'string' },
+        }, ['requirements']),
+        annotations: { readOnlyHint: true, untrustedContentHint: true },
+        execute: respond(async ({ nodeId, assetPath, requirements, provider, model }) => {
+          if (Boolean(nodeId) === Boolean(assetPath)) throw new Error('请提供一个图片节点或一条项目素材路径。');
+          if (nodeId) getNode(nodeId);
+          await latest.current.actions.persistProject();
+          return cloudRequest('/api/cloud/review-image', { projectId: latest.current.projectId, nodeId, assetPath, requirements, provider, model });
+        }),
+      },
+      {
         name: 'canvas_connect_nodes',
         description: '在当前画布连接两个真实节点。素材到千问图生图默认使用 references（最多10张），其他单图编辑使用 guide，到全能参考默认使用 references，提示词节点默认使用 prompt；无效类型会被现有画布规则拒绝。',
         inputSchema: schema({
@@ -1097,7 +1146,7 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
           const source = getNode(sourceId);
           const target = getNode(targetId);
           const edges = latest.current.edgesRef.current;
-          const handle = target.data.mode === 'qwenEdit' && source.type !== 'prompt' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle) ? 'references' : targetHandle || (isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges));
+          const handle = target.data.mode === 'qwenEdit' && source.type !== 'prompt' && source.data.mediaRole !== 'mask' && ['guide', 'identity', undefined].includes(targetHandle) ? 'references' : targetHandle || (target.data.mode === 'cloudImage' ? 'references' : isVideoEdit(target) ? nextVideoEditPort(target, source, edges) : defaultTargetHandle(target, source, edges));
           const sourceHandle = (source.type === 'native3d' || (source.type === 'media' && source.data.kind === 'model')) ? (isNativePlanSource(source) ? 'plan' : 'model') : source.type === 'prompt' ? 'prompt' : source.data.mediaRole === 'mask' ? 'mask' : 'ref';
           const connected = latest.current.actions.onConnect({ source: sourceId, target: targetId, sourceHandle, targetHandle: handle });
           if (connected?.error) throw new Error(connected.error);
@@ -1109,7 +1158,7 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
       },
       {
         name: 'canvas_generate_node',
-        description: '从当前画布节点发起真实本地生成。素材上传、工作流构建、进度、结果文件和自动创建结果节点均走现有画布流程。默认只提交；需要等待成片时把 wait 设为 true。',
+        description: '从当前画布节点提交生成。进度、结果文件和结果节点使用画布流程。默认只提交，再用 canvas_wait_for_node 查询。',
         inputSchema: schema({
           nodeId: nodeIdProperty,
           wait: { type: 'boolean', description: '是否等待生成结束，默认 false。' },
@@ -1122,7 +1171,7 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
         description: '只读等待当前画布上已经提交的任务进入完成、失败或取消状态，并返回自动生成结果节点。不会重复提交任务。',
         inputSchema: schema({
           nodeId: nodeIdProperty,
-          jobId: { type: 'string', description: 'Native3D 续查时传入原任务标识，防止读到新任务。' },
+          jobId: { type: 'string', description: 'Native3D 或云端节点可传入原任务标识，防止读到新任务。' },
           timeoutMs: { type: 'integer', minimum: 1000, maximum: 1500000, description: '等待上限，默认 300000 毫秒。当前页通道最长 20000 毫秒；到时返回 pending:true，不重新提交。' },
         }, ['nodeId']),
         annotations: { readOnlyHint: true, untrustedContentHint: true },

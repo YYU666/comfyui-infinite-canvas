@@ -11,7 +11,7 @@ import uuid
 from project_store import StoreError
 
 TOOLS = frozenset({"canvas_paint", "canvas_native3d_sync_task", "canvas_native3d_retry_lod", "canvas_native3d_repair_lod", "canvas_native3d_create_resolution", "canvas_native3d_next_step", "canvas_native3d_retry_stage", "canvas_native3d_diagnostic_preview", "canvas_link_native3d_process", "canvas_link_native3d_diagnostic", "canvas_native3d_uv_preview", "canvas_recover_native3d", "canvas_native3d_capabilities", "canvas_native3d_stage", "canvas_move_nodes", "canvas_retry_save", "canvas_get_state", "canvas_create_node", "canvas_update_node", "canvas_connect_nodes",
-                   "canvas_generate_node", "canvas_delete_node", "canvas_focus_node", "canvas_tidy", "canvas_import_asset", "canvas_download_video",
+                   "canvas_generate_node", "canvas_cloud_review_image", "canvas_delete_node", "canvas_focus_node", "canvas_tidy", "canvas_import_asset", "canvas_download_video",
                    "canvas_create_project", "canvas_open_project", "canvas_inspect_node", "canvas_open_reference_library",
                    "canvas_create_extension", "canvas_wait_for_node", "canvas_cancel_node",
                    "canvas_image_compact", "canvas_publish_extension", "canvas_get_extension_publish_status",
@@ -30,6 +30,7 @@ class CanvasPageBridge:
         self.now, self.ttl, self.capacity = now, ttl, capacity
         self.sessions, self.commands = {}, {}
         self.lock = threading.RLock()
+        self.validate_cloud_values = None
 
     @staticmethod
     def _id(payload, key):
@@ -88,6 +89,8 @@ class CanvasPageBridge:
             return response
 
     def submit(self, payload):
+        if self.validate_cloud_values:
+            self.validate_cloud_values(payload)
         with self.lock:
             self._epoch(payload)
             op_id = self._id(payload, "opId")
@@ -166,6 +169,11 @@ class CanvasPageBridge:
             result = payload.get("result")
             if not isinstance(result, dict) or not isinstance(result.get("ok"), bool):
                 raise StoreError("BAD_REQUEST", "Invalid canvas result.")
+            if self.validate_cloud_values:
+                try:
+                    self.validate_cloud_values(result)
+                except StoreError as error:
+                    result = {"ok": False, "error": error.message}
             if len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")) > 131072:
                 result = {"ok": False, "error": "结果过大；请按 nodeId 读取。命令已执行，不会重放。"}
             if command["status"] == "done":
@@ -192,8 +200,8 @@ class CanvasPageBridge:
         if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 1000 or timeout > PAGE_BRIDGE_WAIT_MS:
             raise StoreError("BAD_REQUEST", f"当前页通道的 canvas_wait_for_node 等待时间须在 1000–{PAGE_BRIDGE_WAIT_MS} 毫秒之间，避免占住页面命令。未结束时页面返回 pending，不会重新提交。")
         job_id = args.get("jobId")
-        if "jobId" in args and (not isinstance(job_id, str) or not re.fullmatch(r"n3d_[a-f0-9]{32}", job_id)):
-            raise StoreError("BAD_REQUEST", "Invalid Native3D jobId.")
+        if "jobId" in args and (not isinstance(job_id, str) or not re.fullmatch(r"(?:n3d_)?[a-f0-9]{32}", job_id)):
+            raise StoreError("BAD_REQUEST", "Invalid jobId.")
         bounded = dict(args)
         bounded["timeoutMs"] = timeout
         return bounded

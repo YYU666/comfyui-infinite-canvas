@@ -25,7 +25,10 @@ def valid_host(value, port):
 def valid_origin(value, port):
     if not value:
         return True
-    parsed = urllib.parse.urlsplit(value)
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return False
     hostname, requested_port = _endpoint(value)
     return parsed.scheme == "http" and hostname in LOOPBACK_HOSTS and requested_port == int(port) and not parsed.path and not parsed.query and not parsed.fragment
 
@@ -55,7 +58,7 @@ def valid_content_type(method, path, headers):
 
 def valid_token(headers, expected, port=None):
     supplied = headers.get("X-H3-Token", "")
-    if supplied and hmac.compare_digest(supplied, expected):
+    if supplied and supplied.isascii() and hmac.compare_digest(supplied, expected):
         return True
     cookie = SimpleCookie()
     try:

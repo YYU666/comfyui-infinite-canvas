@@ -11,7 +11,7 @@ from pathlib import Path
 
 from delivery_export import export_delivery
 from project_domain import ProjectDomain
-from project_store import ProjectStore, StoreError, default_projects_root, update_handoff
+from project_store import CLOUD_OUTPUT, ProjectStore, StoreError, default_projects_root, update_handoff
 
 
 logger = logging.getLogger(__name__)
@@ -54,7 +54,7 @@ def reveal_asset_in_windows(file_path):
 
 def project_asset_to_reveal(store, project_id, relative):
     """Validate the lexical path before resolving, so links cannot hide aliases."""
-    if not isinstance(relative, str) or not re.fullmatch(r"assets/[a-f0-9]{64}\.[a-z0-9]+", relative):
+    if not isinstance(relative, str) or not (re.fullmatch(r"assets/[a-f0-9]{64}\.[a-z0-9]+", relative) or CLOUD_OUTPUT.fullmatch(relative)):
         raise StoreError("BAD_REQUEST", "素材路径无效。")
     try:
         project = store._project_path(project_id)
@@ -159,11 +159,14 @@ class ProjectAPI:
         if match:
             handler.send_json(200, self.store.native3d_backup_fragment(match.group(1), int(match.group(2))))
             return True
-        match = re.fullmatch(r"/api/projects/(prj_[A-Za-z0-9_-]+)/assets/(.+)", path)
+        match = re.fullmatch(r"/api/projects/(prj_[A-Za-z0-9_-]+)/(assets|outputs)/(.+)", path)
         if match:
-            relative = urllib.parse.unquote(match.group(2))
-            if not relative.startswith("assets/"):
-                relative = f"assets/{relative}"
+            folder = match.group(2)
+            relative = urllib.parse.unquote(match.group(3))
+            if not relative.startswith(folder + "/"):
+                relative = f"{folder}/{relative}"
+            if folder == "outputs" and not CLOUD_OUTPUT.fullmatch(relative):
+                raise StoreError("NOT_FOUND", "项目结果不存在。", 404)
             file_path = self.store.asset_file(match.group(1), relative)
             status, headers, start, length = self.store.range_response(file_path, handler.headers.get("Range"))
             handler.send_response(status)

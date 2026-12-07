@@ -10,6 +10,7 @@ import { isVideoChroma, planVideoChromaConnection } from './video-chroma-documen
 import { isVideoRepair, planVideoRepairConnection } from './video-repair-document.js';
 import { isVideoPlate, planVideoPlateConnection } from './video-plate-document.js';
 import { isVideoEdit, planVideoEditConnection } from './video-edit-document.js';
+import { CLOUD_REFERENCE } from './cloud-image.js';
 
 const busy = (node) => ['uploading', 'queued', 'running', 'finishing'].includes(node?.data?.status);
 const fail = (error) => ({ error });
@@ -67,6 +68,17 @@ export function planCanvasConnection(connection, nodes, edges, { readOnly = fals
   const source = resolved.source;
   if (source.id === target.id) return fail('不能连接当前成品自身。');
   if (busy(target)) return fail('目标节点正在生成，请完成后再修改连接。');
+  if (target.type === 'generator' && target.data.mode === 'cloudImage') {
+    const picture = source.type === 'paint' || (source.type === 'media' && source.data.kind === 'image' && !isMaskNode(source));
+    if (connection.targetHandle !== 'references' || !picture || !CLOUD_REFERENCE.test(source.data.assetPath || '')) {
+      return fail('请连接已保存的项目图片。');
+    }
+    const references = edges.filter(edge => edge.target === target.id && edge.targetHandle === 'references');
+    if (references.some(edge => edge.source === source.id)) return fail('这张图片已连接。');
+    if (references.length >= 10) return fail('最多可连接 10 张项目图片。');
+    return { source, target, multiple: true, resolvedFrom: resolved.resolvedFrom,
+      connection: { source: source.id, sourceHandle: 'ref', target: target.id, targetHandle: 'references' } };
+  }
   if (target.type === 'native3d' && target.data?.operation === 'image_to_3d' && source.type === 'paint') {
     if (connection.targetHandle !== 'image') return fail('图生模型的参考图端口只接普通图片。');
     const normalized = { source: source.id, sourceHandle: 'ref', target: target.id, targetHandle: 'image' };
