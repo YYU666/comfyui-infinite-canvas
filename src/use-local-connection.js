@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { EMPTY_METRICS, LOCAL_RECONNECTED, probeLocalConnection, requestLocalStart, requestComfyStart, boundedRead } from './local-connection';
+import { invalidateComfyCapabilities, refreshComfyInstance } from './comfy-capabilities.js';
 
 export function useLocalConnection({ onReconnect } = {}) {
   const [server, setServer] = useState({ online: false, backendOnline: null, label: '正在连接' });
@@ -25,7 +26,11 @@ export function useLocalConnection({ onReconnect } = {}) {
     const publish = (next) => {
       if (!mounted.current || abort.signal.aborted) return;
       const previous = current.current;
-      if (next.sessionRefreshed || (next.online && !previous.online)) recoveryNeeded.current = true;
+      if (next.sessionRefreshed || (next.online && !previous.online)) {
+        recoveryNeeded.current = true;
+        invalidateComfyCapabilities();
+      }
+      if (next.online && !previous.online) void refreshComfyInstance();
       current.current = next;
       const failed = ['exited', 'failed', 'timeout', 'port_conflict', 'session_error', 'connection_timeout'].includes(next.state);
       const diagnostic = next.online && next.comfy?.warning ? next.comfy.warning
@@ -42,6 +47,7 @@ export function useLocalConnection({ onReconnect } = {}) {
     const promise = probeLocalConnection({ signal: abort.signal, onStatus: publish }).then(async (next) => {
       if (!mounted.current || abort.signal.aborted) return next;
       publish(next);
+      if (next.online && !recoveryNeeded.current) void refreshComfyInstance();
       if (next.backendOnline && recoveryNeeded.current) {
         recoveryNeeded.current = true;
         try { await boundedRead(signal => reconnect.current?.({ signal }), { signal: abort.signal, timeoutMs: 3000 }); recoveryNeeded.current = false; } catch { /* Retry only the read-only access check on the next healthy probe. */ }

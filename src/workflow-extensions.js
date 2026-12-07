@@ -67,6 +67,7 @@ export function declaredHistory(entry, outputs) {
 export function extensionMedia(entry, outputs) {
   const files = [];
   for (const output of outputs || []) {
+    if (output.type === 'text') continue;
     const isModel = output.type === 'model';
     const matcher = isModel ? /\.glb$/i : output.type === 'video' ? /\.(mp4|webm|mov|mkv)$/i : /\.(png|jpe?g|webp)$/i;
     const nodeOutputs = entry?.outputs?.[output.nodeId] || {};
@@ -82,4 +83,17 @@ export function extensionMedia(entry, outputs) {
     for (const file of declaredFiles) if (!files.some((item) => item.url === file.url)) files.push(file);
   }
   return files;
+}
+
+export function extensionText(entry, outputs) {
+  const text = [];
+  for (const output of outputs || []) {
+    if (output.type !== 'text') continue;
+    const values = entry?.outputs?.[output.nodeId]?.text;
+    if (!Array.isArray(values) || !values.length || values.some(value => typeof value !== 'string')) {
+      throw new Error(`工作流缺少声明文本输出：${output.id}（节点 ${output.nodeId}）。`);
+    }
+    text.push(...values);
+  }
+  return text.length ? text.join('\n\n') : null;
 }

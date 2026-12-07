@@ -18,6 +18,7 @@ const suites = {
     'test-character-swap-map-draft.mjs',
     'test-sprite-atlas.mjs',
     'test-comfy-connectivity.mjs',
+    'test-comfy-compat.mjs',
     'test-pureref-import.mjs',
     'test-art-director.mjs',
     'test-canvas-migration.mjs',
@@ -96,6 +97,7 @@ const suites = {
     'test-update-offer.mjs',
   ],
   browser: [
+    'test-comfy-compat-ui.mjs',
     'test-cloud-image-ui.mjs',
     'test-paint-e2e.mjs',
     'test-native3d-release-ui.mjs',

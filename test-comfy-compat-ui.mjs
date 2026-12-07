@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { chromium, samePath } from './test-browser.mjs';
+import { startComfyMock } from './test-fixtures/comfy-compat-mock.mjs';
+
+const python = process.env.H3_TEST_PYTHON || 'python';
+const temporary = await mkdtemp(path.join(tmpdir(), 'refmuse-comfy-cpu-'));
+const runtime = path.join(temporary, 'runtime');
+const projects = path.join(temporary, 'projects');
+const comfy = path.join(temporary, 'comfy');
+await mkdir(path.join(comfy, 'ComfyUI'), { recursive: true });
+await mkdir(runtime, { recursive: true });
+await writeFile(path.join(comfy, 'ComfyUI', 'main.py'), 'raise RuntimeError("CPU mock marker must never be started")\n');
+await writeFile(path.join(runtime, 'config.json'), JSON.stringify({ updates: { autoCheck: false } }));
+const mock = await startComfyMock();
+const env = { ...process.env, CUDA_VISIBLE_DEVICES: '-1', H3_COMFY_AUTOSTART: '1', H3_COMFY_URL: mock.url, H3_COMFY_ROOT: comfy,
+  H3_WORKBENCH_RUNTIME_DIR: runtime, H3_PROJECTS_ROOT: projects, H3_WORKBENCH_DATA_DIR: path.join(temporary, 'data'),
+  H3_WORKBENCH_PORT: '0', H3_WORKBENCH_NO_BROWSER: '1', H3_WORKBENCH_TEST_MODE: '1' };
+process.env.CUDA_VISIBLE_DEVICES = '-1';
+const backend = spawn(python, ['video_workbench_launcher.py'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+let logs = '';
+backend.stderr.on('data', chunk => { logs = (logs + chunk.toString()).slice(-5000); });
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(label, read) {
+  const deadline = Date.now() + 15000;
+  do {
+    const value = await read();
+    if (value) return value;
+    await sleep(100);
+  } while (Date.now() < deadline);
+  throw new Error(`${label} timed out\n${logs}`);
+}
+
+let browser;
+let base;
+let token;
+async function request(route, payload, headers = {}) {
+  const response = await fetch(base + route, {
+    method: payload === undefined ? 'GET' : 'POST',
+    headers: { 'X-H3-Token': token, ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+  });
+  const result = await response.json();
+  if (!response.ok) throw Object.assign(new Error(result.message || JSON.stringify(result)), { code: result.code });
+  return result;
+}
+const png = (value) => ({ mime: 'image/png', bytes: Buffer.from(value, 'base64') });
+mock.views.set('foreground.png', png('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAD0lEQVR4nGP4z8AARAwMAAz8Af9c/RSVAAAAAElFTkSuQmCC'));
+mock.views.set('subject.png', mock.views.get('foreground.png'));
+mock.views.set('mask.png', png('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAAAAADRSSBWAAAAC0lEQVR4nGP4zwAAAgEBADK6K5IAAAAASUVORK5CYII='));
+mock.views.set('fallback-foreground.png', mock.views.get('foreground.png'));
+mock.views.set('fallback-mask.png', mock.views.get('mask.png'));
+
+try {
+  const videoFile = path.join(temporary, 'video.mp4');
+  const prepareVideo = spawnSync(python, ['-c', [
+    'import subprocess, sys, imageio_ffmpeg',
+    'subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=red:s=32x32:r=24:d=10", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", sys.argv[1]], check=True)',
+  ].join('\n'), videoFile], { env, encoding: 'utf8' });
+  assert.equal(prepareVideo.status, 0, prepareVideo.stderr || String(prepareVideo.error || ''));
+  const video = { mime: 'video/mp4', bytes: await readFile(videoFile) };
+  for (const name of ['reference.mp4', 'H3_Workbench_main.mp4', 'H3_Workbench_tag.mp4', 'H3_Workbench_legacy.mp4']) mock.views.set(name, video);
+
+  const instance = await until('isolated workbench', async () => {
+    try { return JSON.parse(await readFile(path.join(runtime, 'instance.json'), 'utf8')); }
+    catch { if (backend.exitCode !== null) throw new Error(logs); return null; }
+  });
+  token = instance.token;
+  base = `http://127.0.0.1:${instance.port}`;
+  const health = await request('/api/health');
+  assert.equal(health.pid, backend.pid);
+  assert.ok(samePath(health.projectsRoot, projects));
+  assert.equal(health.comfy.url, mock.url);
+  assert.equal(health.comfy.owned, false);
+  const uploads = [
+    { id: 'subject', type: 'media', data: { title: 'Subject fixture', kind: 'image', remoteName: 'subject.png', url: '/api/comfy/view?filename=subject.png&type=input' } },
+    { id: 'reference', type: 'media', data: { title: 'Reference fixture', kind: 'video', remoteName: 'reference.mp4', url: '/api/comfy/view?filename=reference.mp4&type=input' } },
+  ].map((item, index) => ({ ...item, position: { x: 40, y: 50 + index * 350 } }));
+  const project = await request('/api/projects', { name: 'Comfy public compatibility fixture', canvas: { nodes: uploads, edges: [], viewport: { x: 0, y: 0, zoom: 0.8 } } });
+  const imported = await request('/api/extensions/import', {
+    clip: { class_type: 'CLIPLoader', inputs: { clip_name: 'fixture-text.safetensors', type: 'stable_diffusion', device: 'default' } },
+    generate: { class_type: 'TextGenerateV2', inputs: { clip: ['clip', 0], prompt: 'CPU text fixture', max_length: 32, sampling_mode: 'off' } },
+    result: { class_type: 'PreviewAny', inputs: { source: ['generate', 0] } },
+  }, { 'X-Filename': 'text-fixture.json' });
+
+  browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' });
+  await context.route('**/*', (route) => new URL(route.request().url()).origin === base ? route.continue() : route.abort('blockedbyclient'));
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', error => pageErrors.push(error.message));
+  await page.goto(base);
+  await page.locator('.project-open').click();
+  await until('visible page bridge', async () => {
+    try { return await request(`/api/agent/canvas/current?projectId=${project.id}`); }
+    catch (error) { if (error.code === 'NO_VISIBLE_CANVAS') return null; throw error; }
+  });
+  let op = 0;
+  const call = async (tool, args = {}, expectOk = true) => {
+    const active = await request(`/api/agent/canvas/current?projectId=${project.id}`);
+    const opId = `cpu_compat_${++op}`;
+    await request('/api/agent/canvas/commands', { ...active, opId, tool, args });
+    const result = await until(tool, async () => {
+      const receipt = await request(`/api/agent/canvas/commands/${opId}`);
+      return receipt.status === 'done' ? receipt.result : null;
+    });
+    if (expectOk) assert.equal(result.ok, true, `${tool}: ${JSON.stringify(result)}`);
+    return result;
+  };
+  const create = async (preset, extras = {}) => (await call('canvas_create_node', { preset, x: 380, y: 60, ...extras })).node.id;
+  const configure = (nodeId, settings) => call('canvas_update_node', { nodeId, settings });
+  const connect = (sourceId, targetId, targetHandle) => call('canvas_connect_nodes', { sourceId, targetId, targetHandle });
+  const submit = async nodeId => {
+    const next = mock.submissions.length;
+    await call('canvas_focus_node', { nodeId });
+    await call('canvas_generate_node', { nodeId, wait: false });
+    return until('visible prompt submission', () => mock.submissions[next]);
+  };
+  const waitForNode = async nodeId => {
+    const result = await call('canvas_wait_for_node', { nodeId, timeoutMs: 10000 });
+    assert.equal(result.node.status, 'done', JSON.stringify(result));
+  };
+  const file = filename => ({ filename, type: 'output', subfolder: '' });
+
+  const picker = await create('krea_image', { prompt: 'Fixture image' });
+  assert.equal((await call('canvas_update_node', { nodeId: picker, settings: { imageModel: 'krea2' } })).node.imageModel, 'krea2');
+  const pickerReads = mock.counts.get('/object_info/UNETLoader');
+  const cut = await create('background_removal');
+  await connect('subject', cut, 'guide');
+  await configure(cut, { maskBlurRadius: 2, maskSharpenRadius: 3 });
+  const cutPrompt = await submit(cut);
+  assert.deepEqual(cutPrompt.prompt.blur.inputs.image, ['matte', 0]);
+  assert.deepEqual(cutPrompt.prompt.sharpen.inputs.image, ['blur', 0]);
+  assert.deepEqual(cutPrompt.prompt.foreground.inputs.alpha, ['alpha', 0]);
+  mock.finish(cutPrompt, { save_foreground: { images: [file('foreground.png')] }, save_mask: { images: [file('mask.png')] } });
+  await waitForNode(cut);
+  const cutState = await call('canvas_get_state');
+  const foreground = cutState.nodes.find(node => node.name === 'foreground.png');
+  const mask = cutState.nodes.find(node => node.name === 'mask.png');
+  assert.equal(mask.mediaRole, 'mask');
+  assert.equal(mask.maskSourceId, 'subject');
+  assert.ok(cutState.edges.some(edge => edge.source === cut && edge.target === mask.id && edge.sourceHandle === 'mask'));
+  assert.ok(cutState.edges.some(edge => edge.source === cut && edge.target === foreground.id && edge.sourceHandle === 'image'));
+  const pixels = await page.evaluate(async urls => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 2; canvas.height = 1;
+    const context = canvas.getContext('2d');
+    return Promise.all(urls.map(async url => {
+      const bitmap = await createImageBitmap(await (await fetch(url)).blob());
+      context.clearRect(0, 0, 2, 1); context.drawImage(bitmap, 0, 0);
+      return [...context.getImageData(0, 0, 2, 1).data];
+    }));
+  }, [foreground.media.url, mask.media.url]);
+  assert.deepEqual(pixels[0], [255, 0, 0, 255, 0, 0, 0, 0]);
+  assert.deepEqual(pixels[1], [255, 255, 255, 255, 0, 0, 0, 255]);
+
+  const h3 = await create('reference_video', { prompt: 'Use Reference fixture for the camera.' });
+  await connect('reference', h3, 'references');
+  await configure(h3, { duration: 10, h3ContextWindows: true, h3SequentialSteps: 2 });
+  async function runH3(which) {
+    const task = await submit(h3);
+    const graph = task.prompt;
+    assert.deepEqual(graph['7'].inputs['ref_videos.ref_video_0'], ['200', 0]);
+    assert.deepEqual(graph['7'].inputs['ref_video_audios.ref_video_audio_0'], ['200', 1]);
+    assert.equal('codec' in graph['15'].inputs, false);
+    if (which === 'legacy') {
+      assert.equal(graph.context_windows, undefined);
+      assert.equal(graph['16'].inputs.codec, 'auto');
+    } else {
+      assert.equal(graph['16'].inputs['format.codec'], 'auto');
+      assert.equal(graph.context_windows.inputs.context_length, 124);
+      assert.equal(graph.context_windows.inputs.sequential_steps, which === 'main' ? 2 : undefined);
+    }
+    const filename = `H3_Workbench_${which}.mp4`;
+    mock.finish(task, { 16: { images: [file(filename)], animated: [true] } });
+    await waitForNode(h3);
+    const result = (await call('canvas_get_state')).nodes.find(node => node.name === filename);
+    assert.ok(result?.media?.url);
+    assert.ok((await (await fetch(base + result.media.url)).arrayBuffer()).byteLength > 0);
+  }
+  await runH3('main');
+
+  const text = (await call('canvas_create_extension', { digest: imported.digest, nodeDefinitionId: 'workflow', x: 430, y: 920 })).node.id;
+  const textPrompt = await submit(text);
+  await until('WebSocket client match', () => mock.hasSocket(textPrompt));
+  await page.locator(`[data-id="${text}"] .custom-workflow-footer`).filter({ hasText: /生成中/ }).waitFor();
+  mock.event(textPrompt, 'execution_start', {});
+  mock.event(textPrompt, 'executing', { node: 'generate' });
+  mock.event(textPrompt, 'progress_state', { nodes: { generate: { state: 'running', node_id: 'generate', value: 0, max: 1 } } });
+  mock.event(textPrompt, 'progress_state', { nodes: {} });
+  await page.getByText('正在等待节点输入', { exact: false }).first().waitFor();
+  mock.event(textPrompt, 'executing', { node: 'clip' });
+  mock.event(textPrompt, 'executing', { node: 'generate' });
+  mock.text(textPrompt, 'generate', '初');
+  await page.getByLabel('ComfyUI 文本预览').filter({ hasText: '初' }).waitFor();
+  mock.text(textPrompt, 'generate', '初步文本 🚀');
+  await page.getByLabel('ComfyUI 文本预览').filter({ hasText: '初步文本 🚀' }).waitFor();
+  mock.event(textPrompt, 'execution_success', {});
+  mock.finish(textPrompt, { result: { text: ['最终正文'] } });
+  await waitForNode(text);
+  assert.equal(await page.getByLabel('ComfyUI 最终文本').textContent(), '最终正文');
+  assert.equal(await page.getByLabel('ComfyUI 文本预览').count(), 0);
+
+  mock.change('main', { maskMatch: false });
+  const fallback = await submit(cut);
+  assert.deepEqual(fallback.prompt.blur.inputs.image, ['blur_image', 0]);
+  assert.deepEqual(fallback.prompt.sharpen_image.inputs.mask, ['blur_mask', 0]);
+  assert.deepEqual(fallback.prompt.mask_image.inputs.mask, ['sharpen_mask', 0]);
+  mock.finish(fallback, { save_foreground: { images: [file('fallback-foreground.png')] }, save_mask: { images: [file('fallback-mask.png')] } });
+  await waitForNode(cut);
+  assert.equal((await call('canvas_get_state')).nodes.find(node => node.name === 'fallback-mask.png')?.mediaRole, 'mask');
+  await configure(picker, { imageModel: 'krea2' });
+
+  const features = mock.counts.get('/features') || 0;
+  mock.change('tag', { models: false });
+  await until('replacement feature observation', () => (mock.counts.get('/features') || 0) > features);
+  const missing = await call('canvas_update_node', { nodeId: picker, settings: { imageModel: 'krea2' } }, false);
+  assert.equal(missing.ok, false, JSON.stringify(missing));
+  assert.ok(mock.counts.get('/object_info/UNETLoader') > pickerReads);
+  await runH3('tag');
+  const count = mock.submissions.length;
+  await call('canvas_focus_node', { nodeId: cut });
+  const upgrade = await call('canvas_generate_node', { nodeId: cut, wait: false }, false);
+  assert.equal(upgrade.ok, false);
+  assert.match(JSON.stringify(upgrade), /#18240/);
+  await page.getByRole('alert').filter({ hasText: '#18240' }).waitFor({ timeout: 5000 });
+  assert.equal(mock.submissions.length, count);
+  mock.change('legacy');
+  await runH3('legacy');
+
+  const saved = await request(`/api/projects/${project.id}`);
+  assert.ok(saved.canvas.nodes.some(node => node.id === mask.id && node.data.url));
+  assert.equal(saved.canvas.nodes.find(node => node.id === text).data.resultText, '最终正文');
+  assert.equal(JSON.stringify(saved.canvas).includes('初步文本'), false);
+  assert.equal(context.pages().length, 1);
+  assert.deepEqual(pageErrors, []);
+  console.log('COMFY_COMPAT_UI_OK main/v0.47.0/legacy, instance replacement and cache, foreground/mask pixels and links, H3 fields, lazy/stream/final, persisted single visible canvas');
+} finally {
+  if (browser) await browser.close();
+  if (base) await request('/api/shutdown', {}).catch(() => {});
+  const deadline = Date.now() + 12000;
+  while (backend.exitCode === null && Date.now() < deadline) await sleep(100);
+  if (backend.exitCode === null) backend.kill();
+  await mock.close();
+  assert.equal(path.dirname(temporary), path.resolve(tmpdir()));
+  await rm(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+}

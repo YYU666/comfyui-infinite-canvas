@@ -163,8 +163,8 @@ def validate_definition(definition, workflow, expected_id):
     require(all(("input", k) in sources for k in inputs) and all(("parameter", k) in sources for k in properties), "存在未绑定的输入或参数。")
     require(all((node_id, "image") in targets | internal for node_id, node in workflow.items() if node["class_type"] == "LoadImage"), "所有 LoadImage 必须绑定画布图像端口。")
     output_ids = set()
-    require(definition["outputs"], "节点必须声明图片或 GLB 输出。")
-    exporters = {"image": {"SaveImage", "PreviewImage"}, "model": {"SaveGLB"}}
+    require(definition["outputs"], "节点必须声明图片、GLB 或文本输出。")
+    exporters = {"image": {"SaveImage", "PreviewImage"}, "model": {"SaveGLB"}, "text": {"PreviewAny"}}
     for output in definition["outputs"]:
         require(isinstance(output, dict) and identifier(output.get("id")) and output["id"] not in output_ids, "输出身份无效或重复。")
         display_fields(output)
@@ -172,9 +172,9 @@ def validate_definition(definition, workflow, expected_id):
         require(isinstance(output_type, str) and output.get("list", False) is False and
                 isinstance(node_id, str) and node_id in workflow and
                 workflow[node_id]["class_type"] in exporters.get(output_type, ()),
-                "图片输出必须使用 SaveImage 或 PreviewImage，GLB 输出必须使用 SaveGLB。", "EXTENSION_UNSUPPORTED")
-        require(output_type != "model" or "execution" not in definition,
-                "阶段式工作流尚不支持 GLB 输出。", "EXTENSION_UNSUPPORTED")
+                "输出节点需使用 SaveImage、PreviewImage、SaveGLB 或 PreviewAny。", "EXTENSION_UNSUPPORTED")
+        require(output_type == "image" or "execution" not in definition,
+                "阶段式工作流仅支持图片输出。", "EXTENSION_UNSUPPORTED")
         output_ids.add(output["id"])
 
 
@@ -252,6 +252,8 @@ def convert_api_json(data, filename="workflow.json"):
             definition["outputs"].append({"id": f"image_{node_id}", "type": "image", "nodeId": node_id})
         elif node["class_type"] == "SaveGLB":
             definition["outputs"].append({"id": f"model_{node_id}", "type": "model", "nodeId": node_id})
+        elif node["class_type"] == "PreviewAny":
+            definition["outputs"].append({"id": f"text_{node_id}", "type": "text", "nodeId": node_id})
         for field, value in node["inputs"].items():
             if isinstance(value, list) or (node["class_type"] == "LoadImage" and field == "image"):
                 continue
@@ -479,24 +481,44 @@ def validate_comfy(workflow, object_info):
     require(isinstance(object_info, dict) and object_info, "ComfyUI 节点信息不可用。", "COMFY_UNAVAILABLE")
     missing = sorted({node["class_type"] for node in workflow.values()} - set(object_info))
     require(not missing, "ComfyUI 缺少节点：" + ", ".join(missing), "COMFY_NODES_MISSING")
+    fields = {node_id: comfy_input_fields(object_info[node["class_type"]], node["inputs"]) for node_id, node in workflow.items()}
+    match_type = "COMFY_MATCHTYPE_V3"
+
+    def output_type(node_id, index, visiting=()):
+        metadata = object_info[workflow[node_id]["class_type"]]
+        outputs = metadata.get("output", [])
+        require(type(index) is int and 0 <= index < len(outputs), f"节点 {node_id} 引用不存在的输出。")
+        if outputs[index] != match_type:
+            return outputs[index]
+        require(node_id not in visiting, "ComfyUI MatchType 连接存在循环。")
+        templates = metadata.get("output_matchtypes") or []
+        require(index < len(templates) and isinstance(templates[index], str), "ComfyUI MatchType 输出模板无效。")
+        required, optional = fields[node_id]
+        types = set()
+        for field, spec in {**required, **optional}.items():
+            value = workflow[node_id]["inputs"].get(field)
+            if isinstance(value, list) and spec[0] == match_type and spec[1].get("template", {}).get("template_id") == templates[index]:
+                types.add(output_type(value[0], value[1], (*visiting, node_id)))
+        require(len(types) == 1, f"节点 {node_id} 无法确定 MatchType 输出类型。")
+        return types.pop()
+
     for node_id, node in workflow.items():
-        metadata = object_info[node["class_type"]]
-        required, optional = comfy_input_fields(metadata, node["inputs"])
+        required, optional = fields[node_id]
         require(set(required) <= set(node["inputs"]), f"节点 {node_id} 缺少必填字段。")
         for field, value in node["inputs"].items():
             spec = required.get(field, optional.get(field))
             require(isinstance(spec, (list, tuple)) and spec, f"ComfyUI 节点 {node_id} 不支持字段 {field}。")
             expected = spec[0]
             if isinstance(value, list):
-                source = workflow[value[0]]
-                outputs = object_info[source["class_type"]].get("output", [])
-                require(value[1] < len(outputs), f"节点 {node_id}/{field} 引用不存在的输出。")
-                source_type = outputs[value[1]]
+                source_type = output_type(value[0], value[1])
                 if node["class_type"] == "SaveGLB" and field == "mesh":
                     # SaveGLB also accepts passthrough formats, but this canvas contract is GLB-only.
                     compatible = source_type in {"MESH", "FILE_3D_GLB"} and isinstance(expected, str) and source_type in expected.split(",")
                 else:
-                    compatible = not isinstance(expected, list) and (expected == "*" or source_type == "*" or expected == source_type)
+                    accepted = spec[1].get("template", {}).get("allowed_types", "") if expected == match_type else expected
+                    compatible = isinstance(accepted, str) and isinstance(source_type, str) and (
+                        accepted == "*" or source_type == "*" or bool(set(accepted.split(",")) & set(source_type.split(",")))
+                    )
                 require(compatible, f"节点 {node_id}/{field} 连接类型不匹配。")
             elif isinstance(expected, list):
                 # LoadImage filenames come from the upload API and may not yet appear in cached enums.

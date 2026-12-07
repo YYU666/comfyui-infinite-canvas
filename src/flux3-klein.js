@@ -1,3 +1,4 @@
+import { comfyOptions, readComfyDefinitions } from './comfy-capabilities.js';
 import { FLUX3_PUP_PROMPTS } from './flux3-klein-prompts.js';
 import { compileQwenPrompt, orderQwenReferences, validateQwenReferences } from './qwen-references.js';
 
@@ -20,22 +21,17 @@ export function scaleFlux3Dimensions(dimensions, resolution = '1MP') {
 export async function getFlux3KleinDependencyStatus(workflow) {
   // Inspect the exact graph: image editing and each output size use different nodes.
   const names = [...new Set(Object.values(workflow).map((node) => node.class_type))];
-  const definitions = Object.fromEntries(await Promise.all(names.map(async (name) => {
-    const response = await fetch(`/api/comfy/object_info/${name}`);
-    if (response.status === 404) return [name, null];
-    if (!response.ok) throw new Error('无法检查 FLUX 3 模型与节点依赖，请确认 ComfyUI 在线。');
-    return [name, (await response.json())[name]];
-  })));
+  const definitions = await readComfyDefinitions(names);
   const loaders = ['UNETLoader', 'CLIPLoader', 'VAELoader'].map((name) => definitions[name]?.input?.required);
   const checks = [
-    [loaders[0]?.unet_name?.[0], FLUX3_KLEIN_MODEL.unet],
-    [loaders[1]?.clip_name?.[0], FLUX3_KLEIN_MODEL.clip],
-    [loaders[1]?.clip_name?.[0], FLUX3_KLEIN_MODEL.upsampler],
-    [loaders[2]?.vae_name?.[0], FLUX3_KLEIN_MODEL.vae],
+    [loaders[0]?.unet_name, FLUX3_KLEIN_MODEL.unet],
+    [loaders[1]?.clip_name, FLUX3_KLEIN_MODEL.clip],
+    [loaders[1]?.clip_name, FLUX3_KLEIN_MODEL.upsampler],
+    [loaders[2]?.vae_name, FLUX3_KLEIN_MODEL.vae],
   ];
   const missing = names.filter((name) => !definitions[name]).map((name) => `ComfyUI 节点 ${name}`);
-  missing.push(...checks.filter(([files, file]) => !Array.isArray(files) || !files.includes(file)).map(([, file]) => file));
-  const clipTypes = loaders[1]?.type?.[0];
+  missing.push(...checks.filter(([files, file]) => !comfyOptions(files)?.includes(file)).map(([, file]) => file));
+  const clipTypes = comfyOptions(loaders[1]?.type);
   if (!Array.isArray(clipTypes) || !clipTypes.includes('flux3')) missing.push('ComfyUI 的 flux3 文本编码器支持');
   return { ready: missing.length === 0, missing };
 }

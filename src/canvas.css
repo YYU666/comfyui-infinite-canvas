@@ -510,3 +510,11 @@
 .media-quality-settings textarea { width: 75%; }
 .media-quality-settings input[type=number] { width: 110px; }
 .media-quality-settings input[type=number], .media-quality-settings select, .media-quality-settings textarea { background: #20232c; color: #e5e7eb; border: 1px solid #3a3e49; border-radius: 6px; padding: 6px; font: inherit; }
+.comfy-text-output {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  padding: 0.75rem;
+}

@@ -1,3 +1,4 @@
+import { comfyOptions, readComfyDefinitions } from './comfy-capabilities.js';
 import { compileQwenPrompt, orderQwenReferences, validateQwenReferences } from './qwen-references.js';
 
 export const H3_IMAGE_MODEL = Object.freeze({
@@ -53,17 +54,12 @@ export function buildH3ImageWorkflow(options) {
 
 export async function getH3ImageDependencyStatus(workflow) {
   const names = [...new Set(Object.values(workflow).map(node => node.class_type))];
-  const definitions = Object.fromEntries(await Promise.all(names.map(async name => {
-    const response = await fetch(`/api/comfy/object_info/${name}`);
-    if (response.status === 404) return [name, null];
-    if (!response.ok) throw new Error('无法检查 H3-Image 模型与节点，请确认画布连接的 ComfyUI 在线。');
-    return [name, (await response.json())[name]];
-  })));
+  const definitions = await readComfyDefinitions(names);
   const missing = names.filter(name => !definitions[name]).map(name => `ComfyUI 节点 ${name}`);
   const unet = definitions.UNETLoader?.input?.required, clip = definitions.CLIPLoader?.input?.required, vae = definitions.VAELoader?.input?.required;
-  for (const [available, filename] of [[unet?.unet_name?.[0], H3_IMAGE_MODEL.unet], [clip?.clip_name?.[0], H3_IMAGE_MODEL.clip], [vae?.vae_name?.[0], H3_IMAGE_MODEL.vae]]) {
-    if (!Array.isArray(available) || !available.includes(filename)) missing.push(filename);
+  for (const [available, filename] of [[unet?.unet_name, H3_IMAGE_MODEL.unet], [clip?.clip_name, H3_IMAGE_MODEL.clip], [vae?.vae_name, H3_IMAGE_MODEL.vae]]) {
+    if (!comfyOptions(available)?.includes(filename)) missing.push(filename);
   }
-  if (!clip?.type?.[0]?.includes('minimax')) missing.push('ComfyUI minimax 文本编码器支持');
+  if (!comfyOptions(clip?.type)?.includes('minimax')) missing.push('ComfyUI minimax 文本编码器支持');
   return { ready: missing.length === 0, missing };
 }

@@ -48,6 +48,10 @@ export function resolveConnectionSource(source, handle, nodes, edges) {
   }
   if (source?.type !== 'generator') return { source };
   if (!source.data.resultUrl) return fail('此节点还没有生成结果，请先生成，再连接成品素材。');
+  if (source.data.mode === 'backgroundRemoval' && handle === 'mask') {
+    const mask = nodes.find(node => isMaskNode(node) && node.data.sourceGeneratorId === source.id && node.data.sourcePromptId === source.data.promptId);
+    return mask ? { source: mask, resolvedFrom: source.id } : fail('当前抠图任务尚未输出蒙版。');
+  }
   const outputs = nodes.filter((node) => node.type === 'media' && node.data.output && !isMaskNode(node)
     && ['image', 'video'].includes(node.data.kind)
     && (!handle || handle === 'ref' || node.data.kind === handle)
@@ -143,6 +147,8 @@ export function planCanvasConnection(connection, nodes, edges, { readOnly = fals
       const refs = edges.filter((edge) => edge.target === target.id && edge.targetHandle === targetHandle);
       if (refs.some((edge) => edge.source === source.id)) return fail('此素材已连接。');
       if (refs.filter((edge) => nodes.find((node) => node.id === edge.source)?.data.kind === source.data.kind).length >= limit) return fail(`此类参考最多连接 ${limit} 个素材。`);
+    } else if (mode === 'backgroundRemoval' && targetHandle === 'guide' && source.data.kind === 'image') {
+      // One image supplies both the transparent foreground and its mask.
     } else if (mode === 'customWorkflow' && source.data.kind === 'image' && target.data.workflowDefinition?.inputs?.some((port) => port.id === targetHandle && port.type === 'image' && !port.list)) {
       // Explicit single-image custom input.
     } else if (mode === 'mossPose' && ['guide', 'identity'].includes(targetHandle) && source.data.kind === 'image' && !isMaskNode(source)) {

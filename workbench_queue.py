@@ -102,7 +102,9 @@ class ComfyQueueAdapter:
             value = node.get("inputs", {}).get(field)
             definition = object_info[class_type].get("input", {}).get("required", {}).get(field)
             choices = definition[0] if isinstance(definition, list) and definition and isinstance(definition[0], list) else None
-            if choices is not None and value not in choices:
+            if isinstance(definition, list) and len(definition) > 1 and definition[0] == "COMBO" and isinstance(definition[1], dict):
+                choices = definition[1].get("options")
+            if isinstance(choices, list) and value not in choices:
                 missing_models.append(str(value))
             else:
                 checked.append(str(value))

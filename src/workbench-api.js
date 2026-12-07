@@ -6,7 +6,10 @@ import { assertCharacterSwapMapAvailable } from './character-swap-map-availabili
 import { orderQwenReferences, compileQwenPrompt, validateQwenReferences } from './qwen-references.js';
 import { buildFlux3KleinWorkflow, scaleFlux3Dimensions } from './flux3-klein.js';
 import { LOCAL_RECONNECTED } from './local-connection.js';
-export const COMFY_ORIGIN = '/api/comfy';
+import { COMFY_ORIGIN, beginComfyObservation, invalidateComfyCapabilities, observeComfyFeatures, readComfyDefinitions, comfyInput, comfyOptions } from './comfy-capabilities.js';
+import { createComfyProgress } from './comfy-progress.js';
+import { configureH3VideoWorkflow } from './comfy-native-workflows.js';
+export { COMFY_ORIGIN };
 
 export function normalizeMediaUrl(value) {
   if (typeof value !== 'string') return value;
@@ -100,7 +103,7 @@ export function buildWorkflow(options) {
     '12': { class_type: 'SamplerCustomAdvanced', inputs: { noise: ['9', 0], guider: ['8', 0], sampler: ['10', 0], sigmas: ['11', 0], latent_image: ['7', 1] } },
     '13': { class_type: 'VAEDecode', inputs: { samples: ['12', 0], vae: ['5', 0] } },
     '14': { class_type: 'VAEDecodeAudio', inputs: { samples: ['12', 0], vae: ['6', 0] } },
-    '15': { class_type: 'CreateVideo', inputs: { images: ['13', 0], fps: 24, audio: ['14', 0], codec: 'h264' } },
+    '15': { class_type: 'CreateVideo', inputs: { images: ['13', 0], fps: 24, audio: ['14', 0] } },
     '16': { class_type: 'SaveVideo', inputs: { video: ['15', 0], filename_prefix: 'video/H3_Workbench', format: 'mp4', codec: 'auto' } },
   };
   if (turbo) graph['2'] = { class_type: 'LoraLoaderModelOnly', inputs: { model: ['1', 0], lora_name: MODEL_INFO.turboLora, strength_model: 1 } };
@@ -108,7 +111,7 @@ export function buildWorkflow(options) {
   if (options.lastFrame) graph['7'].inputs.last_frame = ['18', 0];
   if (options.firstFrame) graph['17'] = { class_type: 'LoadImage', inputs: { image: options.firstFrame } };
   if (options.lastFrame) graph['18'] = { class_type: 'LoadImage', inputs: { image: options.lastFrame } };
-  return graph;
+  return configureH3VideoWorkflow(graph, options, ['8', '11'], '16', graph['7'].inputs.length);
 }
 
 export function compileReferencePrompt(prompt, references = []) {
@@ -146,7 +149,7 @@ export function buildReferenceWorkflow(options) {
     '12': { class_type: 'SamplerCustomAdvanced', inputs: { noise: ['9', 0], guider: ['8', 0], sampler: ['10', 0], sigmas: ['11', 0], latent_image: ['7', 1] } },
     '13': { class_type: 'VAEDecode', inputs: { samples: ['12', 0], vae: ['5', 0] } },
     '14': { class_type: 'VAEDecodeAudio', inputs: { samples: ['12', 0], vae: ['6', 0] } },
-    '15': { class_type: 'CreateVideo', inputs: { images: ['13', 0], fps: 24, audio: ['14', 0], codec: 'h264' } },
+    '15': { class_type: 'CreateVideo', inputs: { images: ['13', 0], fps: 24, audio: ['14', 0] } },
     '16': { class_type: 'SaveVideo', inputs: { video: ['15', 0], filename_prefix: 'video/H3_Workbench', format: 'mp4', codec: 'auto' } },
   };
   if (turbo) graph['2'] = { class_type: 'LoraLoaderModelOnly', inputs: { model: ['1', 0], lora_name: MODEL_INFO.referenceTurboLora, strength_model: 1 } };
@@ -169,7 +172,7 @@ export function buildReferenceWorkflow(options) {
       graph['7'].inputs[`ref_audios.ref_audio_${kindIndex}`] = [nodeId, 0];
     }
   });
-  return graph;
+  return configureH3VideoWorkflow(graph, options, ['8', '11'], '16', graph['7'].inputs.length);
 }
 
 export const MOSS_IMAGE_MODEL = {
@@ -1231,7 +1234,7 @@ export function buildHdRefineWorkflow(options) {
     graph.identity = { class_type: 'LoadImage', inputs: { image: identity.name } };
     graph.conditioning.inputs['ref_images.ref_image_0'] = ['identity', 0];
   }
-  return graph;
+  return configureH3VideoWorkflow(graph, options, ['sampling_memory', 'schedule'], 'save');
 }
 
 async function parseResponse(response) {
@@ -1272,17 +1275,9 @@ export async function getMossDependencyStatus() {
     ['CLIPLoader', 'clip_name', MOSS_IMAGE_MODEL.clip, 'Qwen3.5 文本编码器'],
     ['VAELoader', 'vae_name', MOSS_IMAGE_MODEL.vae, 'Flux2 VAE'],
   ];
-  const checks = requirements.map(async ([node, input, filename, label]) => {
-    const response = await fetch(`${COMFY_ORIGIN}/object_info/${node}`);
-    if (!response.ok) return label;
-    const info = await response.json();
-    return info?.[node]?.input?.required?.[input]?.[0]?.includes(filename) ? null : label;
-  });
-  checks.push((async () => {
-    const response = await fetch(`${COMFY_ORIGIN}/object_info/SpectrumMOSSImageAdaptive`);
-    return response.ok ? null : 'Spectrum MOSS 加速节点';
-  })());
-  const missing = (await Promise.all(checks)).filter(Boolean);
+  const definitions = await readComfyDefinitions([...requirements.map(([name]) => name), 'SpectrumMOSSImageAdaptive']);
+  const missing = requirements.filter(([node, input, filename]) => !comfyOptions(comfyInput(definitions[node], input))?.includes(filename)).map(([, , , label]) => label);
+  if (!definitions.SpectrumMOSSImageAdaptive) missing.push('Spectrum MOSS 加速节点');
   return { ready: missing.length === 0, missing };
 }
 
@@ -1569,20 +1564,34 @@ export async function runOutfitQuadWorkflow(options, clientId, onProgress = () =
 
 export function openProgressSocket(clientId, handlers = {}) {
   const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-  const socket = new WebSocket(`${protocol}://${window.location.host}/api/comfy/ws?clientId=${encodeURIComponent(clientId)}`);
-  socket.onopen = () => handlers.onOpen?.();
-  socket.onerror = () => handlers.onError?.(new Error('无法连接 ComfyUI 进度服务'));
-  socket.onclose = () => handlers.onClose?.();
-  socket.onmessage = (event) => {
-    if (typeof event.data !== 'string') return;
-    try {
-      const message = JSON.parse(event.data);
-      handlers.onMessage?.(message);
-      if (message.type === 'progress') handlers.onProgress?.(message.data);
-      if (message.type === 'executing') handlers.onExecuting?.(message.data);
-      if (message.type === 'execution_error') handlers.onExecutionError?.(message.data);
-      if (message.type === 'execution_interrupted') handlers.onInterrupted?.(message.data);
-    } catch { /* Ignore non-JSON socket messages. */ }
-  };
-  return socket;
+  const url = `${protocol}://${window.location.host}${COMFY_ORIGIN}/ws?clientId=${encodeURIComponent(clientId)}`;
+  let socket;
+  let retry;
+  let closed = false;
+  let reconnecting = false;
+  function connect() {
+    const connection = socket = new WebSocket(url);
+    connection.binaryType = 'arraybuffer';
+    let featureRequest;
+    const receive = createComfyProgress({ ...handlers, onFeatures: flags => observeComfyFeatures(flags, featureRequest) });
+    const current = () => !closed && socket === connection;
+    connection.onopen = () => {
+      if (!current()) return;
+      if (reconnecting) invalidateComfyCapabilities();
+      featureRequest = beginComfyObservation();
+      connection.send?.(JSON.stringify({ type: 'feature_flags', data: {} }));
+      handlers.onOpen?.();
+    };
+    connection.onerror = () => { if (current()) handlers.onError?.(new Error('无法连接 ComfyUI 进度服务')); };
+    connection.onclose = () => {
+      if (!current()) return;
+      socket = null;
+      reconnecting = true;
+      retry = setTimeout(connect, 1500);
+      handlers.onClose?.();
+    };
+    connection.onmessage = (event) => { if (current()) receive(event.data); };
+  }
+  connect();
+  return { close() { closed = true; clearTimeout(retry); socket?.close(); } };
 }

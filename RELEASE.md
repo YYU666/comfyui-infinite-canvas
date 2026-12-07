@@ -1,4 +1,10 @@
-# Refmuse 本地工作台 v1.2.1
+# Refmuse 本地工作台 v1.2.2
+
+- 根据连接实例公布的能力适配 ComfyUI v0.47.0 和 2026-12-06 的公开主线。后台重启后，模型和节点检查会更新。
+- 画布新增 BiRefNet-v2 智能抠图，输出透明 PNG 与前景蒙版。长视频可以启用 H3 窗口采样，顺序参数随已连接的 ComfyUI 能力启用。导入本地文本工作流可显示流式预览和最终文本。 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)
+- 已有安装使用对应版本的更新包。全新安装使用便携包和原有 Windows amd64 Python 3.12.10 运行时。
+
+## v1.2.1 · 云端图片与审图
 
 - 增加 OpenAI 与 Google Gemini 云服务设置、云端图片生成节点和结构化审图。生成支持项目图片参考，结果保存在项目中。详见 [云端图片与审图](docs/CLOUD_IMAGE.md)。
 - 已有安装使用对应版本的更新包。全新安装使用便携包和单独的 Windows amd64 Python runtime。

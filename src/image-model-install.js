@@ -1,4 +1,5 @@
 import { IMAGE_MODELS, IMAGE_MODEL_BY_ID, allInstallNodeClasses, modelNodeClasses } from './image-model-catalog.js';
+import { comfyCapabilityGeneration, comfyOptions, readComfyDefinitions } from './comfy-capabilities.js';
 
 const CACHE_MS = 60_000;
 let cache = null;
@@ -18,7 +19,7 @@ function listed(available, filename) {
 }
 
 function loaderList(definition, input) {
-  return definition?.input?.required?.[input]?.[0];
+  return comfyOptions(definition?.input?.required?.[input]);
 }
 
 export function assessImageModel(model, definitions, context = {}) {
@@ -57,25 +58,24 @@ export function assessImageModels(definitions, context = {}) {
 }
 
 export async function readImageModelInstall({ fetchImpl = globalThis.fetch, now = Date.now(), origin = '/api/comfy', fresh = false } = {}) {
-  if (!fresh && cache && cache.origin === origin && now - cache.at < CACHE_MS) return cache.value;
-  const definitions = {};
-  try {
-    const rows = await Promise.all(allInstallNodeClasses().map(async (name) => {
-      const response = await fetchImpl(`${origin}/object_info/${encodeURIComponent(name)}`);
-      if (response.status === 404) return [name, null];
-      if (!response.ok) throw new Error('offline');
-      const body = await response.json();
-      return [name, body?.[name] ?? null];
-    }));
-    for (const [name, value] of rows) definitions[name] = value;
-  } catch {
-    const value = { offline: true, definitions: null };
-    cache = { at: now, origin, value };
-    return value;
+  for (;;) {
+    const generation = comfyCapabilityGeneration();
+    if (!fresh && cache?.generation === generation && cache.origin === origin && cache.fetchImpl === fetchImpl && now - cache.at < CACHE_MS) {
+      return cache.value;
+    }
+    const value = readComfyDefinitions(allInstallNodeClasses(), { fetchImpl, origin })
+      .then(definitions => ({ offline: false, definitions }), () => ({ offline: true, definitions: null }));
+    const entry = { at: now, origin, fetchImpl, value: null, generation };
+    cache = entry;
+    entry.value = value.then(result => {
+      if (generation !== comfyCapabilityGeneration() || (cache !== entry && cache?.origin === origin && cache?.fetchImpl === fetchImpl)) {
+        return readImageModelInstall({ fetchImpl, origin });
+      }
+      if (result.offline && cache === entry) cache = null;
+      return result;
+    });
+    return entry.value;
   }
-  const value = { offline: false, definitions };
-  cache = { at: now, origin, value };
-  return value;
 }
 
 export function installStatus(install, modelId, context) {

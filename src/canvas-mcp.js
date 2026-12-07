@@ -29,10 +29,12 @@ import { publicDownloadError, validatePublicVideoUrl, videoDownloadState } from 
 import {validPlanPreviews} from './native3d-runtime.js';
 import {nativeOutputNode} from './native3d-output.js';
 import { CLOUD_IMAGE_PRESET, CLOUD_SETTING_KEYS, CLOUD_PROVIDERS, cloudRequest, validateCloudImageSettings } from './cloud-image.js';
+import { H3_WINDOW_MODES } from './comfy-native-workflows.js';
 
 export const NODE_PRESETS = {
   ...NATIVE3D_PRESETS,
   cloud_image: ['generator', CLOUD_IMAGE_PRESET],
+  background_removal: ['generator', { mode: 'backgroundRemoval', title: '智能抠图 · BiRefNet-v2' }],
 
   moss_pose: ['generator', { ...MOSS_POSE_DEFAULTS, mode: 'mossPose', title: 'MOSS 姿势控制' }],
   sprite_atlas: ['spriteAtlas', { title: '3D 角色转多方向图集', spriteInputPath: '', spriteOptions: { ...DEFAULT_SPRITE_OPTIONS } }],
@@ -87,6 +89,7 @@ const EDITABLE_SETTINGS = new Set([
   ...CHARACTER_SHEET_SETTING_KEYS,
   'poseInput', 'poseResolution', 'poseSteps', 'poseCfg', 'poseLoraStrength',
   'videoUpscaleModel', 'videoUpscaleScale', 'rtxQuality', 'rtxStrength',
+  'h3ContextWindows', 'h3SequentialSteps', 'maskBlurRadius', 'maskSharpenRadius',
   ...PLATE_FIELDS, ...REPAIR_FIELDS, ...CHROMA_FIELDS, 'speed', 'rhythmAudio', 'remapKeyframes', 'editDocument',
   'spriteInputPath', 'spriteOptions',
   'packChannels', 'packPreview',
@@ -113,6 +116,10 @@ export function describeNodeModels(data = {}) {
 }
 
 export function validateModelSettings(settings, mode) {
+  if ('h3ContextWindows' in settings && (!H3_WINDOW_MODES.includes(mode) || typeof settings.h3ContextWindows !== 'boolean')) throw new Error('H3 窗口采样只接受视频节点的布尔开关。');
+  for (const [key, maximum, modes] of [['h3SequentialSteps', 19, H3_WINDOW_MODES], ['maskBlurRadius', 31, ['backgroundRemoval']], ['maskSharpenRadius', 31, ['backgroundRemoval']]]) {
+    if (key in settings && (!modes.includes(mode) || !Number.isInteger(settings[key]) || settings[key] < 0 || settings[key] > maximum)) throw new Error(`${key} 必须是对应节点的 0–${maximum} 整数。`);
+  }
   if (CHARACTER_SHEET_SETTING_KEYS.some(key => key in settings)) {
     if (mode !== undefined && mode !== 'characterSheet') throw new Error('角色表参数仅适用于角色四视图。');
     validateCharacterSheetSettings(settings);
@@ -374,7 +381,7 @@ function defaultTargetHandle(target, source, edges = []) {
   if (mode === 'frames') return source?.data.slot === 'last' ? 'last' : 'first';
   if (mode === 'videoSuperResolution') return 'guide';
   if (['swap', 'upscale'].includes(mode)) return source?.data.kind === 'video' || isVideoPlate(source) ? 'guide' : 'identity';
-  if (['imageUpscale', 'identityEdit', 'qwenEdit', 'characterSheet', 'outfitEdit', 'localRealism', 'mossPose'].includes(mode)) return 'guide';
+  if (['imageUpscale', 'identityEdit', 'qwenEdit', 'characterSheet', 'outfitEdit', 'localRealism', 'mossPose', 'backgroundRemoval'].includes(mode)) return 'guide';
   if (source.type === 'paint' && target.type === 'generator') return undefined;
   throw new Error('这个生成模式不接受素材连线。');
 }

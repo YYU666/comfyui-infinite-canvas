@@ -4,6 +4,10 @@
 
 把本地 ComfyUI 包装为无限画布：素材引用、全能参考、首尾帧、角色替换、Krea2／MOSS／H3-Image 生图、Qwen 2.1／H3-Image 多图编辑、局部写实修复、无抠图换装、四视图、图片／视频高清和显存清理。用户要在画布上看到的图片或视频，在可见节点上创建、连接、提交并等待终态；标准步骤见 [`docs/AGENT_MANUAL.md`](docs/AGENT_MANUAL.md)。
 
+## v1.2.2 · ComfyUI 兼容
+
+新增 BiRefNet-v2 智能抠图、H3 窗口采样和导入工作流的流式文本预览。功能随所连接的 ComfyUI 接口启用。 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)
+
 ## v1.2.1 · 云端图片与审图
 
 在画布的「云服务设置」中为 OpenAI 或 Google Gemini 保存自己的 API Key。右键添加「云端图片生成」，输入提示词，也可以按顺序连接项目里的图片进行编辑。结果保存到项目输出目录，并在画布上出现成品节点。Agent 可以通过当前画布提交生成、查看成品和调用结构化审图。详见 [云端图片与审图](docs/CLOUD_IMAGE.md)。

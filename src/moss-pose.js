@@ -1,3 +1,4 @@
+import { comfyOptions, readComfyDefinitions } from './comfy-capabilities.js';
 import { MOSS_IMAGE_MODEL, buildQwen21EditWorkflow } from './workbench-api.js';
 
 export const MOSS_POSE_LORA = 'moss_image_sft_pose_control_lora.safetensors';
@@ -58,17 +59,11 @@ export function buildMossPoseWorkflow(options) {
   return graph;
 }
 
-const choices = schema => Array.isArray(schema?.[0]) ? schema[0] : schema?.[0] === 'COMBO' ? schema[1]?.options : null;
 
 // Read-only validation against the actual connected server. No auto-downloads.
 export async function getMossPoseDependencyStatus(graph, fetcher = fetch) {
   const names = [...new Set(Object.values(graph).map(node => node.class_type))];
-  const definitions = Object.fromEntries(await Promise.all(names.map(async name => {
-    const response = await fetcher(`/api/comfy/object_info/${name}`, { cache: 'no-store' });
-    if (response.status === 404) return [name, null];
-    if (!response.ok) throw new Error('无法检查 MOSS 姿势依赖，请确认 ComfyUI 在线。');
-    return [name, (await response.json())[name]];
-  })));
+  const definitions = await readComfyDefinitions(names, { fetchImpl: fetcher });
   const missing = names.filter(name => !definitions[name]).map(name => `节点 ${name}`);
   const fields = new Set(['unet_name', 'clip_name', 'vae_name', 'lora_name', 'verified_local_weights']);
   for (const node of Object.values(graph)) {
@@ -76,7 +71,7 @@ export async function getMossPoseDependencyStatus(graph, fetcher = fetch) {
     if (!definition) continue;
     for (const [key, value] of Object.entries(node.inputs)) {
       if (!fields.has(key)) continue;
-      const allowed = choices(definition.input?.required?.[key] || definition.input?.optional?.[key]);
+      const allowed = comfyOptions(definition.input?.required?.[key] || definition.input?.optional?.[key]);
       if (!allowed?.includes(value)) missing.push(key === 'verified_local_weights' ? `DWPose 本地 ONNX 尚未通过 SHA-256 校验，请检查节点安装与两份权重` : `${node.class_type}.${key}: ${value}`);
     }
   }

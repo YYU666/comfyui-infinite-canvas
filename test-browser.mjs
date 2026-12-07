@@ -27,6 +27,7 @@ export const chromium = {
     const executablePath = process.env.CHROME_PATH?.trim() || undefined;
     return playwrightChromium.launch({
       ...launchOptions,
+      ...(process.env.CUDA_VISIBLE_DEVICES === '-1' ? { args: [...(launchOptions.args || []), '--disable-gpu', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] } : {}),
       ...(executablePath ? { executablePath } : {}),
     });
   },

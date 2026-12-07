@@ -42,8 +42,9 @@ def parse_nvidia_metrics(output):
 
 
 class HardwareMetrics:
-    def __init__(self, ttl=2.0):
+    def __init__(self, ttl=2.0, *, probe_gpu=True):
         self.ttl = max(.1, float(ttl))
+        self.probe_gpu = probe_gpu
         self._lock = threading.Lock()
         self._cached = None
         self._expires = 0.
@@ -78,18 +79,19 @@ class HardwareMetrics:
                 metrics.update(ramTotal=int(memory.total), ramUsed=int(memory.total-memory.available))
             except Exception:
                 pass
-            try:
-                metrics.update(self._gpu())
-            except Exception:
-                # Missing/unsupported driver values and timeouts are unknown, not 0.
-                pass
+            if self.probe_gpu:
+                try:
+                    metrics.update(self._gpu())
+                except Exception:
+                    # Missing/unsupported driver values and timeouts are unknown, not 0.
+                    pass
             metrics['timestamp'] = int(time.time() * 1000)
             self._cached = metrics
             self._expires = time.monotonic() + self.ttl
             return dict(metrics)
 
 
-_METRICS = HardwareMetrics()
+_METRICS = HardwareMetrics(probe_gpu=os.environ.get('CUDA_VISIBLE_DEVICES') != '-1')
 
 
 def hardware_metrics():
