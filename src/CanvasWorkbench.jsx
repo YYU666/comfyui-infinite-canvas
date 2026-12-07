@@ -16,7 +16,7 @@ import {
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
-  ArrowDownToLine, ArrowUp, AudioLines, Brush, Check, ChevronDown, CircleHelp, Clock3,
+  ArrowDownToLine, ArrowUp, AudioLines, Brush, Check, ChevronDown, CircleHelp, Clock3, Cloud,
   Cpu, Crosshair, Film, FolderOpen, Grid2X2, History, Image as ImageIcon, Layers3,
   Library, Link2, LoaderCircle, Magnet, Map as MapIcon, Maximize2, MemoryStick, Minus, MoreHorizontal, MousePointer2,
   Music2, Pin, Plus, Redo2, RefreshCw, Search, Settings2, Sparkles, Square, Trash2,
@@ -1600,16 +1600,23 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     const { id, data } = node;
     if (project.readOnly || switchingRef.current || isActiveTaskStatus(data.status)) return;
     flushSync(() => updateNode(id, { status: 'uploading', stage: '正在保存云端图片设置', progress: 0, error: null, cloudJobId: null }));
+    let job;
     try {
       validateCloudImageSettings(data);
       await persistProject();
-      const job = await cloudRequest('/api/cloud/generate-image', { projectId: project.id, nodeId: id, requestId: globalThis.crypto.randomUUID() });
-      flushSync(() => updateNode(id, { status: job.status, stage: job.stage, cloudJobId: job.id }));
-      return { ok: true, jobId: job.id };
+      job = await cloudRequest('/api/cloud/generate-image', { projectId: project.id, nodeId: id, requestId: globalThis.crypto.randomUUID() });
     } catch (error) {
       flushSync(() => updateNode(id, { status: 'error', stage: '提交失败', error: error.message }));
       return { ok: false, error: error.message };
     }
+    flushSync(() => updateNode(id, { status: job.status, stage: job.stage, cloudJobId: job.id }));
+    try {
+      await persistProject();
+    } catch {
+      const warning = '云端任务已提交，当前页面仍会查询结果。任务编号尚未保存，请保留本页并重试项目保存。';
+      setProjectError(message => message ? `${message}\n${warning}` : warning);
+    }
+    return { ok: true, jobId: job.id };
   }, [project.id, project.readOnly, persistProject, updateNode]);
 
   useEffect(() => {
@@ -1618,7 +1625,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     let polling = false;
     const timer = setInterval(async () => {
       if (polling || switchingRef.current) return;
-      const active = nodesRef.current.filter(node => node.data.mode === 'cloudImage' && node.data.cloudJobId && node.data.status === 'running');
+      const active = nodesRef.current.filter(node => node.data.mode === 'cloudImage' && node.data.cloudJobId && ['queued', 'running'].includes(node.data.status));
       if (!active.length) return;
       polling = true;
       try {
@@ -1631,7 +1638,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
             job = { status: 'error', stage: '后台任务已结束', error: error.message };
           }
           const source = nodesRef.current.find(node => node.id === id);
-          if (!alive || !source || source.data.cloudJobId !== cloudJobId || source.data.status !== 'running') return;
+          if (!alive || !source || source.data.cloudJobId !== cloudJobId || !['queued', 'running'].includes(source.data.status)) return;
           if (job.status !== 'done') {
             if (source.data.stage !== job.stage || source.data.progress !== job.progress || source.data.status !== job.status) {
               updateNode(id, { status: job.status, stage: job.stage, progress: job.progress ?? 0, error: job.error || null });
@@ -1837,8 +1844,13 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     if (nodesRef.current.find(node => node.id === id)?.type === 'videoLocalRepair') return videoRepairRunnerRef.current.cancel(id);
     const node = nodesRef.current.find((item) => item.id === id);
     if (node?.data.mode === 'cloudImage') {
-      if (!node.data.cloudJobId || node.data.status !== 'running') return;
-      try { await cloudRequest('/api/cloud/cancel', { jobId: node.data.cloudJobId }); }
+      if (!node.data.cloudJobId || !['queued', 'running'].includes(node.data.status)) return;
+      try {
+        const job = await cloudRequest('/api/cloud/cancel', { jobId: node.data.cloudJobId });
+        if (job.status === 'cancelled' && nodesRef.current.find(item => item.id === id)?.data.cloudJobId === job.id) {
+          updateNode(id, { status: job.status, stage: job.stage, progress: job.progress, error: null });
+        }
+      }
       catch (error) { updateNode(id, { error: error.message }); }
       return;
     }
@@ -2823,7 +2835,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           <button onClick={() => fitView({ duration: 350, padding: 0.15 })} title="适应画布"><Crosshair size={17} /></button>
           <button className={snapEnabled ? 'active' : ''} aria-pressed={snapEnabled} onClick={() => { const next = !snapEnabled; setSnapEnabled(next); localStorage.setItem(SNAP_KEY, String(next)); }} title="自动吸附"><Magnet size={16} /></button>
           <button onClick={async () => { if (!switchingRef.current && !hasActiveTask()) { try { await persistProject(); onSimpleMode(); } catch { /* Keep the unsaved canvas open. */ } } }} title="工作台设置与简易模式"><Settings2 size={17} /></button>
-          <button onClick={() => setCloudSettingsOpen(true)} title="云服务设置" aria-label="云服务设置"><Settings2 size={17} /></button>
+          <button onClick={() => setCloudSettingsOpen(true)} title="云服务设置" aria-label="云服务设置"><Cloud size={17} /></button>
           <button className={pinOpen ? 'active' : ''} onClick={() => { setPinOpen(!pinOpen); setLibraryOpen(false); }} title={`Pin 节点 ${pinnedNodes.length}`}><Pin size={16} /></button>
         </div>
           <div className="hardware-monitor" aria-label="硬件状态" title={`${server.label} · 系统内存 ${formatGb(metrics.ramUsed)} / ${formatGb(metrics.ramTotal)} GB · 每 3 秒刷新`}>

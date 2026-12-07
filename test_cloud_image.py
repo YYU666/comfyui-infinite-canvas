@@ -66,6 +66,23 @@ class MockProvider(BaseHTTPRequestHandler):
             else:
                 self.reply(status, {"error": auth})
             return
+        if self.server.slow_response and b"Slow response fixture" in body:
+            if self.server.slow_response == "body":
+                self.send_response(200)
+                self.send_header("Content-Length", "10000")
+                self.end_headers()
+                self.wfile.write(b"{")
+                self.wfile.flush()
+            self.server.started.set()
+            self.connection.settimeout(8)
+            try:
+                if self.connection.recv(1) == b"":
+                    self.server.disconnected.set()
+            except TimeoutError:
+                pass
+            except (ConnectionAbortedError, ConnectionResetError):
+                self.server.disconnected.set()
+            return
         self.server.started.set()
         self.server.release.wait(4)
         final = base64.b64encode(self.server.image).decode()
@@ -98,13 +115,15 @@ class CloudTest(unittest.TestCase):
         self.addCleanup(local.cleanup)
         self.root = Path(local.name)
         self.key = secrets.token_urlsafe(28)
-        self.variables = patch.dict(os.environ, {"OPENAI_API_KEY": "", "GEMINI_API_KEY": ""})
+        self.variables = patch.dict(os.environ, {"OPENAI_API_KEY": "", "GEMINI_API_KEY": "", "H3_WORKBENCH_TEST_MODE": "1"})
         self.variables.start()
         self.addCleanup(self.variables.stop)
         self.provider = self.server(MockProvider)
         self.provider.image = png("green", metadata=self.key)
         self.provider.calls = []
         self.provider.provider_status = 0
+        self.provider.slow_response = None
+        self.provider.disconnected = threading.Event()
         self.provider.started = threading.Event()
         self.provider.release = threading.Event()
         self.provider.release.set()
@@ -184,7 +203,7 @@ class CloudTest(unittest.TestCase):
         while time.monotonic() < deadline:
             status, state = self.api("/api/cloud/job", {"jobId": job["id"]})
             self.assertEqual(status, 200)
-            if state["status"] != "running":
+            if state["status"] not in {"queued", "running"}:
                 return state
             time.sleep(0.02)
         self.fail("fixture cloud job did not reach terminal state")
@@ -204,6 +223,53 @@ class CloudTest(unittest.TestCase):
             self.assertEqual(self.api("/api/cloud/settings")[1]["openai"]["baseUrl"], "https://api.openai.com")
         self.configure("gemini", "/v1beta")
         self.assertEqual(self.api("/api/cloud/settings/test", {"provider": "gemini"})[0], 200)
+
+    def test_damaged_provider_row_is_isolated_in_both_directions(self):
+        for good, damaged in (("openai", "gemini"), ("gemini", "openai")):
+            with self.subTest(damaged=damaged):
+                corrupted = {"key": base64.b64encode(b"\xff" * 32).decode(), "baseUrl": self.provider.base + "/stale"}
+                self.secrets._write({damaged: corrupted})
+                blocked = self.api("/api/cloud/settings")[1][damaged]
+                self.assertFalse(blocked["configured"])
+                self.assertEqual(blocked["masked"], "")
+                self.assertNotIn("/stale", blocked["baseUrl"])
+                environment = secrets.token_urlsafe(28)
+                with patch.dict(os.environ, {damaged.upper() + "_API_KEY": environment}):
+                    for _ in range(2):
+                        self.configure(good)
+                        self.assertEqual(self.api("/api/cloud/settings/test", {"provider": good})[0], 200)
+                        snapshot = self.api("/api/cloud/settings")[1]
+                        self.assertEqual(snapshot[damaged]["source"], "env")
+                        self.assertFalse(snapshot[damaged]["customBaseUrl"])
+                        self.assertNotIn(environment, json.dumps(snapshot))
+                        self.assertTrue(self.secrets.credentials(damaged)[0] == environment)
+                        self.assertEqual(self.api("/api/cloud/settings/clear", {"provider": good})[0], 200)
+                        self.assertEqual(self.secrets._read()[damaged], corrupted)
+                    self.assertEqual(self.api("/api/cloud/settings/clear", {"provider": damaged})[1]["source"], "env")
+                self.configure(damaged)
+                self.assertEqual(self.api("/api/cloud/settings/test", {"provider": damaged})[0], 200)
+                self.assertFalse(list(self.secrets.path.parent.glob(".cloud-secrets-*")))
+
+    def test_mock_is_opt_in_and_legacy_numeric_hosts_fail_at_save(self):
+        settings = "/api/cloud/settings/"
+        with patch.dict(os.environ, {"H3_WORKBENCH_TEST_MODE": ""}):
+            self.assertEqual(self.api(settings + "save", {"provider": "openai", "baseUrl": self.provider.base})[1]["code"], "CLOUD_URL")
+        for host in ("0177.0.0.1", "127.1", "2130706433", "0x7f.0.0.1"):
+            with self.subTest(host=host), patch("cloud_provider_secrets.resolve_target") as lookup:
+                result = self.api(settings + "save", {"provider": "openai", "baseUrl": f"https://{host}"})
+                self.assertEqual((result[0], result[1]["code"]), (400, "CLOUD_URL"))
+                lookup.assert_not_called()
+        for netloc in ("localhost", "127.0.0.1"):
+            self.assertEqual(parse_base(f"http://{netloc}:{self.provider.server_port}").hostname, netloc)
+        self.assertEqual(parse_base("https://images.example.org/v1").hostname, "images.example.org")
+        self.configure("openai")
+        _, base = self.secrets.credentials("openai")
+        with patch.dict(os.environ, {"H3_WORKBENCH_TEST_MODE": "0"}):
+            self.assertEqual(self.api(settings + "test", {"provider": "openai"})[1]["code"], "CLOUD_URL")
+            with patch("socket.socket", side_effect=AssertionError("disabled mock must not connect")):
+                with self.assertRaisesRegex(CloudError, "测试模式"):
+                    request_json(base, "/v1/models", "openai", self.key)
+            self.assertEqual(self.api("/api/cloud/settings")[1]["openai"]["baseUrl"], "")
 
     def test_auth_same_origin_and_explicit_token(self):
         route = "/api/cloud/settings"
@@ -242,8 +308,124 @@ class CloudTest(unittest.TestCase):
             self.assertEqual(request_json(base, "/v1/models", "openai", self.key), {})
             dns.assert_called_once()
             transport.return_value.connect.assert_called_once_with(("8.8.8.8", 443))
-            tls.return_value.wrap_socket.assert_called_once_with(transport.return_value, server_hostname="example.invalid")
+            tls.return_value.wrap_socket.assert_called_once_with(transport.return_value, server_hostname="example.invalid", do_handshake_on_connect=False)
             self.assertEqual(client.return_value.request.call_args.args[3]["Host"], "example.invalid")
+
+    def test_cloud_project_accepts_link_above_project_root_only(self):
+        def link(destination, target):
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(destination))
+            else:
+                destination.symlink_to(target, target_is_directory=True)
+
+        nodes = self.prepare("openai", references=True)
+        asset = nodes[0]["data"]["assetPath"]
+        project = self.store.cloud_project(self.project)
+        ancestor = self.root / "trusted-parent-link"
+        link(ancestor, project.parent)
+        through_link = ancestor / project.name
+        with patch.object(self.store, "_project_path", return_value=through_link / "project.json"):
+            self.assertEqual(self.store.cloud_project(self.project), through_link)
+            self.assertEqual(self.store.cloud_image_file(self.project, asset).read_bytes(), (project / asset).read_bytes())
+            with self.assertRaises(StoreError):
+                self.store.cloud_image_file(self.project, "assets/../project.json")
+        root_link = self.root / "project-root-link"
+        link(root_link, project)
+        with patch.object(self.store, "_project_path", return_value=root_link / "project.json"):
+            with self.assertRaises(StoreError):
+                self.store.cloud_project(self.project)
+        for folder in ("assets", "outputs"):
+            with self.subTest(folder=folder):
+                original = project / folder
+                external = self.root / f"outside-{folder}"
+                original.rename(external)
+                link(original, external)
+                try:
+                    with self.assertRaises(StoreError):
+                        self.store.cloud_image_file(self.project, asset)
+                    with self.assertRaises(CloudError):
+                        self.driver._writable(self.project)
+                finally:
+                    original.rmdir() if os.name == "nt" else original.unlink()
+                    external.rename(original)
+        # Assert the project descriptor and the resolved asset itself are also validated.
+        for file in (project / "project.json", project / asset):
+            original_lstat = Path.lstat
+            def tagged(candidate):
+                if candidate == file:
+                    return Mock(st_mode=original_lstat(candidate).st_mode, st_file_attributes=0x400)
+                return original_lstat(candidate)
+            with patch.object(Path, "lstat", tagged), self.assertRaises(StoreError):
+                self.store.cloud_image_file(self.project, asset)
+
+    def test_queued_cancel_never_opens_upstream_and_frees_admitted_slot(self):
+        self.configure("openai")
+        self.prepare("openai")
+        self.service.jobs.slots = 1
+        with patch("cloud_api.threading.Thread") as deferred:
+            job = self.service.jobs.submit(self.project, "cloud", "before-start")
+        self.assertEqual(job["status"], "queued")
+        self.assertEqual(self.api("/api/cloud/cancel", {"jobId": job["id"]})[1]["status"], "cancelled")
+        self.assertFalse(self.service.jobs.busy())
+        scheduled = deferred.call_args.kwargs
+        scheduled["target"](*scheduled["args"])
+        self.assertEqual(self.provider.calls, [])
+        self.assertEqual(self.submit("before-start")[1]["status"], "cancelled")
+        self.assertEqual(self.wait(self.submit()[1])["status"], "done")
+
+    def test_running_cancel_interrupts_real_socket_and_unlocks_shutdown(self):
+        self.configure("openai")
+        self.service.jobs.slots = 1
+        self.driver.timeout = 7
+        for phase in ("headers", "body"):
+            with self.subTest(phase=phase):
+                self.prepare("openai", prompt="Slow response fixture")
+                self.provider.slow_response = phase
+                self.provider.started.clear()
+                self.provider.disconnected.clear()
+                status, job = self.submit()
+                self.assertEqual(status, 202)
+                self.assertTrue(self.provider.started.wait(2))
+                self.assertEqual(self.submit()[0], 429)
+                self.assertEqual(self.api("/api/shutdown", {})[0], 409)
+                start = time.monotonic()
+                self.api("/api/cloud/cancel", {"jobId": job["id"]})
+                self.assertTrue(self.provider.disconnected.wait(2), "real loopback client did not disconnect")
+                self.assertEqual(self.wait(job)["status"], "cancelled")
+                self.assertLess(time.monotonic() - start, 2.5)
+                self.assertEqual(self.api("/api/cloud/cancel", {"jobId": job["id"]})[1]["status"], "cancelled")
+                self.assertFalse(self.service.jobs.busy())
+                project = self.store.cloud_project(self.project)
+                self.assertFalse((project / f"outputs/Cloud_Image_{job['id']}.png").exists())
+                self.assertFalse(list(project.glob(".cloud-image-*")))
+                self.prepare("openai")
+                self.assertEqual(self.wait(self.submit()[1])["status"], "done")
+        self.assertEqual(self.api("/api/shutdown", {})[0], 200)
+
+    def test_published_completion_wins_cancel_race(self):
+        self.configure("openai")
+        self.prepare("openai")
+        published, release = threading.Event(), threading.Event()
+        normal = self.driver.run
+
+        def pause_after_publish(*args):
+            result = normal(*args)
+            published.set()
+            release.wait(3)
+            return result
+
+        with patch.object(self.driver, "run", side_effect=pause_after_publish):
+            job = self.submit()[1]
+            try:
+                self.assertTrue(published.wait(2))
+                self.api("/api/cloud/cancel", {"jobId": job["id"]})
+            finally:
+                release.set()
+            result = self.wait(job)
+        self.assertEqual(result["status"], "done")
+        self.assert_png(result, (8, 8))
+        self.assertEqual(self.api("/api/cloud/cancel", {"jobId": job["id"]})[1]["status"], "done")
 
     def test_openai_generation_and_ordered_multipart(self):
         self.configure("openai", "/v1")

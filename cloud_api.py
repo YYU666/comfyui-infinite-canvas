@@ -9,9 +9,12 @@ import secrets
 import threading
 import uuid
 
-from cloud_provider_secrets import CloudError, environment_keys, redact
+from cloud_provider_secrets import CloudCancellation, CloudError, environment_keys, redact
 from native_cloud_image import IDENTIFIER, invalid, check_text
 from project_store import StoreError
+
+
+ACTIVE_CLOUD_STATES = {"queued", "running"}
 
 
 def strict_local_request(handler):
@@ -33,7 +36,7 @@ class CloudJobs:
 
     def busy(self):
         with self.lock:
-            return any(row[0]["status"] == "running" for row in self.jobs.values())
+            return any(row[0]["status"] in ACTIVE_CLOUD_STATES for row in self.jobs.values())
 
     def submit(self, project_id, node_id, request_id):
         with self.lock:
@@ -41,7 +44,7 @@ class CloudJobs:
             for state, owner, _ in self.jobs.values():
                 if owner == (project_id, node_id, request_id):
                     return dict(state)
-                if state["status"] == "running":
+                if state["status"] in ACTIVE_CLOUD_STATES:
                     if owner[:2] == (project_id, node_id):
                         raise CloudError("CLOUD_BUSY", "此节点已有云端图片任务。", 429)
                     active += 1
@@ -50,11 +53,11 @@ class CloudJobs:
             workflow = self.driver.workflow(project_id, node_id)
             self.driver.preflight({"workflow": workflow, "projectId": project_id, "nodeId": node_id, "requestId": request_id})
             if len(self.jobs) >= 256:
-                oldest = next(key for key, row in self.jobs.items() if row[0]["status"] != "running")
+                oldest = next(key for key, row in self.jobs.items() if row[0]["status"] not in ACTIVE_CLOUD_STATES)
                 del self.jobs[oldest]
             job_id = uuid.uuid4().hex
-            cancel = threading.Event()
-            state = {"id": job_id, "status": "running", "stage": "正在准备云端图片", "progress": 0}
+            cancel = CloudCancellation()
+            state = {"id": job_id, "status": "queued", "stage": "等待启动云端任务", "progress": 0}
             self.jobs[job_id] = (state, (project_id, node_id, request_id), cancel)
             try:
                 threading.Thread(target=self._run, args=(state, project_id, workflow, cancel), daemon=True).start()
@@ -64,6 +67,10 @@ class CloudJobs:
             return dict(state)
 
     def _run(self, state, project_id, workflow, cancel):
+        with self.lock:
+            if state["status"] != "queued":
+                return
+            state.update(status="running", stage="正在准备云端图片")
         published = False
 
         def report(stage, progress):
@@ -91,15 +98,15 @@ class CloudJobs:
             if cancel.is_set() and not published:
                 finished = {"status": "cancelled", "stage": "已取消", "progress": 0}
             state.update(finished)
-            # Completion takes precedence over a cancellation received after the PNG was published.
-            cancel.clear()
 
     def state(self, job_id, *, cancel=False):
         with self.lock:
             if job_id not in self.jobs:
                 raise CloudError("CLOUD_JOB_MISSING", "云端任务已不存在，请重新提交。", 404)
             state, _, signal = self.jobs[job_id]
-            if cancel and state["status"] == "running":
+            if cancel and state["status"] == "queued":
+                state.update(status="cancelled", stage="已取消", progress=0)
+            elif cancel and state["status"] == "running":
                 signal.set()
                 state["stage"] = "正在取消云端任务"
             return dict(state)

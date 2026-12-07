@@ -24,6 +24,7 @@ HOST = re.compile(r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z
 PATH = re.compile(r"(?:/[A-Za-z0-9][A-Za-z0-9._~-]*)*/?")
 KEY = re.compile(r"[!-~]{8,1024}")
 LOOPBACK = {"localhost", "127.0.0.1"}
+NUMERIC_HOST = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)(?:\.(?:[0-9]+|0x[0-9a-f]*))*")
 NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
 SECRET_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{30,}")
 MAX_RESPONSE = 112 * 1024 * 1024
@@ -47,7 +48,11 @@ def environment_keys():
 
 
 def bad_url():
-    return CloudError("CLOUD_URL", "云服务地址须使用公开 HTTPS，或 localhost / 127.0.0.1 的本机 HTTP 测试地址。")
+    return CloudError("CLOUD_URL", "云服务地址须使用公开 HTTPS。仅显式测试模式允许 localhost / 127.0.0.1 的 HTTP 地址。")
+
+
+def allow_http_mock(host):
+    return os.environ.get("H3_WORKBENCH_TEST_MODE") == "1" and host in LOOPBACK
 
 
 def parse_base(value):
@@ -62,14 +67,16 @@ def parse_base(value):
     if (not HOST.fullmatch(host) or not PATH.fullmatch(parsed.path)
             or parsed.netloc.lower() != host + (f":{port}" if port is not None else "")
             or port == 0 or parsed.scheme not in {"http", "https"}
-            or (parsed.scheme == "http" and host not in LOOPBACK)):
+            or (parsed.scheme == "http" and not allow_http_mock(host))):
         raise bad_url()
     if parsed.scheme == "https":
         try:
             ip = ipaddress.ip_address(host)
         except ValueError:
             ip = None
-        if host in LOOPBACK or (ip is not None and not public_ip(ip)):
+        # Match legacy numeric forms without relying on platform-specific inet_aton behavior.
+        if (host in LOOPBACK or (ip is not None and not public_ip(ip))
+                or (ip is None and NUMERIC_HOST.fullmatch(host))):
             raise bad_url()
     return parsed
 
@@ -85,6 +92,8 @@ def public_ip(ip):
 
 def resolve_target(parsed):
     if parsed.scheme == "http":
+        if not allow_http_mock(parsed.hostname):
+            raise bad_url()
         # A hosts-file override cannot move a mock request off this machine.
         return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", parsed.port or 80))]
     rows = socket.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
@@ -165,26 +174,32 @@ class CloudSecrets:
 
     def _credentials(self, provider, rows):
         env, default = provider_config(provider)
+        row = rows.get(provider, {})
+        fallback = os.environ.get(env, "").strip()
+        fallback = fallback if KEY.fullmatch(fallback) else ""
         try:
-            row = rows.get(provider, {})
             saved = row.get("key")
-            api_key = (_windows_protect(base64.b64decode(saved, validate=True), decrypt=True).decode("ascii")
-                       if saved else os.environ.get(env, "").strip())
-            if not KEY.fullmatch(api_key):
-                api_key = ""
-            return api_key, row.get("baseUrl") or default, ("saved" if saved else "env") if api_key else "none"
+            base = row.get("baseUrl")
+            if saved:
+                api_key = _windows_protect(base64.b64decode(saved, validate=True), decrypt=True).decode("ascii")
+                if not KEY.fullmatch(api_key):
+                    raise ValueError()
+                return api_key, base or default, "saved", bool(base)
+            return fallback, base or default, "env" if fallback else "none", bool(base)
         except (OSError, ValueError, TypeError, AttributeError):
-            raise self.storage_error() from None
+            # A damaged row must never redirect the environment key to its saved endpoint.
+            return fallback, default, "env" if fallback else "none", False
 
     def credentials(self, provider):
         with self.lock:
             rows = self._read()
-            key, base, _ = self._credentials(provider, rows)
+            key, base, _, _ = self._credentials(provider, rows)
+            parsed = parse_base(base)
             if redact(base, self.keys(rows)) != base:
                 raise bad_url()
         if not key:
             raise CloudError("CLOUD_KEY_MISSING", "请先配置该云服务商的 API Key。")
-        return key, parse_base(base)
+        return key, parsed
 
     def keys(self, rows=None):
         with self.lock:
@@ -192,10 +207,14 @@ class CloudSecrets:
             return environment_keys() | {key for provider in PROVIDERS if (key := self._credentials(provider, rows)[0])}
 
     def _public(self, provider, rows):
-        key, base, source = self._credentials(provider, rows)
-        safe_url = redact(base, self.keys(rows))
+        key, base, source, custom = self._credentials(provider, rows)
+        try:
+            parse_base(base)
+            safe_url = base if redact(base, self.keys(rows)) == base else ""
+        except CloudError:
+            safe_url = ""
         return {"configured": bool(key), "source": source, "masked": "••••••••" if key else "",
-                "baseUrl": safe_url if safe_url == base else "", "customBaseUrl": bool(rows.get(provider, {}).get("baseUrl"))}
+                "baseUrl": safe_url, "customBaseUrl": custom}
 
     def public(self):
         with self.lock:
@@ -211,7 +230,9 @@ class CloudSecrets:
             if clear:
                 rows.pop(provider, None)
             else:
-                row = rows.setdefault(provider, {})
+                row = rows.get(provider)
+                if not isinstance(row, dict):
+                    row = rows[provider] = {}
                 if base is not None:
                     if base != "":
                         base = parse_base(base).geturl().rstrip("/")
@@ -239,26 +260,74 @@ def endpoint(base, suffix):
     return prefix + ("/" + leaf if prefix.endswith("/" + version) else suffix)
 
 
-def request_json(base, suffix, provider, key, *, data=None, content_type="application/json", timeout=30, limit=MAX_RESPONSE):
+class CloudCancellation:
+    """A job signal with one interruptible provider connection."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.lock = threading.Lock()
+        self.interrupt = None
+
+    def is_set(self):
+        return self.event.is_set()
+
+    def set(self):
+        with self.lock:
+            if self.is_set():
+                return
+            self.event.set()
+            interrupt = self.interrupt
+        if interrupt:
+            interrupt()
+
+    def bind(self, interrupt):
+        with self.lock:
+            self.interrupt = interrupt
+            cancelled = self.is_set()
+        if interrupt and cancelled:
+            interrupt()
+
+
+def request_json(base, suffix, provider, key, *, data=None, content_type="application/json",
+                 timeout=30, limit=MAX_RESPONSE, cancel=None):
     """Open one direct socket to a vetted address. TLS still verifies the original hostname."""
     connection = http.client.HTTPConnection(base.hostname, base.port, timeout=timeout)
     transport = None
-    watchdog = None
+    transport_lock = threading.Lock()
     expired = threading.Event()
     deadline = time.monotonic() + timeout
 
-    def interrupt():
-        expired.set()
-        try:
-            transport.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+    def interrupt_socket():
+        with transport_lock:
+            if transport is not None:
+                try:
+                    transport.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    transport.close()
 
+    def expire():
+        expired.set()
+        interrupt_socket()
+
+    def check():
+        if cancel is not None and cancel.is_set():
+            raise CloudError("CLOUD_CANCELLED", "已取消云端任务。", 409)
+        if expired.is_set() or time.monotonic() >= deadline:
+            raise CloudError("CLOUD_TIMEOUT", "云服务请求超时，请稍后重试。", 504)
+
+    watchdog = threading.Timer(timeout, expire)
+    watchdog.daemon = True
+    watchdog.start()
     try:
+        if cancel is not None:
+            cancel.bind(interrupt_socket)
+        check()
         last_error = None
         for family, socktype, proto, _, address in resolve_target(base):
-            transport = socket.socket(family, socktype, proto)
-            transport.settimeout(max(0.001, deadline - time.monotonic()))
+            with transport_lock:
+                check()
+                transport = socket.socket(family, socktype, proto)
+                transport.settimeout(max(0.001, deadline - time.monotonic()))
             try:
                 transport.connect(address)
                 break
@@ -267,15 +336,15 @@ def request_json(base, suffix, provider, key, *, data=None, content_type="applic
                 transport.close()
         else:
             raise last_error
-        if time.monotonic() >= deadline:
-            raise TimeoutError()
-        transport.settimeout(max(0.001, deadline - time.monotonic()))
+        check()
         if base.scheme == "https":
-            transport = ssl.create_default_context().wrap_socket(transport, server_hostname=base.hostname)
+            context = ssl.create_default_context()
+            with transport_lock:
+                check()
+                transport = context.wrap_socket(transport, server_hostname=base.hostname, do_handshake_on_connect=False)
+            transport.do_handshake()
+            check()
         connection.sock = transport
-        watchdog = threading.Timer(max(0.001, deadline - time.monotonic()), interrupt)
-        watchdog.daemon = True
-        watchdog.start()
         headers = {"Accept": "application/json", "Connection": "close"}
         headers.update({"Authorization": f"Bearer {key}"} if provider == "openai" else {"x-goog-api-key": key})
         if data is not None:
@@ -284,8 +353,10 @@ def request_json(base, suffix, provider, key, *, data=None, content_type="applic
                 data = json.dumps(data, ensure_ascii=False).encode("utf-8")
         # Explicit Host is required because TLS wraps a numeric address.
         headers["Host"] = base.netloc
+        check()
         connection.request("POST" if data is not None else "GET", endpoint(base, suffix), data, headers)
         with connection.getresponse() as response:
+            check()
             status = response.status
             if status in {401, 403}:
                 raise CloudError("CLOUD_AUTH", "云服务鉴权失败，请检查 API Key 和权限。", 502)
@@ -294,22 +365,24 @@ def request_json(base, suffix, provider, key, *, data=None, content_type="applic
             if not 200 <= status < 300:
                 raise CloudError("CLOUD_UPSTREAM", "云服务拒绝了请求，请检查模型和配置。", 502)
             raw = response.read(limit + 1)
-            if expired.is_set():
-                raise TimeoutError()
+            check()
             if len(raw) > limit:
                 raise ValueError()
             return json.loads(raw)
     except CloudError:
         raise
     except TimeoutError:
+        check()
         raise CloudError("CLOUD_TIMEOUT", "云服务请求超时，请稍后重试。", 504) from None
     except (OSError, http.client.HTTPException, UnicodeError, ValueError, RecursionError):
-        if expired.is_set():
-            raise CloudError("CLOUD_TIMEOUT", "云服务请求超时，请稍后重试。", 504) from None
+        check()
         raise CloudError("CLOUD_RESPONSE", "无法读取云服务响应，请检查连接和配置。", 502) from None
     finally:
-        if watchdog:
-            watchdog.cancel()
-        connection.close()
-        if transport:
-            transport.close()
+        watchdog.cancel()
+        if cancel is not None:
+            cancel.bind(None)
+        with transport_lock:
+            connection.close()
+            if transport is not None:
+                transport.close()
+                transport = None

@@ -815,15 +815,19 @@ class ProjectStore:
 
     def cloud_project(self, project_id, *, writable=False):
         path = self._project_path(project_id).absolute()
-        for parent in reversed(path.parents):
-            plain_project_path(parent, directory=True)
+        project = plain_project_path(path.parent, directory=True)
         plain_project_path(path)
+        for name in ("assets", "outputs"):
+            try:
+                plain_project_path(project / name, directory=True)
+            except FileNotFoundError:
+                pass  # Legacy projects can create these folders on demand.
         if writable:
             self._require_writable(path)
             with self._locks_guard:
                 if (path.parent / ".lock", self.owner_id) not in self._held:
                     raise StoreError("READ_ONLY", "请先打开可写的项目画布。", 403)
-        return path.parent
+        return project
 
     def cloud_image_file(self, project_id, relative):
         project = self.cloud_project(project_id)

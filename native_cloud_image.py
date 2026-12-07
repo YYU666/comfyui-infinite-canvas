@@ -134,8 +134,9 @@ class CloudImage:
     def _canvas(self, project_id):
         check_text(project_id, 104, pattern=PROJECT)
         try:
+            self.store.cloud_project(project_id)
             return self.store.get(project_id)["canvas"]
-        except StoreError:
+        except (OSError, StoreError):
             raise invalid("找不到当前项目。") from None
 
     def _writable(self, project_id):
@@ -245,7 +246,8 @@ class CloudImage:
             payload = {"contents": [{"parts": [{"text": workflow["prompt"]}, *map(inline, images)]}],
                        "generationConfig": {"responseModalities": ["IMAGE", "TEXT"],
                                             "imageConfig": {"aspectRatio": workflow["ratio"], "imageSize": workflow["size"]}}}
-        response = self.http(base, suffix, provider, key, data=payload, content_type=content_type, timeout=self.timeout)
+        response = self.http(base, suffix, provider, key, data=payload, content_type=content_type,
+                             timeout=self.timeout, cancel=cancel)
         if cancel.is_set():
             return {}
         try:
@@ -271,10 +273,15 @@ class CloudImage:
                 image.save(stream, format="PNG")
                 stream.flush()
                 os.fsync(stream.fileno())
-            if not publish(temporary, folder / filename):
+            target = self._writable(project_id) / filename
+            try:
+                plain_project_path(target)
+            except FileNotFoundError:
+                pass
+            if not publish(temporary, target):
                 return {}
             temporary = None
-        except OSError:
+        except (OSError, StoreError):
             raise CloudError("CLOUD_OUTPUT", "无法保存云端图片。", 500) from None
         finally:
             if temporary:

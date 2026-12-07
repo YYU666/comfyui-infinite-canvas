@@ -1126,7 +1126,7 @@ export function registerCanvasMcp(latest, { context = document.modelContext, sta
           nodeId: nodeIdProperty, assetPath: { type: 'string' }, requirements: { type: 'string' },
           provider: { type: 'string', enum: Object.keys(CLOUD_PROVIDERS) }, model: { type: 'string' },
         }, ['requirements']),
-        annotations: { readOnlyHint: true, untrustedContentHint: true },
+        annotations: { untrustedContentHint: true },
         execute: respond(async ({ nodeId, assetPath, requirements, provider, model }) => {
           if (Boolean(nodeId) === Boolean(assetPath)) throw new Error('请提供一个图片节点或一条项目素材路径。');
           if (nodeId) getNode(nodeId);

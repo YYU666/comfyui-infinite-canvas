@@ -16,10 +16,22 @@ const projects = path.join(temporary, 'projects');
 const key = randomUUID();
 const sample = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ipwAAAABJRU5ErkJggg==';
 const calls = [];
+const holds = new Map();
 const mock = createServer(async (request, response) => {
   const body = [];
   for await (const chunk of request) body.push(chunk);
   calls.push({ method: request.method, url: request.url, body: Buffer.concat(body).toString('utf8') });
+  if (request.url === '/v1/images/generations') {
+    const prompt = JSON.parse(calls.at(-1).body).prompt;
+    const hold = holds.get(prompt);
+    if (hold) {
+      await new Promise(resolve => {
+        hold.release = resolve;
+        response.once('close', () => { hold.disconnected = true; resolve(); });
+      });
+      if (response.destroyed) return;
+    }
+  }
   const review = JSON.stringify({ pass: true, score: 93, issues: [], suggestedPromptFix: '调整光线', summary: '可用' });
   const image = { inlineData: { mimeType: 'image/png', data: sample } };
   let result;
@@ -79,10 +91,27 @@ try {
   const page = await context.newPage();
   const pageErrors = [];
   page.on('pageerror', error => pageErrors.push(error.message));
+  await page.addInitScript(() => {
+    window.cloudTools = {};
+    Object.defineProperty(document, 'modelContext', {
+      value: { registerTool: tool => { window.cloudTools[tool.name] = tool.annotations || {}; } },
+    });
+    const schedule = window.setTimeout.bind(window);
+    window.setTimeout = (callback, delay, ...args) => {
+      if (window.holdCloudDebounce && delay === 400) {
+        window.blockedCloudDebounces = (window.blockedCloudDebounces || 0) + 1;
+        return schedule(callback, 60_000, ...args);
+      }
+      return schedule(callback, delay, ...args);
+    };
+  });
   await page.route('**/*', route => route.request().url().startsWith(base + '/') ? route.continue() : route.abort());
   await page.goto(base);
   await page.locator('.project-open').click();
-  await page.getByRole('button', { name: '云服务设置', exact: true }).click();
+  const settingsButton = page.getByRole('button', { name: '云服务设置', exact: true });
+  await settingsButton.locator('svg.lucide-cloud').waitFor();
+  assert.equal(await settingsButton.locator('svg.lucide-settings-2').count(), 0);
+  await settingsButton.click();
   const settings = page.getByRole('dialog', { name: '云服务设置' });
   for (const name of ['OpenAI', 'Google Gemini']) {
     const form = settings.locator('form').filter({ has: page.getByRole('heading', { name, exact: true }) });
@@ -98,9 +127,25 @@ try {
   await page.locator('.react-flow__pane').click({ button: 'right', position: { x: 200, y: 100 } });
   await page.getByRole('button', { name: /云端图片生成/ }).click();
   const card = page.locator('.cloud-image-node').first();
-  await card.getByLabel('提示词').fill('Synthetic UI generation');
-  await card.getByRole('button', { name: '生成云端图片' }).click();
   const projectRoute = `/api/projects/${project.id}`;
+  const firstPrompt = 'Synthetic UI generation';
+  const firstHold = {};
+  holds.set(firstPrompt, firstHold);
+  await card.getByLabel('提示词').fill(firstPrompt);
+  await page.evaluate(() => { window.holdCloudDebounce = true; });
+  const accepted = page.waitForResponse(response => response.url().endsWith('/api/cloud/generate-image') && response.status() === 202);
+  const checkpoint = page.waitForResponse(response => response.url() === base + projectRoute && response.request().method() === 'PUT'
+    && response.ok() && response.request().postDataJSON().canvas.nodes.some(node => node.data.cloudJobId));
+  await card.getByRole('button', { name: '生成云端图片' }).click();
+  const firstJob = await (await accepted).json();
+  const savedCheckpoint = await (await checkpoint).json();
+  assert.ok(savedCheckpoint.canvas.nodes.some(node => node.data.cloudJobId === firstJob.id), 'job id must survive a real saved revision');
+  assert.ok(await page.evaluate(() => window.blockedCloudDebounces > 0), 'normal save debounce was deliberately prevented from running');
+  await page.reload({ waitUntil: 'commit' });
+  await page.waitForRequest(request => request.url().endsWith('/api/cloud/job')
+    && request.postDataJSON()?.jobId === firstJob.id);
+  await until(() => firstHold.release);
+  firstHold.release();
   const first = await until(async () => {
     const saved = await api(projectRoute);
     return saved.canvas.nodes.find(node => node.type === 'media' && node.data.cloudReceipt?.provider === 'openai');
@@ -111,7 +156,11 @@ try {
   assert.equal(Buffer.from(await image.arrayBuffer()).subarray(1, 4).toString(), 'PNG');
   const current = await until(async () => {
     try { return await api(`/api/agent/canvas/current?projectId=${project.id}`); }
-    catch (error) { if (error.code === 'NO_VISIBLE_CANVAS') return null; throw error; }
+    catch (error) {
+      // A reload can briefly leave the old page's lease alongside this page.
+      if (['NO_VISIBLE_CANVAS', 'AMBIGUOUS_CANVAS'].includes(error.code)) return null;
+      throw error;
+    }
   });
   async function command(tool, args) {
     const opId = randomUUID();
@@ -136,16 +185,48 @@ try {
   const review = await command('canvas_cloud_review_image', { nodeId: settled.resultNode.id, provider: 'gemini', requirements: '检查图像' });
   assert.equal(review.pass, true);
   assert.equal(review.score, 93);
+  assert.deepEqual(await page.evaluate(() => window.cloudTools.canvas_cloud_review_image), { untrustedContentHint: true });
   assert.equal(calls.filter(call => call.url === '/v1/images/generations').length, 1);
   assert.equal(calls.filter(call => call.url === '/v1beta/models/gemini-3-pro-image:generateContent').length, 1);
   assert.match(calls.find(call => call.url.includes('gemini-3-pro-image')).body, /inlineData/);
+  const latePrompt = 'Synthetic save failure with upstream waiting';
+  const lateHold = {};
+  holds.set(latePrompt, lateHold);
+  const { node: late } = await command('canvas_create_node', { preset: 'cloud_image', prompt: latePrompt, x: 120, y: 500, focus: true });
+  let refusedJobId;
+  await page.route(base + projectRoute, async route => {
+    const request = route.request();
+    const candidate = request.method() === 'PUT' && request.postDataJSON().canvas.nodes.find(item => item.id === late.id)?.data.cloudJobId;
+    if (candidate && !refusedJobId) {
+      refusedJobId = candidate;
+      return route.fulfill({ status: 503, json: { code: 'FIXTURE_SAVE_FAILURE', message: 'Fixture write failed' } });
+    }
+    return route.fallback();
+  });
+  const lateCard = page.locator(`[data-id="${late.id}"] .cloud-image-node`);
+  await lateCard.getByRole('button', { name: '生成云端图片' }).click();
+  await page.getByText(/云端任务已提交，当前页面仍会查询结果/).waitFor();
+  assert.ok(refusedJobId);
+  await until(() => lateHold.release);
+  await assert.rejects(api('/api/shutdown', {}), { code: 'CLOUD_BUSY' });
+  await lateCard.getByRole('button', { name: '取消云端生成' }).click();
+  await until(() => lateHold.disconnected, 3000);
+  await lateCard.getByRole('status').filter({ hasText: '已取消' }).waitFor();
+  assert.equal((await api('/api/cloud/job', { jobId: refusedJobId })).status, 'cancelled');
+  await page.getByRole('button', { name: '重试保存', exact: true }).click();
+  await until(async () => (await api(projectRoute)).canvas.nodes.some(item => item.id === late.id && item.data.status === 'cancelled' && item.data.cloudJobId === refusedJobId));
+  await command('canvas_delete_node', { nodeId: late.id });
+  assert.ok(!(await api(projectRoute)).canvas.nodes.some(item => item.id === late.id));
   assert.equal(context.pages().length, 1);
   assert.deepEqual((await api('/api/queue')).jobs, []);
   assert.deepEqual(pageErrors, []);
   assert.ok(!logs.includes(key), 'Fixture credential leaked to server logs.');
-  console.log('CLOUD_IMAGE_UI_OK BYOK save/mask/test, UI generation, page-bridge CRUD/connect/generate/wait/review, PNG and queue independence');
+  assert.equal((await api('/api/shutdown', {})).ok, true);
+  base = null;
+  console.log('CLOUD_IMAGE_UI_OK cloud icon, BYOK, immediate job checkpoint and reload, page bridge and review annotation, failed checkpoint recovery, cancel disconnect, deletion and shutdown');
 } finally {
   await browser?.close();
+  for (const hold of holds.values()) hold.release?.();
   if (base) spawnSync(python, ['stop.py'], { cwd: root, env, timeout: 15000 });
   if (backend.exitCode === null) backend.kill();
   for (let attempt = 0; attempt < 30 && backend.exitCode === null; attempt += 1) await pause(100);

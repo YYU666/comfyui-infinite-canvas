@@ -110,12 +110,12 @@ export class AutoSaveController {
   _schedule(delay) {
     if (this.disposed || this.inflight || this.failure || this.suspended) return;
     if (this.timer !== null) this.cancel(this.timer);
-    this.timer = this.schedule(() => { this.timer = null; this._begin(); }, delay);
+    this.timer = this.schedule(() => { this.timer = null; this._begin(); }, this.forceFlush ? 0 : delay);
   }
 
   async _begin() {
     if (this.disposed || this.inflight || this.failure || this.suspended) return;
-    if (!this.hasUnsaved()) { this._resolveIdle(); return; }
+    if (!this.hasUnsaved()) { this.forceFlush = false; this._resolveIdle(); return; }
     const wait = this.minIntervalMs - (this.now() - this.lastWrite);
     if (!this.forceFlush && wait > 0) { this._schedule(wait); return; }
     this.forceFlush = false;

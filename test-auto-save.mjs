@@ -111,6 +111,36 @@ function canvas(progress = 0, status = 'running') {
 }
 
 {
+  const clock = fakeClock();
+  const writes = [];
+  let release;
+  const controller = new AutoSaveController({
+    name: '云端任务编号', canvas: canvas(), write: async (snapshot) => {
+      writes.push(snapshot.canvas.nodes[1].data);
+      if (writes.length === 1) await new Promise(resolve => { release = resolve; });
+    },
+    now: clock.now, schedule: clock.schedule, cancel: clock.cancel,
+  });
+  const first = canvas(0, 'uploading');
+  controller.observe('云端任务编号', first);
+  const firstSave = controller.flush();
+  await clock.advance(0);
+  const accepted = canvas(0, 'queued');
+  accepted.nodes[1].data.cloudJobId = 'accepted-job';
+  controller.observe('云端任务编号', accepted);
+  const acceptedSave = controller.flush();
+  assert.equal(writes.length, 1, 'an explicit flush must not overlap an older write');
+  release();
+  await clock.advance(0);
+  await clock.advance(0);
+  await Promise.all([firstSave, acceptedSave]);
+  assert.deepEqual(writes.map(data => data.cloudJobId), [undefined, 'accepted-job']);
+  assert.equal(clock.now(), 0, 'the trailing explicit flush bypasses debounce and minimum write interval');
+  assert.equal(controller.hasUnsaved(), false);
+  console.log('AUTO_SAVE_CLOUD_JOB_ID_OK immediateTrailingFlush=true singleFlight=true');
+}
+
+{
   const runtime = autoSaveSignatures('签名', canvas(10));
   const progressed = autoSaveSignatures('签名', canvas(20));
   assert.equal(runtime.editing, progressed.editing);
