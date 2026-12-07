@@ -1,4 +1,9 @@
-# Refmuse 本地工作台 v1.2.2
+# Refmuse 本地工作台 v1.2.3
+
+- 支持 ComfyUI v0.47.4 注册的 HappyWan 合作云视频节点，包括文生/多参考、首尾帧、视频编辑和延长。工作区预算和上游限流显示相应的消息。
+- 节点库可导入 ComfyUI 1.0 与 0.4 界面工作流 JSON。BiRefNet-v2 和 YuE2 38 层支持取决于后台版本。 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)
+
+## v1.2.2 · ComfyUI 兼容
 
 - 根据连接实例公布的能力适配 ComfyUI v0.47.0 和 2026-12-06 的公开主线。后台重启后，模型和节点检查会更新。
 - 画布新增 BiRefNet-v2 智能抠图，输出透明 PNG 与前景蒙版。长视频可以启用 H3 窗口采样，顺序参数随已连接的 ComfyUI 能力启用。导入本地文本工作流可显示流式预览和最终文本。 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)

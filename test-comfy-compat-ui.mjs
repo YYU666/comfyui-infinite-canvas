@@ -63,6 +63,7 @@ try {
   assert.equal(prepareVideo.status, 0, prepareVideo.stderr || String(prepareVideo.error || ''));
   const video = { mime: 'video/mp4', bytes: await readFile(videoFile) };
   for (const name of ['reference.mp4', 'H3_Workbench_main.mp4', 'H3_Workbench_tag.mp4', 'H3_Workbench_legacy.mp4']) mock.views.set(name, video);
+  mock.views.set('HappyWan_Fixture.mp4', video);
 
   const instance = await until('isolated workbench', async () => {
     try { return JSON.parse(await readFile(path.join(runtime, 'instance.json'), 'utf8')); }
@@ -183,6 +184,59 @@ try {
   }
   await runH3('main');
 
+  await page.locator('.dock-add').click();
+  await page.getByRole('button', { name: /HappyWan 文生视频/ }).click();
+  const happyCard = page.locator('.react-flow__node').filter({ has: page.getByLabel('HappyWan 提示词') });
+  const happyId = await happyCard.getAttribute('data-id');
+  assert.ok(happyId);
+  assert.match(await happyCard.textContent(), /合作云 API.*Comfy 登录并使用积分/);
+  assert.equal(await happyCard.getByLabel('分辨率').inputValue(), '720P');
+  await happyCard.getByLabel('HappyWan 提示词').fill('Pure CPU text-to-video fixture');
+  await happyCard.getByLabel('云端型号').selectOption('happywan-prime');
+  await happyCard.getByLabel('时长（秒）').selectOption('auto');
+  const happyTask = await submit(happyId);
+  assert.equal(happyTask.prompt.happywan.class_type, 'HappyWanReferenceToVideoApi');
+  assert.equal(Object.keys(happyTask.prompt).length, 3);
+  assert.equal(happyTask.prompt.happywan.inputs['model.duration'], 'auto');
+  assert.equal(happyTask.prompt.happywan.inputs.model, 'happywan-prime');
+  assert.deepEqual(happyTask.extra_data, undefined);
+  mock.finish(happyTask, { save_video: { images: [file('HappyWan_Fixture.mp4')] }, save_last_frame: { images: [file('subject.png')] } });
+  await waitForNode(happyId);
+  const happyState = await call('canvas_get_state');
+  for (const [name, handle] of [['HappyWan_Fixture.mp4', 'video'], ['subject.png', 'image']]) {
+    const found = happyState.nodes.find(node => node.name === name && happyState.edges.some(edge => edge.source === happyId && edge.sourceHandle === handle && edge.target === node.id));
+    assert.ok(found?.media.url, `HappyWan should deliver ${handle}`);
+  }
+  const markup = '<img src="/untrusted-fixture" onerror="window.untrustedComfyMarkup = true"> Workspace budget reached.';
+  const refused = await submit(happyId);
+  mock.fail(refused, { exception_type: 'builtins.Exception', exception_message: `${markup}\n` });
+  await happyCard.getByRole('alert').waitFor();
+  assert.equal(await happyCard.getByRole('alert').textContent(), markup);
+  assert.equal(await happyCard.getByRole('alert').locator('img').count(), 0);
+  assert.equal(await page.evaluate(() => window.untrustedComfyMarkup), undefined);
+  const limited = await submit(happyId);
+  mock.fail(limited, { exception_type: 'comfy_api_nodes.util.exceptions.ApiServerError', exception_message: 'Rate Limit Exceeded: The server at https://api.example.invalid rate-limited this request, then the connection to it failed.\n' });
+  await happyCard.getByText('请求限流', { exact: true }).waitFor();
+
+  const displayNode = (id, type, extra = {}) => ({ id, type, pos: [0, 0], size: [260, 80], flags: {}, mode: 0, order: id, properties: {}, ...extra });
+  for (const version of [1, 0.4]) {
+    const graph = {
+      version, ...(version === 1 ? { state: { lastNodeId: 4, lastLinkId: 1, lastGroupId: 0, lastRerouteId: 0 } } : { last_node_id: 4, last_link_id: 1 }),
+      nodes: [displayNode(1, 'LoadImage', { outputs: [{ name: 'IMAGE', type: 'IMAGE', links: [1] }], widgets_values: ['subject.png'] }),
+        displayNode(2, 'SaveImage', { inputs: [{ name: 'images', type: 'IMAGE', link: 1 }], widgets_values: ['fixture'] }),
+        displayNode(3, 'MarkdownNote', { widgets_values: ['**CPU fixture**'] })],
+      links: version === 1 ? [{ id: 1, origin_id: 1, origin_slot: 0, target_id: 2, target_slot: 0, type: 'IMAGE' }] : [[1, 1, 0, 2, 0, 'IMAGE']],
+    };
+    const accepted = await request('/api/extensions/import', graph, { 'X-Filename': `ui-format-${version}.json` });
+    assert.deepEqual(Object.keys(accepted.nodes[0].workflow), ['1', '2']);
+    assert.deepEqual(accepted.nodes[0].workflow['2'].inputs.images, ['1', 0]);
+    await assert.rejects(() => request('/api/extensions/import', { ...graph, links: [[1, 1, 0, 99, 0, 'IMAGE']] }), { code: 'WORKFLOW_UI_INVALID' });
+  }
+  const doctor = await request('/api/doctor', {});
+  const probe = doctor.checks.find(check => check.id === 'nodes');
+  assert.equal(probe.happyWanRegistered.length, 4);
+  assert.match(probe.detail, /YuE2 38 层需包含 cc0fe986ca/);
+
   const text = (await call('canvas_create_extension', { digest: imported.digest, nodeDefinitionId: 'workflow', x: 430, y: 920 })).node.id;
   const textPrompt = await submit(text);
   await until('WebSocket client match', () => mock.hasSocket(textPrompt));
@@ -230,6 +284,11 @@ try {
   assert.equal(mock.submissions.length, count);
   mock.change('legacy');
   await runH3('legacy');
+  await call('canvas_focus_node', { nodeId: happyId });
+  await page.locator('.dock-add').click();
+  await happyCard.getByText(/未注册所需 HappyWan/).waitFor();
+  assert.equal(await page.getByRole('button', { name: /HappyWan 视频编辑/ }).count(), 0);
+  assert.equal(await happyCard.getByLabel('运行 HappyWan').isDisabled(), true);
 
   const saved = await request(`/api/projects/${project.id}`);
   assert.ok(saved.canvas.nodes.some(node => node.id === mask.id && node.data.url));
@@ -237,7 +296,7 @@ try {
   assert.equal(JSON.stringify(saved.canvas).includes('初步文本'), false);
   assert.equal(context.pages().length, 1);
   assert.deepEqual(pageErrors, []);
-  console.log('COMFY_COMPAT_UI_OK main/v0.47.0/legacy, instance replacement and cache, foreground/mask pixels and links, H3 fields, lazy/stream/final, persisted single visible canvas');
+  console.log('COMFY_COMPAT_UI_OK release/master/legacy, instance/cache, mask pixels/links, H3 windows, lazy/text, HappyWan outputs/cloud/degrade, budget/rate, versioned workflow imports, doctor');
 } finally {
   if (browser) await browser.close();
   if (base) await request('/api/shutdown', {}).catch(() => {});

@@ -7,6 +7,27 @@ const combo = (options, defaultValue = options[0]) => ['COMBO', { options, defau
 const dynamic = (options) => ['COMFY_DYNAMICCOMBO_V3', { options: options.map(([key, required = {}]) => ({ key, inputs: { required } })) }];
 const node = (required, output = [], optional = {}) => ({ input: { required, optional }, output });
 const match = ['COMFY_MATCHTYPE_V3', { template: { template_id: 'input_type', allowed_types: 'IMAGE,MASK' } }];
+const autogrow = (label, kind, count, first = 1) => ['COMFY_AUTOGROW_V3', { template: {
+  input: { required: { [`reference_${label}`]: input(kind) } }, min: 0,
+  names: Array.from({ length: count }, (_, index) => label + (index + first)),
+} }];
+
+function partnerDefinitions() {
+  const common = { prompt: input('STRING', ''), resolution: combo(['480P', '720P', '1080P'], '720P'), audio: input('BOOLEAN', true), seed: input('INT', 42), watermark: input('BOOLEAN', false) };
+  const ratio = combo(['adaptive', '16:9', '9:16', '1:1', '4:3', '3:4', '21:9']);
+  const duration = combo(['auto', ...Array.from({ length: 44 }, (_, index) => String(index + 2))], '5');
+  const refs = { reference_images: autogrow('image', 'IMAGE', 50), reference_videos: autogrow('video', 'VIDEO', 10), reference_audios: autogrow('audio', 'AUDIO', 10) };
+  const partner = (fields, optional = {}) => ({
+    ...node({ model: ['COMFY_DYNAMICCOMBO_V3', { options: ['happywan', 'happywan-prime'].map(key => ({ key, inputs: { required: { ...common, ...fields }, optional } })) }] }, ['VIDEO', 'IMAGE']),
+    api_node: true, output_name: ['VIDEO', 'last_frame'],
+  });
+  return {
+    HappyWanReferenceToVideoApi: partner({ ...refs, ratio, duration }),
+    HappyWanImageToVideoApi: partner({ ratio, duration }, { first_frame: input('IMAGE'), last_frame: input('IMAGE') }),
+    HappyWanVideoEditApi: partner({ ...refs, video: input('VIDEO'), reference_videos: autogrow('video', 'VIDEO', 9, 2) }),
+    HappyWanVideoExtendApi: partner({ video: input('VIDEO'), duration }),
+  };
+}
 export const BIREfNET = 'birefnet_v2_dis5k_bf16.safetensors';
 export const KREA = { unet: 'Krea2-MuseByStable_v30Turbo_fp8.safetensors', clip: 'qwen3vl_4b_fp8_scaled.safetensors', vae: 'qwen_image_vae.safetensors' };
 
@@ -44,6 +65,9 @@ export function comfyMockDefinitions(profile, { models = true, maskMatch = profi
     model: input('MODEL'), context_length: input('INT', 124), context_overlap: input('INT', 39), fuse_method: combo(['pyramid']), freenoise: input('BOOLEAN', true), split_conds_to_windows: input('BOOLEAN', false),
   }, ['MODEL'], current ? { sequential_steps: input('INT', 0), carry_frames: input('INT', 5) } : {});
   for (const name of ['ConditioningZeroOut', 'EmptyLatentImage', 'KSampler', 'VAEDecode', 'CreateVideo', 'LoadVideo', 'GetVideoComponents', 'MiniMaxH3SigmaShift', 'MiniMaxH3ImageToVideo', 'MiniMaxH3ReferenceToVideo', 'BasicGuider', 'RandomNoise', 'KSamplerSelect', 'BasicScheduler', 'SamplerCustomAdvanced', 'VAEDecodeAudio']) definitions[name] = node({});
+  definitions.LoadVideo = node({ file: combo(['reference.mp4']) }, ['VIDEO']);
+  definitions.LoadAudio = node({ audio: combo(['reference.wav']) }, ['AUDIO']);
+  if (!legacy) Object.assign(definitions, partnerDefinitions());
   return definitions;
 }
 
@@ -150,6 +174,9 @@ export async function startComfyMock(initial = 'main') {
     hasSocket(submission) { return sockets.has(submission.client_id); },
     finish(submission, outputs) {
       history[submission.promptId] = { outputs, status: { status_str: 'success', completed: true } };
+    },
+    fail(submission, data) {
+      history[submission.promptId] = { outputs: {}, status: { status_str: 'error', completed: false, messages: [['execution_error', data]] } };
     },
     close() {
       for (const socket of sockets.values()) socket.destroy();

@@ -23,6 +23,9 @@ MAX_EXPANDED = 128 * 1024 * 1024
 IDENTIFIER = re.compile(r"^[A-Za-z0-9_.-]+$")
 NODE_ID = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 FORBIDDEN = {"__proto__", "prototype", "constructor"}
+MEDIA_LOADERS = {"LoadImage": ("image", "image", "input.png"), "LoadVideo": ("video", "file", "input.mp4"),
+                 "LoadAudio": ("audio", "audio", "input.wav")}
+MEDIA_SAVERS = {"SaveImage", "SaveGLB", "SaveVideo"}
 
 
 class ExtensionError(ValueError):
@@ -106,6 +109,7 @@ def validate_workflow(workflow):
 
 def validate_definition(definition, workflow, expected_id):
     validate_workflow(workflow)
+    loaders = {"LoadImage": MEDIA_LOADERS["LoadImage"]} if "execution" in definition else MEDIA_LOADERS
     internal = set()
     if "execution" in definition:
         from extension_stages import internal_inputs
@@ -119,7 +123,7 @@ def validate_definition(definition, workflow, expected_id):
     for port in definition["inputs"]:
         require(isinstance(port, dict) and identifier(port.get("id")) and port["id"] not in inputs, "输入端口身份无效或重复。")
         display_fields(port)
-        require(port.get("type") == "image" and port.get("list", False) is False, "首版仅支持单张图像输入端口；可声明多个端口。", "EXTENSION_UNSUPPORTED")
+        require(port.get("type") in tuple(spec[0] for spec in loaders.values()) and port.get("list", False) is False, "每个输入端口只支持一个对应类型的素材。", "EXTENSION_UNSUPPORTED")
         dual_body = isinstance(definition.get("execution"), dict) and (definition["execution"].get("version") == 3 and port["id"] == "image_body" or definition["execution"].get("version") in (4, 5) and port["id"] in ("image_body", "image_back"))
         require(port.get("required", True) is True or dual_body, "首版不支持可选图像端口。", "EXTENSION_UNSUPPORTED")
         inputs[port["id"]] = port
@@ -153,18 +157,20 @@ def validate_definition(definition, workflow, expected_id):
         require(node_id in workflow and field in workflow[node_id]["inputs"], "绑定目标字段不存在。")
         require((node_id, field) not in targets and not isinstance(workflow[node_id]["inputs"][field], list), "绑定字段重复或覆盖工作流连接。")
         require((node_id, field) not in internal, "阶段内部图片不能绑定外部输入或参数。")
-        require(not (workflow[node_id]["class_type"] in {"SaveImage", "SaveGLB"} and field == "filename_prefix"), "输出文件名前缀由工作台安全生成。")
+        cls = workflow[node_id]["class_type"]
+        require(not (cls in MEDIA_SAVERS and field == "filename_prefix"), "输出文件名前缀由工作台安全生成。")
+        loader = loaders.get(cls)
         if kind == "input":
-            require(workflow[node_id]["class_type"] == "LoadImage" and field == "image", "首版图像端口必须绑定 LoadImage.image。", "EXTENSION_UNSUPPORTED")
+            require(loader and (inputs[source]["type"], field) == loader[:2], "素材端口必须绑定对应的 ComfyUI 加载器。", "EXTENSION_UNSUPPORTED")
         else:
-            require(not (workflow[node_id]["class_type"] == "LoadImage" and field == "image"), "LoadImage.image 必须绑定画布图像端口，不能绑定参数。")
+            require(not loader or field != loader[1], "素材加载字段必须绑定画布端口。")
         targets.add((node_id, field))
         sources.add((kind, source))
     require(all(("input", k) in sources for k in inputs) and all(("parameter", k) in sources for k in properties), "存在未绑定的输入或参数。")
-    require(all((node_id, "image") in targets | internal for node_id, node in workflow.items() if node["class_type"] == "LoadImage"), "所有 LoadImage 必须绑定画布图像端口。")
+    require(all((node_id, loaders[node["class_type"]][1]) in targets | internal for node_id, node in workflow.items() if node["class_type"] in loaders), "所有素材加载器必须绑定画布端口。")
     output_ids = set()
     require(definition["outputs"], "节点必须声明图片、GLB 或文本输出。")
-    exporters = {"image": {"SaveImage", "PreviewImage"}, "model": {"SaveGLB"}, "text": {"PreviewAny"}}
+    exporters = {"image": {"SaveImage", "PreviewImage"}, "model": {"SaveGLB"}, "text": {"PreviewAny"}, "video": {"SaveVideo"}}
     for output in definition["outputs"]:
         require(isinstance(output, dict) and identifier(output.get("id")) and output["id"] not in output_ids, "输出身份无效或重复。")
         display_fields(output)
@@ -172,7 +178,7 @@ def validate_definition(definition, workflow, expected_id):
         require(isinstance(output_type, str) and output.get("list", False) is False and
                 isinstance(node_id, str) and node_id in workflow and
                 workflow[node_id]["class_type"] in exporters.get(output_type, ()),
-                "输出节点需使用 SaveImage、PreviewImage、SaveGLB 或 PreviewAny。", "EXTENSION_UNSUPPORTED")
+                "输出节点需使用 SaveImage、PreviewImage、SaveVideo、SaveGLB 或 PreviewAny。", "EXTENSION_UNSUPPORTED")
         require(output_type == "image" or "execution" not in definition,
                 "阶段式工作流仅支持图片输出。", "EXTENSION_UNSUPPORTED")
         output_ids.add(output["id"])
@@ -237,27 +243,36 @@ def inspect_package(data):
     return {"digest": hashlib.sha256(data).hexdigest(), "manifest": manifest, "nodes": nodes}
 
 
-def convert_api_json(data, filename="workflow.json"):
+def convert_api_json(data, filename="workflow.json", *, object_info=None):
     workflow = read_json(data, "ComfyUI API JSON")
+    from comfy_workflow_import import convert_ui_workflow, is_ui_workflow, validate_ui_workflow
+    if is_ui_workflow(workflow):
+        subgraphs = validate_ui_workflow(workflow)
+        info = object_info() if callable(object_info) else object_info
+        workflow = convert_ui_workflow(workflow, subgraphs, info)
     validate_workflow(workflow)
     definition = {"nodeDefinitionSchemaVersion": "0.1", "nodeDefinitionId": "workflow", "name": Path(filename).stem[:120] or "ComfyUI 工作流", "inputs": [], "outputs": [], "bindings": [], "parameters": {"type": "object", "additionalProperties": False, "properties": {}}}
     for node_id, node in workflow.items():
         title = node.get("_meta", {}).get("title", node_id) if isinstance(node.get("_meta"), dict) else node_id
-        if node["class_type"] == "LoadImage":
-            port_id = f"image_{node_id}"
-            definition["inputs"].append({"id": port_id, "type": "image", "required": True, "list": False, "description": str(title)[:120]})
-            definition["bindings"].append({"sourceKind": "input", "sourceId": port_id, "nodeId": node_id, "input": "image"})
-            node["inputs"]["image"] = "input.png"
+        loader = MEDIA_LOADERS.get(node["class_type"])
+        if loader:
+            kind, field, default = loader
+            port_id = f"{kind}_{node_id}"
+            definition["inputs"].append({"id": port_id, "type": kind, "required": True, "list": False, "description": str(title)[:120]})
+            definition["bindings"].append({"sourceKind": "input", "sourceId": port_id, "nodeId": node_id, "input": field})
+            node["inputs"][field] = default
         if node["class_type"] in {"SaveImage", "PreviewImage"}:
             definition["outputs"].append({"id": f"image_{node_id}", "type": "image", "nodeId": node_id})
         elif node["class_type"] == "SaveGLB":
             definition["outputs"].append({"id": f"model_{node_id}", "type": "model", "nodeId": node_id})
         elif node["class_type"] == "PreviewAny":
             definition["outputs"].append({"id": f"text_{node_id}", "type": "text", "nodeId": node_id})
+        elif node["class_type"] == "SaveVideo":
+            definition["outputs"].insert(0, {"id": f"video_{node_id}", "type": "video", "nodeId": node_id})
         for field, value in node["inputs"].items():
-            if isinstance(value, list) or (node["class_type"] == "LoadImage" and field == "image"):
+            if isinstance(value, list) or (loader and field == loader[1]):
                 continue
-            if node["class_type"] in {"SaveImage", "SaveGLB"} and field == "filename_prefix":
+            if node["class_type"] in MEDIA_SAVERS and field == "filename_prefix":
                 node["inputs"][field] = "H3/extensions/workflow"
                 continue
             key = f"node_{node_id}__{field}"
@@ -297,9 +312,9 @@ class ExtensionStore:
                 continue
             require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400), "扩展存储不允许符号链接或重解析目录。", "PACKAGE_UNSAFE")
 
-    def import_bytes(self, data, filename="workflow.json"):
+    def import_bytes(self, data, filename="workflow.json", *, object_info=None):
         require(0 < len(data) <= MAX_ARCHIVE, "导入文件为空或超过 64 MiB。", "PACKAGE_UNSAFE")
-        package = data if data.startswith(b"PK") else convert_api_json(data, filename)
+        package = data if data.startswith(b"PK") else convert_api_json(data, filename, object_info=object_info)
         result = inspect_package(package)
         with self._lock:
             self._regular_path(self.root)
@@ -388,7 +403,7 @@ class ExtensionStore:
                     output["nodeId"] = output["nodeId"][len("stitch__"):]
             return {"plan": plan, "outputs": outputs, "digest": digest}
         for node_id, node in workflow.items():
-            if node["class_type"] in {"SaveImage", "SaveGLB"}:
+            if node["class_type"] in MEDIA_SAVERS:
                 node["inputs"]["filename_prefix"] = f"H3/extensions/{digest[:16]}/{node_id}"
         validate_comfy(workflow, object_info)
         return {"workflow": workflow, "outputs": [{k: output[k] for k in ("id", "type", "nodeId")} for output in definition["outputs"]], "digest": digest}
@@ -412,15 +427,30 @@ def validate_compatibility(compatibility):
 
 
 def comfy_input_fields(metadata, live_inputs=None):
-    """Expand the official V3 autogrow template into its declared dotted fields."""
-    fields = metadata.get("input", {})
-    required, optional = dict(fields.get("required", {})), dict(fields.get("optional", {}))
-    for section in (required, optional):
-        for key, spec in list(section.items()):
-            if not isinstance(spec, (list, tuple)) or not spec or spec[0] != "COMFY_AUTOGROW_V3":
-                continue
-            require(len(spec) > 1 and isinstance(spec[1], dict), "ComfyUI 动态输入定义无效。")
-            template = spec[1].get("template", {})
+    """Expand the selected V3 DynamicCombo and Autogrow definitions."""
+    required, optional = {}, {}
+
+    def add(name, spec, mandatory):
+        require(identifier(name) and name not in required and name not in optional, "ComfyUI 动态字段冲突。")
+        require(isinstance(spec, (list, tuple)) and bool(spec), "ComfyUI 输入定义无效。")
+        target = required if mandatory else optional
+        config = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+        if spec[0] == "COMFY_DYNAMICCOMBO_V3" and live_inputs is not None:
+            options = config.get("options")
+            require(isinstance(options, list), "ComfyUI 动态选项定义无效。")
+            selected = live_inputs.get(name)
+            if selected is None and not mandatory:
+                return
+            branch = next((option.get("inputs") for option in options if isinstance(option, dict) and option.get("key") == selected), None)
+            require(isinstance(selected, str) and isinstance(branch, dict), "ComfyUI 动态选项无效。")
+            target[name] = [[selected], config]
+            for kind in ("required", "optional"):
+                fields = branch.get(kind, {})
+                require(isinstance(fields, dict), "ComfyUI 动态字段定义无效。")
+                for field, child in fields.items():
+                    add(f"{name}.{field}", child, kind == "required")
+        elif spec[0] == "COMFY_AUTOGROW_V3":
+            template = config.get("template")
             require(isinstance(template, dict), "ComfyUI 动态输入模板无效。")
             names = template.get("names")
             if names is None:
@@ -428,52 +458,25 @@ def comfy_input_fields(metadata, live_inputs=None):
                 require(type(maximum) is int and 0 < maximum <= 100 and isinstance(prefix, str), "ComfyUI 动态输入名称范围无效。")
                 names = [prefix + str(index) for index in range(maximum)]
             require(isinstance(names, list) and 0 < len(names) <= 100 and all(identifier(n) for n in names) and len(set(names)) == len(names), "ComfyUI 动态输入名称无效。")
-            minimum = template.get("min", 0)
-            require(type(minimum) is int and 0 <= minimum <= len(names), "ComfyUI 动态输入最小数量无效。")
-            inputs = template.get("input", {})
-            require(isinstance(inputs, dict), "ComfyUI 动态输入类型无效。")
+            minimum, inputs = template.get("min", 0), template.get("input", {})
+            require(type(minimum) is int and 0 <= minimum <= len(names) and isinstance(inputs, dict), "ComfyUI 动态输入定义无效。")
             typed = [(kind, value) for kind in ("required", "optional") for value in inputs.get(kind, {}).values()]
             require(len(typed) == 1, "暂不支持此 ComfyUI 动态输入模板。", "EXTENSION_UNSUPPORTED")
             kind, inner = typed[0]
-            del section[key]
-            for index, name in enumerate(names):
-                target = required if kind == "required" and index < minimum else optional
-                qualified = key + "." + name
-                require(qualified not in required and qualified not in optional, "ComfyUI 动态输入字段重复。")
-                target[qualified] = inner
-    for section in (required, optional):
-        for key, spec in list(section.items()):
-            if isinstance(spec, (list, tuple)) and spec and spec[0] == "COMFY_DYNAMICCOMBO_V3":
-                config = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
-                options = config.get("options")
-                require(isinstance(options, list), "ComfyUI 动态选项定义无效。")
-                selections = {
-                    option["key"]: option["inputs"] for option in options
-                    if isinstance(option, dict) and isinstance(option.get("key"), str)
-                    and isinstance(option.get("inputs"), dict)
-                }
-                if live_inputs is None:
-                    continue
-                selected = live_inputs.get(key)
-                require(isinstance(selected, str) and selected in selections, "ComfyUI 动态选项无效。")
-                for kind, dest in (("required", required), ("optional", optional)):
-                    fields = selections[selected].get(kind, {})
-                    require(isinstance(fields, dict), "ComfyUI 动态字段定义无效。")
-                    for child, child_spec in fields.items():
-                        qualified = f"{key}.{child}"
-                        require(identifier(child) and qualified not in required and qualified not in optional, "ComfyUI 动态字段冲突。")
-                        require(isinstance(child_spec, (list, tuple)) and child_spec and child_spec[0] in ("INT", "FLOAT", "STRING", "BOOLEAN"),
-                                "动态选项目前仅支持标量字段。", "EXTENSION_UNSUPPORTED")
-                        dest[qualified] = child_spec
-                section[key] = [[selected], config]
-                continue
-            if not isinstance(spec, (list, tuple)) or not spec or spec[0] != "COMBO":
-                continue
-            config = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+            for index, field in enumerate(names):
+                add(f"{name}.{field}", inner, kind == "required" and index < minimum)
+        elif spec[0] == "COMBO":
+            choices = config.get("options")
             require(config.get("multiselect", False) is False, "暂不支持 ComfyUI 多选 COMBO 输入。", "EXTENSION_UNSUPPORTED")
-            options = config.get("options")
-            require(isinstance(options, list) and all(type(v) in (str, int, float, bool) for v in options), "ComfyUI COMBO 选项无效。")
-            section[key] = [options, config]
+            require(isinstance(choices, list) and all(type(value) in (str, int, float, bool) for value in choices), "ComfyUI COMBO 选项无效。")
+            target[name] = [choices, config]
+        else:
+            target[name] = spec
+
+    inputs = metadata.get("input", {})
+    for kind in ("required", "optional"):
+        for field, spec in inputs.get(kind, {}).items():
+            add(field, spec, kind == "required")
     return required, optional
 
 
@@ -522,9 +525,12 @@ def validate_comfy(workflow, object_info):
                 require(compatible, f"节点 {node_id}/{field} 连接类型不匹配。")
             elif isinstance(expected, list):
                 # LoadImage filenames come from the upload API and may not yet appear in cached enums.
-                if not (node["class_type"] == "LoadImage" and field == "image"):
+                loader = MEDIA_LOADERS.get(node["class_type"])
+                if not (loader and field == loader[1]):
                     require(value in expected, f"节点 {node_id}/{field} 的模型或选项未安装：{str(value)[:160]}", "COMFY_VALUE_MISSING")
             else:
+                if expected == "*" and type(value) in (str, bool, int, float):
+                    continue
                 if expected == "COLOR":
                     require(isinstance(value, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", value),
                             f"节点 {node_id}/{field} 需要 #RRGGBB 颜色。")

@@ -1,4 +1,34 @@
-# Refmuse 1.2.2 与 ComfyUI 的兼容范围
+# Refmuse 1.2.3 与 ComfyUI 的兼容范围
+
+## 2026-12-08 固定参考与探测
+
+| ComfyUI | 固定提交 | 配套版本 | 这条线的能力 |
+| --- | --- | --- | --- |
+| v0.47.4 发布线 | `d7ccaa84794dd08136aaa27cb9ca005f64444fa9` | 模板 `0.11.127`，前端 `1.59.15`，`comfy-aimdo==0.6.0` | HappyWan 四个合作 API，预算与限流提示。抠图、H3 联合窗口和图像滤镜走注册接口对应的兼容路径。 [固定源码](https://github.com/Comfy-Org/ComfyUI/tree/d7ccaa84794dd08136aaa27cb9ca005f64444fa9) · [requirements](https://github.com/Comfy-Org/ComfyUI/blob/d7ccaa8479/requirements.txt) |
+| `master` 参考 | `43fe2cb065644a654adbefc5d06f60b0cf098b73` | 模板 `0.11.127`，前端 `1.61.13`，`comfy-aimdo==0.6.2` | 同含 HappyWan，另有 BiRefNet-v2 加载、YuE2 动态层数、MiniMax H3 顺序窗口，以及 `ImageBlur`、`ImageSharpen` 直接输入蒙版。 [固定源码](https://github.com/Comfy-Org/ComfyUI/tree/43fe2cb065644a654adbefc5d06f60b0cf098b73) · [requirements](https://github.com/Comfy-Org/ComfyUI/blob/43fe2cb065/requirements.txt) |
+
+- Windows 与 RTX 3090 Ti 24 GB 用户可从工作台顶部连接状态打开诊断，核对实际 `/system_stats` 版本、`/object_info` 注册类、端口和本机模型选项。HappyWan 四项按类独立显示，旧版缺失时隐藏相应添加入口。已保存卡片离线或节点缺失时仍可打开，并显示当前状态。MiniMax 顺序采样和蒙版直连比较实际字段，旧版使用已有联合窗口或蒙版转灰度图；能力以当前实例为准。CPU 夹具覆盖请求和回显，真实硬件、权重推理与付费服务待各自环境验收。
+- BiRefNet-v2 复用 `LoadBackgroundRemovalModel`，上游凭权重键识别 V1、V2 和 V2 Lite。固定主线的 V2 优先尝试 BF16，设备条件不满足时使用 FP32，FP16 不在 V2 的精度选项。该版本的 `object_info` 未公开精度输入，工作台保留上游自动选择。Built with DINOv3。代码为 MIT，权重按 Meta DINOv3 License，并保留原作者 MIT 声明。 [加载器变更](https://github.com/Comfy-Org/ComfyUI/pull/18240) · [原作者模型卡](https://huggingface.co/ZhengPeng7/BiRefNet-V2-DIS5K) · [Comfy 模型卡](https://huggingface.co/Comfy-Org/BiRefNet-v2) · [DINOv3 License](https://ai.meta.com/resources/models-and-libraries/dinov3-license)
+- YuE2 从 `cc0fe986ca236fac5254d1a18613462dcbb53fd1` 起按检查点检测扩散模型和文本编码器层数，38 层版本需要同源且层数匹配的两部分。公开节点枚举无法证明这一内部加载能力。老版本可能只建 28 层，使用 38 层前核对后台提交。38 层 Tsunami Wave 权重为 CC BY-NC-SA 4.0，原 YuE2-3B 为 CC BY-NC 4.0。工作台只提供兼容说明。 [固定提交](https://github.com/Comfy-Org/ComfyUI/commit/cc0fe986ca236fac5254d1a18613462dcbb53fd1) · [38 层作者卡](https://huggingface.co/goldhub/YuE2-RS-FTW-4.6B) · [上游 3B 作者卡](https://huggingface.co/m-a-p/YuE2-3B)
+
+### HappyWan 合作云视频
+
+| 添加入口 | 上游类 | 媒体和参数 |
+| --- | --- | --- |
+| 文生视频 / 多参考 | `HappyWanReferenceToVideoApi` | 可选参考图、视频、音频。仅填写文字即可生成，`adaptive` 无参考时为 16:9。 |
+| 首尾帧 | `HappyWanImageToVideoApi` | 至少连接首帧或尾帧之一。`adaptive` 采用首帧画幅，只有尾帧时采用尾帧画幅。 |
+| 视频编辑 | `HappyWanVideoEditApi` | 必须连接原视频，可另接图、视频、音频，保留原视频画幅和时长。原视频占 `@Video1`，附加视频从 `@Video2` 编号。 |
+| 视频延长 | `HappyWanVideoExtendApi` | 必须连接原视频。以提示词说明向前或向后延长，输出新增片段，可用 ComfyUI Concatenate Video 拼接。 |
+
+选择 `happywan` 或 `happywan-prime`，从 `480P`、`720P`（默认）、`1080P` 选择分辨率。文生/多参考和首尾帧提供 `adaptive`、`16:9`、`9:16`、`1:1`、`4:3`、`3:4`、`21:9`。适用的节点提供 2–45 秒或自动，默认 5 秒。Comfy 节点接收字符串 `auto`，上游请求随后转换成 `-1`。参考按类型从 `@Image1`、`@Video1` 和 `@Audio1` 编号。每项输出视频以及 `last_frame` 图像，可继续在画布连接两项结果。完备的四个接口及素材限制见 [ComfyUI #18273](https://github.com/Comfy-Org/ComfyUI/pull/18273) · [发布线接口源码](https://github.com/Comfy-Org/ComfyUI/blob/d7ccaa8479/comfy_api_nodes/nodes_wan.py)。
+
+这些节点使用 Comfy 登录和积分。在 Refmuse 运行受支持的 HappyWan 图时，可将从 Comfy 账号获取的 API 密钥设为启动进程的 `H3_COMFY_ORG_API_KEY` 环境变量。工作台仅向本机回环 ComfyUI 地址的 HappyWan 图传递该密钥，浏览器和项目无需记录。请求遭遇工作区预算时显示 Comfy 的原文，普通积分不足沿用 Comfy 提示。出现先限流、再连接失败的服务信号时，画布标为「请求限流」。 [预算 #18151](https://github.com/Comfy-Org/ComfyUI/pull/18151) · [限流 #18163](https://github.com/Comfy-Org/ComfyUI/pull/18163)
+
+### 导入 ComfyUI 界面图
+
+节点库导入 `.json` 时，界面图的 `version: 1` 根据 `urn:comfyorg:schema:workflow:v1` 的 1.0 结构读 `state` 和对象连线，其余数字版本按 0.4 结构读六项数组连线。使用当前 ComfyUI 节点定义展开可执行图，跳过 `Note`、`MarkdownNote`，解析 `Reroute` 和 `PrimitiveNode`。子图提升控件沿子图输入追踪到真正的内层节点，先看节点字段与控件元数据，对本机枚举中唯一匹配的模型补全扩展名。已有 API JSON、`.h3pack` 分阶段图和画布项目 JSON 保持各自入口。 [结构定义 #24506](https://github.com/Comfy-Org/ComfyUI_frontend/pull/24506) · [提升控件修复](https://github.com/Comfy-Org/ComfyUI_frontend/commit/57b4eb0953df60e14d51381ce70a8928bbb95a7c)
+
+## v1.2.2 兼容记录
 
 以下记录把 ComfyUI `v0.47.0` 标签 `4ff9e8438fef74e5953a852e9ce22b738f0c837a` 和 2026-12-06 UTC 的公开默认分支快照 `237920dcce5b5c100e91789f9058c486ceeb60cc` 分开核对。上游 GitHub API 查询得到的默认分支名为 `master`，该快照的提交时间为 `2026-12-06T13:09:13Z`。使用 `gh api repos/Comfy-Org/ComfyUI/pulls/<编号>` 核对合并时间和提交，使用 `gh api repos/Comfy-Org/ComfyUI/compare/<合并提交>...<快照>` 核对祖先关系。标签发布于 `2026-12-02T04:46:26Z`。 [v0.47.0 发布](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.47.0) · [公开分支快照](https://github.com/Comfy-Org/ComfyUI/commit/237920dcce5b5c100e91789f9058c486ceeb60cc)
 

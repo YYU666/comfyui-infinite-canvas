@@ -11,6 +11,7 @@ import { isVideoRepair, planVideoRepairConnection } from './video-repair-documen
 import { isVideoPlate, planVideoPlateConnection } from './video-plate-document.js';
 import { isVideoEdit, planVideoEditConnection } from './video-edit-document.js';
 import { CLOUD_REFERENCE } from './cloud-image.js';
+import { HAPPYWAN, happyWanAccepts, happyWanReferenceLimit } from './happywan.js';
 
 const busy = (node) => ['uploading', 'queued', 'running', 'finishing'].includes(node?.data?.status);
 const fail = (error) => ({ error });
@@ -51,6 +52,11 @@ export function resolveConnectionSource(source, handle, nodes, edges) {
   if (source.data.mode === 'backgroundRemoval' && handle === 'mask') {
     const mask = nodes.find(node => isMaskNode(node) && node.data.sourceGeneratorId === source.id && node.data.sourcePromptId === source.data.promptId);
     return mask ? { source: mask, resolvedFrom: source.id } : fail('当前抠图任务尚未输出蒙版。');
+  }
+  if (Object.hasOwn(HAPPYWAN, source.data.mode) && handle === 'image') {
+    const frame = nodes.find(node => node.type === 'media' && node.data.extensionOutputId === 'last_frame'
+      && node.data.sourceGeneratorId === source.id && node.data.sourcePromptId === source.data.promptId);
+    return frame ? { source: frame, resolvedFrom: source.id } : fail('当前 HappyWan 任务尚未输出尾帧。');
   }
   const outputs = nodes.filter((node) => node.type === 'media' && node.data.output && !isMaskNode(node)
     && ['image', 'video'].includes(node.data.kind)
@@ -147,10 +153,18 @@ export function planCanvasConnection(connection, nodes, edges, { readOnly = fals
       const refs = edges.filter((edge) => edge.target === target.id && edge.targetHandle === targetHandle);
       if (refs.some((edge) => edge.source === source.id)) return fail('此素材已连接。');
       if (refs.filter((edge) => nodes.find((node) => node.id === edge.source)?.data.kind === source.data.kind).length >= limit) return fail(`此类参考最多连接 ${limit} 个素材。`);
+    } else if (Object.hasOwn(HAPPYWAN, mode) && happyWanAccepts(mode, targetHandle, source.data.kind)) {
+      multiple = targetHandle === 'references';
+      if (multiple) {
+        const refs = edges.filter(edge => edge.target === target.id && edge.targetHandle === targetHandle);
+        if (refs.some(edge => edge.source === source.id)) return fail('此素材已连接。');
+        const limit = happyWanReferenceLimit(mode, source.data.kind);
+        if (refs.filter(edge => nodes.find(node => node.id === edge.source)?.data.kind === source.data.kind).length >= limit) return fail(`HappyWan 此类参考最多连接 ${limit} 个素材。`);
+      }
     } else if (mode === 'backgroundRemoval' && targetHandle === 'guide' && source.data.kind === 'image') {
       // One image supplies both the transparent foreground and its mask.
-    } else if (mode === 'customWorkflow' && source.data.kind === 'image' && target.data.workflowDefinition?.inputs?.some((port) => port.id === targetHandle && port.type === 'image' && !port.list)) {
-      // Explicit single-image custom input.
+    } else if (mode === 'customWorkflow' && target.data.workflowDefinition?.inputs?.some((port) => port.id === targetHandle && port.type === source.data.kind && !port.list)) {
+      // Explicit single-media custom input.
     } else if (mode === 'mossPose' && ['guide', 'identity'].includes(targetHandle) && source.data.kind === 'image' && !isMaskNode(source)) {
       // One pose reference and one optional character sheet.
     } else if (mode === 'frames' && ['first', 'last'].includes(targetHandle) && source.data.kind === 'image') {

@@ -66,6 +66,8 @@ import WorkflowShare from './WorkflowShare';
 import { shareSource, suggestShareMetadata, resolvedLegacyShareError } from './workflow-sharing';
 import { customInput, declaredHistory, extensionMedia, extensionText, extensionNodeData, getExtension, prepareExtension, importCatalogExtension, extensionDependencies } from './workflow-extensions';
 import { backgroundOutputs, buildBackgroundRemovalWorkflow, H3_WINDOW_MODES, readWorkflowDefinitions } from './comfy-native-workflows';
+import { HAPPYWAN, buildHappyWanWorkflow, happyWanAccepts, happyWanAvailable, happyWanDurations, happyWanHandles, happyWanMissing, happyWanModels, happyWanModes, happyWanOutputs, happyWanRatios, happyWanResolutions, probeHappyWan } from './happywan.js';
+import { comfyErrorPresentation } from './comfy-progress.js';
 import { flushSync } from 'react-dom';
 import { inspectionQuery, canInspectNode } from './workflow-inspector';
 import CanvasProjectMenu from './CanvasProjectMenu';
@@ -364,7 +366,7 @@ function CustomWorkflowNode({ id, data, selected }) {
     <div className="custom-workflow-identity" title={data.extensionDigest}>{data.extensionPackageId} · {data.extensionVersion} · {data.extensionDigest?.slice(0, 12)}</div>
     {text != null && <pre className="comfy-text-output nodrag nowheel" aria-label={running ? 'ComfyUI 文本预览' : 'ComfyUI 最终文本'}>{text}</pre>}
     {data.resultUrl && <div className="generator-preview">{data.workflowDefinition?.outputs?.[0]?.type === 'model' ? <a className="nodrag" href={data.resultUrl} download>下载 GLB</a> : data.workflowDefinition?.outputs?.[0]?.type === 'video' ? <CanvasVideo className="nodrag" src={data.resultUrl} controls /> : <CanvasImage source={data.resultUrl} alt={data.title} />}</div>}
-    {(data.workflowDefinition?.inputs || []).map((port, index, ports) => <div className="custom-workflow-port" key={port.id} style={{ "--compact-port-top": `${20 + index * 60 / Math.max(1, ports.length - 1)}%` }}><Handle type="target" position={Position.Left} id={port.id} title={port.label || port.name || port.id} className="neo-handle target" /><strong>{port.label || port.name || port.id}</strong> · {port.required ? '必填图片' : '可选图片'}<span> · {refs.find((ref) => ref.data.slot === port.id)?.data.title || '未连接'}</span></div>)}
+    {(data.workflowDefinition?.inputs || []).map((port, index, ports) => <div className="custom-workflow-port" key={port.id} style={{ "--compact-port-top": `${20 + index * 60 / Math.max(1, ports.length - 1)}%` }}><Handle type="target" position={Position.Left} id={port.id} title={port.label || port.name || port.id} className="neo-handle target" /><strong>{port.label || port.name || port.id}</strong> · {port.required ? '必填' : '可选'}{KIND_LABEL[port.type] || port.type}<span> · {refs.find((ref) => ref.data.slot === port.id)?.data.title || '未连接'}</span></div>)}
     <div className="custom-workflow-params nodrag nowheel">{Object.entries(data.workflowDefinition?.parameters?.properties || {}).map(([key, field]) => {
       const value = data.workflowParameters?.[key] ?? field.default ?? (field.type === 'boolean' ? false : '');
       const change = (next) => updateNode(id, { workflowParameters: { ...data.workflowParameters, [key]: next }, error: null });
@@ -380,6 +382,34 @@ function CustomWorkflowNode({ id, data, selected }) {
 }
 
 const ComfyTextContext = createContext(null);
+
+function HappyWanNode({ id, data, selected }) {
+  const { updateNode, generateNode, cancelNode, serverOnline, happyWanSupport, getReferences, readOnly } = useContext(NodeContext);
+  const { mode } = data;
+  const { frames, video, references, ratio, duration } = HAPPYWAN[mode];
+  const refs = getReferences(id);
+  const running = ['uploading', 'queued', 'running', 'finishing'].includes(data.status);
+  const editable = !readOnly && !running;
+  const unavailable = !serverOnline ? 'ComfyUI 离线' : happyWanSupport === null ? '正在读取 ComfyUI 节点能力' : !happyWanSupport.includes(mode) ? happyWanMissing : null;
+  const canRun = !unavailable && (video ? refs.some(ref => ref.data.slot === 'guide') : frames ? refs.length > 0 : refs.length > 0 || data.prompt?.trim());
+  const select = (label, key, values, fallback) => <label>{label} <select aria-label={label} className="nodrag" value={data[key] ?? fallback} disabled={!editable} onChange={event => updateNode(id, { [key]: event.target.value })}>{values.map(value => <option key={value} value={value}>{value === 'auto' ? '自动' : value}</option>)}</select></label>;
+  const ports = Object.entries(happyWanHandles(mode));
+  return <div className={`generator-shell h3-node custom-workflow-node ${selected ? 'selected' : ''}`}>
+    <NodeTitle id={id} data={data} kind="generator" /><NodeActions id={id} data={data} selected={selected} generator />
+    <div className="custom-workflow-identity">合作云 API · 需在 Comfy 登录并使用积分。{mode === 'happyWanEdit' ? '保留原视频画幅与时长。' : mode === 'happyWanExtend' ? '输出延长片段，可与原视频拼接。' : ''}</div>
+    {ports.map(([slot, label], index) => <Handle key={slot} type="target" position={Position.Left} id={slot} style={{ top: `${30 + index * 24}%` }} className="neo-handle" title={label} />)}
+    {ports.map(([slot, label]) => <div className="custom-workflow-port" key={slot}>{label} · {refs.filter(ref => ref.data.slot === slot).map(ref => ref.data.title).join('、') || '未连接'}</div>)}
+    <div className="custom-workflow-params">
+      <textarea className="node-prompt nodrag nowheel" aria-label="HappyWan 提示词" placeholder={references ? `引用素材：@Image1 / @Video${video ? '2' : '1'} / @Audio1` : '描述视频内容与动作'} value={data.prompt || ''} disabled={!editable} onChange={event => updateNode(id, { prompt: event.target.value })} />
+      <div>{select('云端型号', 'happyWanModel', happyWanModels, 'happywan')} {select('分辨率', 'happyWanResolution', happyWanResolutions, '720P')}</div>
+      <div>{ratio && select('画幅', 'happyWanRatio', happyWanRatios, 'adaptive')} {duration && select('时长（秒）', 'happyWanDuration', happyWanDurations, '5')}</div>
+    </div>
+    <Handle type="source" position={Position.Right} id="video" style={{ top: '64%' }} className="neo-handle source" title="视频" />
+    <Handle type="source" position={Position.Right} id="image" style={{ top: '82%' }} className="neo-handle source" title="尾帧" />
+    {data.error && <div className="custom-workflow-error" role="alert">{data.error}</div>}
+    <div className="custom-workflow-footer"><span>{unavailable || data.stage || '视频 · 尾帧'}</span><button className="send-button nodrag" aria-label={running ? '取消 HappyWan' : '运行 HappyWan'} disabled={readOnly || (!running && !canRun)} onClick={() => running ? cancelNode(id) : generateNode(id)}>{running ? <Square size={16} /> : <ArrowUp size={16} />}</button></div>
+  </div>;
+}
 
 function BackgroundRemovalNode({ id, data, selected }) {
   const { updateNode, generateNode, cancelNode, serverOnline, getReferences, readOnly } = useContext(NodeContext);
@@ -402,6 +432,7 @@ function BackgroundRemovalNode({ id, data, selected }) {
 function GeneratorNode(props) {
   const actions = useContext(NodeContext);
   if (props.data.mode === 'backgroundRemoval') return <BackgroundRemovalNode {...props} />;
+  if (Object.hasOwn(HAPPYWAN, props.data.mode)) return <HappyWanNode {...props} />;
   if (props.data.mode === 'cloudImage') return <CloudImageNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} nodeActions={<NodeActions id={props.id} data={props.data} selected={props.selected} />} />;
   if (props.data.mode === 'mossPose') return <MossPoseNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} nodeActions={<NodeActions id={props.id} data={props.data} selected={props.selected} generator />} />;
   if (props.data.mode === 'videoSuperResolution') return <VideoSuperResolutionNode {...props} actions={actions} title={<NodeTitle id={props.id} data={props.data} kind="generator" />} nodeActions={<NodeActions id={props.id} data={props.data} selected={props.selected} generator />} />;
@@ -695,6 +726,16 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
   const [snapEnabled, setSnapEnabled] = useState(() => localStorage.getItem(SNAP_KEY) !== 'false');
   const [addMenu, setAddMenu] = useState(null);
+  const [happyWanSupport, setHappyWanSupport] = useState(null);
+  const addMenuOpen = Boolean(addMenu);
+  useEffect(() => {
+    let active = true;
+    setHappyWanSupport(null);
+    if (server.online) probeHappyWan().then(definitions => {
+      if (active) setHappyWanSupport(happyWanModes.filter(mode => happyWanAvailable(mode, definitions)));
+    }).catch(() => { if (active) setHappyWanSupport([]); });
+    return () => { active = false; };
+  }, [server.online, connectionEpoch, addMenuOpen]);
   const [pixalReadiness, setPixalReadiness] = useState('');
   const checkPixalReadiness = async () => {
     setPixalReadiness('正在检查 Pixal3D…');
@@ -1103,7 +1144,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       const source = nodesRef.current.find((item) => item.id === edge.source);
       if (source?.type === 'paint') return { ...source, data: paintReferenceData(source, edge.targetHandle, projectId) };
       return source?.type === 'media' ? { ...source, data: { ...source.data, slot: edge.targetHandle } } : null;
-    }).filter(Boolean).filter((source) => mode === 'customWorkflow' ? source.data.kind === 'image' && Boolean(customInput(node.data, source.data.slot)) : mode === 'backgroundRemoval' ? source.data.kind === 'image' && source.data.slot === 'guide' : mode === 'mossPose' ? source.data.kind === 'image' && ['guide', 'identity'].includes(source.data.slot) : mode === 'reference' ? source.data.slot === 'references' : mode === 'frames' ? ['first', 'last'].includes(source.data.slot) && source.data.kind === 'image' : ['imageUpscale', 'identityEdit', 'qwenEdit', 'characterSheet', 'outfitEdit', 'localRealism'].includes(mode) ? source.data.kind === 'image' && (source.data.slot === 'guide' || (mode === 'characterSheet' && ['body_reference', 'back_reference'].includes(source.data.slot)) || (['qwenEdit', 'outfitEdit', 'localRealism'].includes(mode) && source.data.slot === 'identity')) : mode === 'videoSuperResolution' ? source.data.slot === 'guide' && source.data.kind === 'video' : ['swap', 'upscale'].includes(mode) ? (source.data.slot === 'guide' && source.data.kind === 'video') || (source.data.slot === 'identity' && source.data.kind === 'image') : false);
+    }).filter(Boolean).filter((source) => Object.hasOwn(HAPPYWAN, mode) ? happyWanAccepts(mode, source.data.slot, source.data.kind) : mode === 'customWorkflow' ? customInput(node.data, source.data.slot)?.type === source.data.kind : mode === 'backgroundRemoval' ? source.data.kind === 'image' && source.data.slot === 'guide' : mode === 'mossPose' ? source.data.kind === 'image' && ['guide', 'identity'].includes(source.data.slot) : mode === 'reference' ? source.data.slot === 'references' : mode === 'frames' ? ['first', 'last'].includes(source.data.slot) && source.data.kind === 'image' : ['imageUpscale', 'identityEdit', 'qwenEdit', 'characterSheet', 'outfitEdit', 'localRealism'].includes(mode) ? source.data.kind === 'image' && (source.data.slot === 'guide' || (mode === 'characterSheet' && ['body_reference', 'back_reference'].includes(source.data.slot)) || (['qwenEdit', 'outfitEdit', 'localRealism'].includes(mode) && source.data.slot === 'identity')) : mode === 'videoSuperResolution' ? source.data.slot === 'guide' && source.data.kind === 'video' : ['swap', 'upscale'].includes(mode) ? (source.data.slot === 'guide' && source.data.kind === 'video') || (source.data.slot === 'identity' && source.data.kind === 'image') : false);
   }, []);
 
   const getMaskGuide = useCallback((id) => canvasMaskGuide(id, nodesRef.current, edgesRef.current), []);
@@ -1158,7 +1199,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       const history = completedEntry ? { [promptId]: completedEntry } : await getHistory(100);
       const source = nodesRef.current.find((node) => node.id === id);
       const isBackground = source?.data.mode === 'backgroundRemoval';
-      const declared = isBackground ? backgroundOutputs : source?.data.mode === 'customWorkflow' ? source.data.workflowOutputs || source.data.workflowDefinition?.outputs : null;
+      const declared = isBackground ? backgroundOutputs : Object.hasOwn(HAPPYWAN, source?.data.mode) ? happyWanOutputs : source?.data.mode === 'customWorkflow' ? source.data.workflowOutputs || source.data.workflowDefinition?.outputs : null;
       const customFiles = declared ? extensionMedia(history?.[promptId], declared) : null;
       const resultText = declared ? extensionText(history?.[promptId], declared) : null;
       if (resultText !== null && !customFiles.length) {
@@ -1215,7 +1256,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       if (pinMedia && customFiles?.length > 1) {
         const extraNodes = customFiles.slice(1).map((file, index) => ({
           id: uid(file.kind), type: 'media', position: { x: resultPosition.x, y: resultPosition.y + (index + 1) * 340 },
-          data: { ...file, output: true, title: isBackground ? '前景蒙版' : `${source.data.title} · ${file.extensionOutputId} ${index + 2}`, name: file.filename, sourcePromptId: promptId, sourceQueueJobId: source.data.queueJobId || null, sourceGeneratorId: id,
+          data: { ...file, output: true, title: isBackground ? '前景蒙版' : file.extensionOutputId === 'last_frame' ? `${source.data.title} · 尾帧` : `${source.data.title} · ${file.extensionOutputId} ${index + 2}`, name: file.filename, sourcePromptId: promptId, sourceQueueJobId: source.data.queueJobId || null, sourceGeneratorId: id,
             ...(isBackground ? { mediaRole: 'mask', ...source.data.backgroundMaskSource } : {}) },
         }));
         setNodes((items) => items.concat(extraNodes));
@@ -1378,7 +1419,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
         }
       },
       onExecutionError(data) {
-        for (const node of promptEventTargets(nodesRef.current, data?.prompt_id)) updateNode(node.id, { status: 'error', error: data?.exception_message || '生成执行失败', stage: '生成失败' });
+        for (const node of promptEventTargets(nodesRef.current, data?.prompt_id)) updateNode(node.id, { status: 'error', ...comfyErrorPresentation(data) });
       },
       onInterrupted(data) {
         for (const node of promptEventTargets(nodesRef.current, data?.prompt_id)) updateNode(node.id, { status: 'cancelled', stage: '已取消', progress: 0 });
@@ -1743,7 +1784,8 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     const assertCurrent = () => generationAttemptsRef.current.assert(id, attempt);
     let node = nodesRef.current.find((item) => item.id === id);
     if (isImageProcess(node)) return runImageProcess(id);
-    if (!['customWorkflow', 'backgroundRemoval', 'swap', 'upscale', 'imageUpscale', 'videoSuperResolution'].includes(node?.data.mode) && !node?.data.prompt?.trim()) { updateNode(id, { status: 'error', error: '请先输入画面描述。' }); return; }
+    const isHappyWan = Object.hasOwn(HAPPYWAN, node?.data.mode);
+    if (!isHappyWan && !['customWorkflow', 'backgroundRemoval', 'swap', 'upscale', 'imageUpscale', 'videoSuperResolution'].includes(node?.data.mode) && !node?.data.prompt?.trim()) { updateNode(id, { status: 'error', error: '请先输入画面描述。' }); return; }
     if (mediaWritesRef.current.size) {
       updateNode(id, { status: 'uploading', stage: '正在等待素材写入磁盘', progress: 0, error: null });
       try {
@@ -1795,8 +1837,9 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     }
     updateNode(id, { status: 'uploading', stage: '正在准备素材', progress: 0, error: null, promptId: null, queueJobId: null, ...(node.data.mode === 'customWorkflow' ? { resultText: null } : {}) });
     try {
-      const comfyDefinitions = await readWorkflowDefinitions(node.data.mode, node.data);
+      const comfyDefinitions = isHappyWan ? await probeHappyWan(node.data.mode) : await readWorkflowDefinitions(node.data.mode, node.data);
       assertCurrent();
+      if (isHappyWan && !happyWanAvailable(node.data.mode, comfyDefinitions)) throw new Error(happyWanMissing);
       if (node.data.mode === 'image' && node.data.imageModel === 'moss') {
         updateNode(id, { stage: '正在检查 MOSS 模型依赖' });
         const dependencies = await getMossDependencyStatus();
@@ -1805,7 +1848,8 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       }
       const upload = async (mediaNode) => {
         assertCurrent();
-        if (mediaNode.data.remoteName) return mediaNode.data.remoteName;
+        const rootUpload = (isHappyWan || node.data.mode === 'customWorkflow') && ['video', 'audio'].includes(mediaNode.data.kind);
+        if (mediaNode.data.remoteName && (!rootUpload || !/[\\/]/.test(mediaNode.data.remoteName))) return mediaNode.data.remoteName;
         let file = filesRef.current[mediaNode.id];
         assertMediaCacheIdentity(mediaNode, file, fileIdentitiesRef.current[mediaNode.id]);
         if (!file && mediaNode.data.url) {
@@ -1818,7 +1862,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           fileIdentitiesRef.current[mediaNode.id] = mediaCacheIdentity(mediaNode.data);
         }
         if (!file) throw new Error(`“${mediaNode.data.title}”需要重新上传${KIND_LABEL[mediaNode.data.kind]}。`);
-        const remoteName = await uploadMedia(file, mediaNode.data.kind);
+        const remoteName = await uploadMedia(file, mediaNode.data.kind, rootUpload ? { subfolder: '' } : undefined);
         assertCurrent();
         updateNode(mediaNode.id, { remoteName, url: remoteMediaUrl(remoteName) });
         return remoteName;
@@ -1848,7 +1892,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
         plan = preparedExtension.plan || null;
         updateNode(id, { workflowOutputs: preparedExtension.outputs });
       }
-      const workflow = preparedExtension ? preparedExtension.workflow || null : characterSheetWorkflow ? characterSheetWorkflow : plan ? null : node.data.mode === 'backgroundRemoval' ? buildBackgroundRemovalWorkflow(options, comfyDefinitions) : node.data.mode === 'mossPose' ? buildMossPoseWorkflow(options) : node.data.mode === 'qwenEdit' ? buildQwen21EditWorkflow(options)
+      const workflow = isHappyWan ? buildHappyWanWorkflow(options, comfyDefinitions) : preparedExtension ? preparedExtension.workflow || null : characterSheetWorkflow ? characterSheetWorkflow : plan ? null : node.data.mode === 'backgroundRemoval' ? buildBackgroundRemovalWorkflow(options, comfyDefinitions) : node.data.mode === 'mossPose' ? buildMossPoseWorkflow(options) : node.data.mode === 'qwenEdit' ? buildQwen21EditWorkflow(options)
           : node.data.mode === 'localRealism' ? buildLocalRealismWorkflow(options)
           : node.data.mode === 'identityEdit' ? buildIdentityEditWorkflow(options)
             : node.data.mode === 'image' ? buildImageWorkflow(options)
@@ -2659,7 +2703,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     await persistPaintProject();
     return id;
   }, [addNode, persistPaintProject, saveCanvasAsset]);
-  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server.online, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
+  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, happyWanSupport, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server.online, happyWanSupport, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
   const inspectNode = useCallback((nodeId, stage) => new Promise((resolve, reject) => {
     const node = nodesRef.current.find((item) => item.id === nodeId);
     if (!node) { reject(new Error('找不到要查看的节点。')); return; }
@@ -2936,7 +2980,8 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           <button onClick={() => addNode(...NODE_PRESETS.local_mask, addMenu.flow)}><i><Crosshair size={17} /></i><span>局部遮罩修改<small>绘制修改范围 · 连接图生图遮罩输入</small></span><Plus size={13} /></button>
           <button disabled={project.readOnly} onClick={() => pureRefFileRef.current?.click()}><i><Upload size={17} /></i><span>导入 PureRef 图片<small>.pur 内嵌图片 → 普通图片节点 · 网格排列</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('paint', { title: '绘画节点' }, addMenu.flow)}><i><Brush size={17} /></i><span>绘画节点<small>纸张 · 12 层 · 透明层 / 成图 / 遮罩</small></span><Plus size={13} /></button>
-          <button onClick={() => addNode(...NODE_PRESETS.background_removal, addMenu.flow)}><i><ImageIcon size={17} /></i><span>智能抠图<small>BiRefNet-v2 · 透明前景和蒙版</small></span><Plus size={13} /></button>
+          <button onClick={() => addNode(...NODE_PRESETS.background_removal, addMenu.flow)}><i><ImageIcon size={17} /></i><span>智能抠图<small>BiRefNet-v2 · Built with DINOv3</small></span><Plus size={13} /></button>
+          {happyWanSupport?.map(mode => <button key={mode} onClick={() => addNode('generator', { mode, title: HAPPYWAN[mode].title }, addMenu.flow)}><i><Film size={17} /></i><span>{HAPPYWAN[mode].title}<small>合作云 API · Comfy 登录与积分</small></span><Plus size={13} /></button>)}
           <button onClick={() => addNode('imageProcess', { mode: 'colorAdjust', title: '颜色调整' }, addMenu.flow)}><i><Settings2 size={17} /></i><span>图片调色<small>曲线 · 波峰色阶 · 曝光 · HSL · 色彩平衡等</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('imageProcess', { mode: 'imageBlend', title: '图像混合' }, addMenu.flow)}><i><Layers3 size={17} /></i><span>图像混合<small>底图 + 叠加图 · 14 种混合模式 · 可选遮罩</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('imageProcess', { mode: 'channelPack', title: 'RGBA 通道合并', packPreview: 'rgb' }, addMenu.flow)}><i><Layers3 size={17} /></i><span>RGBA 通道合并<small>四张灰度贴图 → RGBA · 32 位 TGA 导出</small></span><Plus size={13} /></button>

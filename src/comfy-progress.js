@@ -1,3 +1,19 @@
+export function comfyErrorPresentation(data, fallback = '生成执行失败') {
+  const status = data?.status_code ?? data?.status;
+  const body = data?.response && typeof data.response === 'object' ? data.response : data;
+  const message = typeof data?.exception_message === 'string' ? data.exception_message.trimEnd() : '';
+  if (status === 402 && body?.error_type === 'budget_exceeded') {
+    const text = [body.detail, body.message].find(value => typeof value === 'string' && value);
+    return { error: text || 'Payment Required: a workspace budget has been reached.', stage: '生成失败' };
+  }
+  if (status === 402) return { error: 'Payment Required: Please add credits to your account to use this node.', stage: '生成失败' };
+  const kind = data?.exception_type?.split?.('.').at(-1);
+  if (status === 429 || (['ApiServerError', 'Exception'].includes(kind) && message.startsWith('Rate Limit Exceeded: '))) {
+    return { error: message || 'Comfy API 请求过于频繁。', stage: '请求限流' };
+  }
+  return { error: message || fallback, stage: '生成失败' };
+}
+
 export function decodeComfyText(frame) {
   if (!(frame instanceof ArrayBuffer) || frame.byteLength < 9) return null;
   const header = new DataView(frame);

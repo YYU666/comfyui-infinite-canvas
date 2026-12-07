@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import json
+import os
 import queue
 import threading
 import time
@@ -19,10 +20,30 @@ TERMINAL = {"done", "error", "cancelled"}
 ACTIVE = {"running", "finishing"}
 TERMINAL_EVENTS = {"job.done", "job.error", "job.cancelled"}
 COMPLETION_BUFFER = 200
+HAPPYWAN_NODES = frozenset({"HappyWanReferenceToVideoApi", "HappyWanImageToVideoApi", "HappyWanVideoEditApi", "HappyWanVideoExtendApi"})
+HAPPYWAN_AUXILIARY_NODES = {"SaveVideo", "SaveImage", "LoadImage", "LoadVideo", "LoadAudio"}
 
 
 def _error(code, message, suggestion=None):
     return {"code": code, "message": str(message), "suggestion": suggestion or "检查 ComfyUI 状态和生成参数后重试。"}
+
+
+def _partner_error(status, body, message=None, exception_type=None):
+    if status == 402 and body.get("error_type") == "budget_exceeded":
+        message = next((body[key] for key in ("detail", "message") if isinstance(body.get(key), str) and body[key]),
+                       "Payment Required: a workspace budget has been reached.")
+        return _error("COMFY_BUDGET_EXCEEDED", message, "请联系 Comfy 工作区管理员检查预算。")
+    if status == 402:
+        return _error("COMFY_PAYMENT_REQUIRED", "Payment Required: Please add credits to your account to use this node.")
+    rate_message = isinstance(message, str) and message.startswith("Rate Limit Exceeded: ")
+    if status == 429 or (rate_message and isinstance(exception_type, str)
+                         and exception_type.rsplit(".", 1)[-1] in {"ApiServerError", "Exception"}):
+        return _error("COMFY_RATE_LIMITED", message or "Comfy API 请求过于频繁。", "减少并发，稍后重试。")
+    return None
+
+
+def _happywan_workflow(workflow):
+    return any(node.get("class_type") in HAPPYWAN_NODES for node in workflow.values() if isinstance(node, dict))
 
 
 def _public(job):
@@ -82,7 +103,14 @@ class ComfyQueueAdapter:
             return json.loads(content) if content.strip() else {}
 
     def submit(self, workflow, client_id):
-        return self._request("/prompt", {"prompt": workflow, "client_id": client_id})["prompt_id"]
+        payload = {"prompt": workflow, "client_id": client_id}
+        if _happywan_workflow(workflow):
+            classes = {node.get("class_type") for node in workflow.values() if isinstance(node, dict)}
+            local = urllib.parse.urlsplit(self.origin).hostname in {"127.0.0.1", "localhost", "::1"}
+            if local and classes <= HAPPYWAN_NODES | HAPPYWAN_AUXILIARY_NODES:
+                if key := os.environ.get("H3_COMFY_ORG_API_KEY", "").strip():
+                    payload["extra_data"] = {"api_key_comfy_org": key}
+        return self._request("/prompt", payload)["prompt_id"]
 
     def preflight(self, workflow):
         """Validate registered nodes and model choices without submitting or uploading."""
@@ -130,7 +158,16 @@ class ComfyQueueAdapter:
         status = entry.get("status") or {}
         if status.get("status_str") == "error":
             messages = status.get("messages") or []
-            return {"status": "error", "progress": 100, "history": entry, "error": _error("COMFY_EXECUTION_FAILED", messages or "ComfyUI 执行失败。")}
+            event = next((item[1] for item in reversed(messages) if isinstance(item, (list, tuple))
+                          and len(item) == 2 and item[0] == "execution_error" and isinstance(item[1], dict)), {})
+            message = event.get("exception_message")
+            if isinstance(message, str):
+                message = message.rstrip("\r\n")
+            body = event.get("response") if isinstance(event.get("response"), dict) else event
+            error = _partner_error(event.get("status_code", event.get("status")), body, message, event.get("exception_type"))
+            if not error:
+                error = _error("COMFY_EXECUTION_FAILED", message if isinstance(message, str) and message else "ComfyUI 执行失败。")
+            return {"status": "error", "progress": 100, "history": entry, "error": error}
         if status.get("completed") or status.get("status_str") == "success":
             return {"status": "done", "progress": 100, "history": entry, "outputs": entry.get("outputs") or {}}
         return {"status": "finishing", "history": entry}
@@ -559,7 +596,7 @@ class QueueManager:
                         if same_attempt and job.get("plan"):
                             job["planState"]["promptIds"].append(prompt_id)
                         elif same_attempt and not needs_cancel:
-                            job["stage"] = "本地 GPU 生成中"
+                            job["stage"] = "HappyWan 云端生成中" if _happywan_workflow(workflow) else "本地 GPU 生成中"
                         self._changed_locked("job.submitted", job)
                     if needs_cancel:
                         try:
@@ -648,6 +685,15 @@ class QueueManager:
 
     @staticmethod
     def _submission_error(exc):
+        if isinstance(exc, urllib.error.HTTPError) and exc.code in (402, 429):
+            try:
+                with exc:
+                    body = json.loads(exc.read(64 * 1024))
+            except (OSError, ValueError, TypeError, AttributeError):
+                body = {}
+            body = body if isinstance(body, dict) else {}
+            message = body.get("message") if isinstance(body.get("message"), str) else None
+            return _partner_error(exc.code, body, message)
         text = str(exc)
         if "out of memory" in text.lower() or "oom" in text.lower():
             return _error("OOM", text, "降低分辨率、时长或并发的生成任务后，使用相同配方重试。")

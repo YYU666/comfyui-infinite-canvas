@@ -44,7 +44,7 @@ export async function extensionArchive(digest) {
 }
 
 export function customInput(data, portId) {
-  return data?.mode === 'customWorkflow' && data.workflowDefinition?.inputs?.find((port) => port.id === portId && port.type === 'image' && !port.list);
+  return data?.mode === 'customWorkflow' && data.workflowDefinition?.inputs?.find((port) => port.id === portId && ['image', 'video', 'audio'].includes(port.type) && !port.list);
 }
 
 export function validateWorkflowParameters(data, values) {

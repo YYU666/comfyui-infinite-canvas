@@ -7,7 +7,7 @@ import { orderQwenReferences, compileQwenPrompt, validateQwenReferences } from '
 import { buildFlux3KleinWorkflow, scaleFlux3Dimensions } from './flux3-klein.js';
 import { LOCAL_RECONNECTED } from './local-connection.js';
 import { COMFY_ORIGIN, beginComfyObservation, invalidateComfyCapabilities, observeComfyFeatures, readComfyDefinitions, comfyInput, comfyOptions } from './comfy-capabilities.js';
-import { createComfyProgress } from './comfy-progress.js';
+import { comfyErrorPresentation, createComfyProgress } from './comfy-progress.js';
 import { configureH3VideoWorkflow } from './comfy-native-workflows.js';
 export { COMFY_ORIGIN };
 
@@ -1237,11 +1237,14 @@ export function buildHdRefineWorkflow(options) {
   return configureH3VideoWorkflow(graph, options, ['sampling_memory', 'schedule'], 'save');
 }
 
-async function parseResponse(response) {
+async function parseResponse(response, comfy = false) {
   const text = await response.text();
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
   if (!response.ok) {
+    if (comfy && [402, 429].includes(response.status)) {
+      throw new Error(comfyErrorPresentation({ status: response.status, response: data, exception_message: data?.message }).error);
+    }
     const detail = data?.node_errors ? `\n${JSON.stringify(data.node_errors)}` : '';
     throw new Error(`${data?.error?.message || data?.error || `请求失败 (${response.status})`}${detail}`);
   }
@@ -1250,7 +1253,7 @@ async function parseResponse(response) {
 
 export async function comfyFetch(path, options = {}) {
   const response = await fetch(`${COMFY_ORIGIN}${path}`, options);
-  return parseResponse(response);
+  return parseResponse(response, true);
 }
 
 export function getSystemStats() {
@@ -1286,11 +1289,11 @@ export async function getHardwareMetrics() {
   return parseResponse(response);
 }
 
-export async function uploadMedia(file, kind = 'image') {
+export async function uploadMedia(file, kind = 'image', { subfolder = 'workbench' } = {}) {
   const form = new FormData();
   form.append('image', file, file.name);
   form.append('type', 'input');
-  form.append('subfolder', 'workbench');
+  form.append('subfolder', subfolder);
   form.append('overwrite', 'false');
   const result = await comfyFetch('/upload/image', { method: 'POST', body: form });
   if (!result?.name) throw new Error(`${kind === 'video' ? '视频' : kind === 'audio' ? '音频' : '图片'}上传失败，请重试。`);

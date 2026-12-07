@@ -15,6 +15,7 @@ import urllib.request
 import uuid
 
 from workflow_extensions import ExtensionError, ExtensionStore, MAX_ARCHIVE, comfy_input_fields, inspect_package, require, scalar
+from comfy_workflow_import import is_model_widget, model_widget_value
 
 WEIGHT_SUFFIXES = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf")
 MODEL_FIELDS = {
@@ -23,6 +24,7 @@ MODEL_FIELDS = {
     "unet_name": "diffusion_models", "diffusion_model": "diffusion_models",
     "clip_name": "text_encoders", "clip_name1": "text_encoders", "clip_name2": "text_encoders", "clip_name3": "text_encoders",
     "control_net_name": "controlnet", "upscale_model": "upscale_models",
+    "bg_removal_name": "background_removal",
 }
 from model_sources import locked_sources, validate_source, model_license
 
@@ -85,13 +87,12 @@ def dependency_report(bundle, payload, object_info, sources=None):
         for field, name in node["inputs"].items():
             if not isinstance(name, str) or name.strip().lower() in {"", "none", "null", "disabled"}:
                 continue
-            if not name.lower().endswith(WEIGHT_SUFFIXES) and field not in MODEL_FIELDS and field != "model_name":
-                continue
-            # Filename strings are dependencies only when they are model fields or loader enums.
             choices = _choices(node_info, field)
             category = _category(node["class_type"], field, name)
-            if category == "unknown" and choices is None and not any(word in field.lower() for word in ("model", "lora", "vae", "clip", "unet", "encoder", "checkpoint", "weight")):
+            if category == "unknown" and not is_model_widget(node["class_type"], field, [choices]) and not (
+                    field == "model_name" and name.lower().endswith(WEIGHT_SUFFIXES)):
                 continue
+            name = model_widget_value(node["class_type"], field, name, [choices])
             if not _safe_model_name(name):
                 status = "unknown"
             else:

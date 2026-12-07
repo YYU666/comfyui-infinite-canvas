@@ -80,7 +80,7 @@ class ExtensionAPI:
             if path == "/api/extensions/import":
                 data = self._read(handler, MAX_ARCHIVE)
                 filename = urllib.parse.unquote(handler.headers.get("X-Filename", "workflow.json"))
-                result = self.store.import_bytes(data, filename)
+                result = self.store.import_bytes(data, filename, object_info=self.object_info)
             elif path == "/api/extensions/share":
                 from extension_sharing import share_extension
                 payload = read_json(self._read(handler, MAX_ARCHIVE), "share")

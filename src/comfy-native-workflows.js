@@ -34,7 +34,7 @@ export function buildBackgroundRemovalWorkflow(options, definitions) {
   }
   const choices = comfyOptions(comfyInput(loader, 'bg_removal_name')) || [];
   const model = BACKGROUND_MODELS.map(file => choices.find(choice => String(choice).split(/[\\/]/).at(-1) === file)).find(Boolean);
-  if (!model) throw new Error('请在 ComfyUI 的 models/background_removal 安装官方 BiRefNet-v2 权重。');
+  if (!model) throw new Error('请在 ComfyUI 的 models/background_removal 安装官方 BiRefNet-v2 权重。Built with DINOv3，权重遵循 Meta DINOv3 License。');
   const image = options.references?.find(ref => ref.slot === 'guide' && ref.kind === 'image')?.name;
   if (!image) throw new Error('请连接需要抠图的图片。');
   const graph = {

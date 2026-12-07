@@ -1,5 +1,9 @@
 # 模型与 LoRA 授权矩阵
 
+**BiRefNet-v2 · Built with DINOv3**。原作者 BiRefNet-v2 代码采用 MIT，权重还须遵守 Meta DINOv3 License。Comfy-Org 的重新打包权重模型卡标注 DINOv3 License。 [MIT](https://github.com/ZhengPeng7/BiRefNet-V2/blob/main/LICENSE) · [作者权重](https://huggingface.co/ZhengPeng7/BiRefNet-V2-DIS5K) · [Comfy 模型卡](https://huggingface.co/Comfy-Org/BiRefNet-v2) · [Meta DINOv3 License](https://ai.meta.com/resources/models-and-libraries/dinov3-license)
+
+YuE2 38 层 Tsunami Wave 权重为 CC BY-NC-SA 4.0，基础 YuE2-3B 为 CC BY-NC 4.0。工作台包、预设和安装流程不包含这两组权重。 [38 层模型卡](https://huggingface.co/goldhub/YuE2-RS-FTW-4.6B) · [基础模型卡](https://huggingface.co/m-a-p/YuE2-3B)
+
 可选 FLUX 3 Image Klein 权重适用 FLUX Kommunity License，来源与授权链接见 [FLUX3_KLEIN.md](FLUX3_KLEIN.md)。这组可选依赖独立于下面的 33 项记录，不继承工作台的 Apache-2.0 许可。
 
 可选 [H3-Image](H3_IMAGE.md) 使用独立的 [MiniMax-H3-Image Community License Agreement](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE)。与下方 H3 视频协议不同：年化收入超过 **100 万美元**，或向任何第三方提供托管服务，须事先通过 https://platform.minimax.io/license 取得书面授权；另有地域、署名、通知和使用限制。新增两份图片权重的许可链接登记在 [h3-image-sources.json](h3-image-sources.json)，不继承旧矩阵或工作台代码的授权。

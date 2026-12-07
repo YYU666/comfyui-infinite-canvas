@@ -59,6 +59,12 @@ def _license_records():
     klein = json.loads((root / 'flux3-klein.json').read_text(encoding='utf-8'))
     for row in klein['files']:
         records[row['path']] = {**row, 'license': klein['license']['name'], 'licenseUrl': klein['license']['url']}
+    for variant in ('dis5k', 'lite_dis5k', 'cod', 'hrsod'):
+        records[f'background_removal/birefnet_v2_{variant}_bf16.safetensors'] = {
+            'license': 'MIT (code) + Meta DINOv3 License (weights)',
+            'licenseUrl': 'https://huggingface.co/Comfy-Org/BiRefNet-v2',
+            'restrictions': 'Built with DINOv3。权重需遵守 Meta DINOv3 License。',
+        }
     for row in records.values():
         if 'H3' in row.get('license', ''):
             notice = notices['h3Image' if 'H3-Image' in row['license'] else 'h3Video']

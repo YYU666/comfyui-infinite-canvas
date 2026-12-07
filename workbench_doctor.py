@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from workbench_lifecycle import APP_VERSION, runtime_dir, utc_now
 from workbench_settings import read_deepseek_key
+from workbench_queue import HAPPYWAN_NODES
 
 NODE_DIRS = [
     "h3_workbench_refine",
@@ -187,12 +188,19 @@ class WorkbenchDoctor:
         custom_nodes = self.comfy_root / "ComfyUI" / "custom_nodes"
         missing_directories = [name for name in NODE_DIRS if not (custom_nodes / name).is_dir()]
         required = self._required_node_types()
-        registered = set()
+        definitions = {}
         online_error = None
         try:
-            registered = set(self._json_url("/object_info", timeout=max(self.timeout, 10)))
+            definitions = self._json_url("/object_info", timeout=max(self.timeout, 10))
+            if not isinstance(definitions, dict):
+                raise ValueError("object_info must be an object")
         except (OSError, ValueError, TypeError, json.JSONDecodeError, urllib.error.URLError) as exc:
             online_error = type(exc).__name__
+            definitions = {}
+        registered = set(definitions)
+        happywan = sorted(name for name in HAPPYWAN_NODES if (definitions.get(name) or {}).get("api_node"))
+        optional = ("可选能力未探测。" if online_error else f"HappyWan 云 API 已注册 {len(happywan)}/4，使用 Comfy 登录与积分。")
+        optional += " BiRefNet-v2 需支持工作台所用的 resolution 字段和权重识别。YuE2 38 层需包含 cc0fe986ca，节点枚举无法确认检查点层数。"
         missing_registered = sorted(required - registered) if not online_error else []
         problems = []
         if missing_directories:
@@ -203,10 +211,10 @@ class WorkbenchDoctor:
             problems.append(f"{len(missing_registered)} 个工作流节点未注册")
         status = "error" if problems else "ok"
         detail = "；".join(problems) if problems else f"目录齐全，工作流所需 {len(required)} 个节点均已注册。"
-        return _check("nodes", "节点目录与注册", status, detail,
+        return _check("nodes", "节点目录与注册", status, detail + " " + optional,
                       requiredCount=len(required), registeredCount=len(required & registered),
                       missingDirectories=missing_directories, missingRegistered=missing_registered,
-                      onlineError=online_error)
+                      onlineError=online_error, happyWanRegistered=happywan)
 
     def _models_check(self):
         manifest_path = self.workbench_root / "models" / "manifest.json"

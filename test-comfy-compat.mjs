@@ -3,12 +3,62 @@ import { test } from 'node:test';
 import { comfyCapabilityGeneration, observeComfyFeatures, refreshComfyInstance } from './src/comfy-capabilities.js';
 import { clearImageModelInstallCache, readImageModelInstall } from './src/image-model-install.js';
 import { buildBackgroundRemovalWorkflow, acceptsNativeMask } from './src/comfy-native-workflows.js';
-import { createComfyProgress, decodeComfyText } from './src/comfy-progress.js';
+import { comfyErrorPresentation, createComfyProgress, decodeComfyText } from './src/comfy-progress.js';
+import { buildHappyWanWorkflow, happyWanAvailable, happyWanModes } from './src/happywan.js';
 import { buildHdRefineWorkflow, buildReferenceWorkflow, buildWorkflow } from './src/workbench-api.js';
 import { extensionText } from './src/workflow-extensions.js';
 import { BIREfNET, comfyMockDefinitions, comfyTextFrame } from './test-fixtures/comfy-compat-mock.mjs';
 
 const buffer = (value) => value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+
+test('HappyWan uses the real per-mode V3 socket names, enum values and two outputs', () => {
+  const info = comfyMockDefinitions('tag');
+  const image = { kind: 'image', name: 'subject.png' };
+  const video = { kind: 'video', name: 'reference.mp4' };
+  const audio = { kind: 'audio', name: 'reference.wav' };
+  const run = (mode, references, extra = {}) => buildHappyWanWorkflow({ mode, references, prompt: '@Image1 @Video1 @Audio1', ...extra }, info);
+  const text = run('happyWanReference', []);
+  assert.deepEqual(text.happywan.inputs, { model: 'happywan', 'model.prompt': '@Image1 @Video1 @Audio1', 'model.resolution': '720P', 'model.ratio': 'adaptive', 'model.duration': '5', 'model.audio': true, 'model.seed': 42, 'model.watermark': false });
+  assert.deepEqual(text.save_video.inputs.video, ['happywan', 0]);
+  assert.equal(text.save_video.inputs['format.codec'], 'auto');
+  assert.deepEqual(text.save_last_frame.inputs.images, ['happywan', 1]);
+  const refs = run('happyWanReference', [image, video, audio].map(item => ({ ...item, slot: 'references' })), { happyWanModel: 'happywan-prime', happyWanDuration: -1, happyWanRatio: '21:9', happyWanResolution: '1080P' });
+  assert.equal(refs.happywan.inputs.model, 'happywan-prime');
+  assert.equal(refs.happywan.inputs['model.duration'], 'auto');
+  assert.deepEqual(refs.happywan.inputs['model.reference_images.image1'], ['source_0', 0]);
+  assert.deepEqual(refs.happywan.inputs['model.reference_videos.video1'], ['source_1', 0]);
+  assert.deepEqual(refs.happywan.inputs['model.reference_audios.audio1'], ['source_2', 0]);
+  assert.deepEqual(refs.source_2, { class_type: 'LoadAudio', inputs: { audio: 'reference.wav' } });
+  const frames = run('happyWanFrames', [{ ...image, slot: 'last' }]);
+  assert.deepEqual(frames.happywan.inputs['model.last_frame'], ['source_0', 0]);
+  assert.equal(frames.happywan.inputs['model.first_frame'], undefined);
+  assert.throws(() => run('happyWanFrames', []), /首帧/);
+  const edit = run('happyWanEdit', [{ ...video, slot: 'guide' }, { ...video, slot: 'references' }]);
+  assert.deepEqual(edit.happywan.inputs['model.video'], ['source_0', 0]);
+  assert.deepEqual(edit.happywan.inputs['model.reference_videos.video2'], ['source_1', 0]);
+  assert.ok(!('model.ratio' in edit.happywan.inputs) && !('model.duration' in edit.happywan.inputs));
+  const extend = run('happyWanExtend', [{ ...video, slot: 'guide' }], { happyWanDuration: 45 });
+  assert.equal(extend.happywan.inputs['model.duration'], '45');
+  assert.ok(!('model.ratio' in extend.happywan.inputs));
+  assert.throws(() => run('happyWanExtend', [{ ...video, slot: 'guide' }], { happyWanDuration: 46 }), /duration/);
+  assert.ok(happyWanModes.every(mode => happyWanAvailable(mode, info)));
+  assert.ok(happyWanModes.every(mode => !happyWanAvailable(mode, comfyMockDefinitions('legacy'))));
+  delete info.HappyWanImageToVideoApi;
+  assert.equal(happyWanAvailable('happyWanReference', info), true);
+  assert.equal(happyWanAvailable('happyWanFrames', info), false);
+});
+
+test('Comfy partner failures preserve exact budget text and distinguish rate limit from an outage', () => {
+  const detail = '<strong>Workspace budget reached.</strong>';
+  assert.deepEqual(comfyErrorPresentation({ status_code: 402, response: { error_type: 'budget_exceeded', detail, message: 'secondary' } }), { error: detail, stage: '生成失败' });
+  assert.match(comfyErrorPresentation({ status: 402, error_type: 'Budget_Exceeded', message: detail }).error, /add credits/);
+  assert.equal(comfyErrorPresentation({ exception_type: 'builtins.Exception', exception_message: detail }).error, detail);
+  assert.match(comfyErrorPresentation({ status_code: 402, error_type: 'budget_exceeded', detail: {} }).error, /workspace budget/);
+  const exception_type = 'comfy_api_nodes.util.exceptions.ApiServerError';
+  assert.equal(comfyErrorPresentation({ exception_type, exception_message: 'Rate Limit Exceeded: The server rate-limited this request, then the connection to it failed.\n' }).stage, '请求限流');
+  assert.equal(comfyErrorPresentation({ exception_type, exception_message: 'The API server is currently unreachable.' }).stage, '生成失败');
+  assert.equal(comfyErrorPresentation({ status: 429 }).stage, '请求限流');
+});
 
 test('boot change discards late object_info and old feature responses', async () => {
   clearImageModelInstallCache();

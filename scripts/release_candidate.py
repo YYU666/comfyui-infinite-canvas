@@ -17,6 +17,8 @@ from assert_package_evidence import assert_packages
 from assert_runtime_evidence import assert_runtime
 from build_runtime_package import lock_sha256, runtime_asset_name, runtime_identity
 from build_update_package import ROOT, assert_release_tag, parse_version
+from build_update_package import build as build_update
+from build_portable_package import build_portable
 
 
 def assert_versions(tag):
@@ -53,6 +55,29 @@ def validate_packages(directory, tag):
             if corrupt_member is not None:
                 raise RuntimeError(f"{name} has a corrupt ZIP member: {corrupt_member}")
     return files
+
+
+def build_local_pair(directory, tag, dist):
+    """Build and validate the two local app packages without a runtime or GitHub write."""
+    clean = subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain"], cwd=ROOT, text=True)
+    if clean:
+        raise RuntimeError("Freeze a clean source commit before building a local pair.")
+    directory.mkdir(parents=True, exist_ok=False)
+    build_update(tag, directory)
+    build_portable(tag, directory, dist)
+    assert_packages(directory)
+    for name in ("update", "portable"):
+        with ZipFile(directory / f"refmuse-{name}-{tag}.zip") as archive:
+            manifest = json.loads(archive.read("release-files.json"))
+            rows = manifest["files"]
+            paths = [row["path"] for row in rows]
+            if (manifest["version"] != tag or len(set(paths)) != len(paths)
+                    or sorted(archive.namelist()) != sorted([*paths, "release-files.json"]) or archive.testzip() is not None):
+                raise RuntimeError(f"Local {name} manifest does not match the ZIP.")
+            for row in rows:
+                with archive.open(row["path"]) as member:
+                    if file_digest(member, "sha256").hexdigest() != row["sha256"]:
+                        raise RuntimeError(f"Local {name} member digest does not match: {row['path']}")
 
 
 class GitHubRelease:
@@ -168,8 +193,15 @@ def main():
     parser.add_argument("tag")
     parser.add_argument("--packages", type=Path)
     parser.add_argument("--publish-sha")
+    parser.add_argument("--build-local-pair", type=Path, metavar="NEW_DIRECTORY")
+    parser.add_argument("--dist", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     assert_versions(args.tag)
+    if args.build_local_pair:
+        if args.packages or args.publish_sha:
+            parser.error("--build-local-pair is a local-only operation")
+        build_local_pair(args.build_local_pair.resolve(), args.tag, args.dist.resolve())
+        return
     if args.publish_sha and args.packages is None:
         parser.error("--publish-sha requires --packages")
     if args.packages is not None:

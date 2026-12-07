@@ -9,6 +9,7 @@ import {
   buildWorkflow, cancelPrompt, createClientId, durationToFrames, extractVideos,
   getHistory, getSystemStats, openProgressSocket, queuePrompt, uploadImage,
 } from './workbench-api';
+import { comfyErrorPresentation } from './comfy-progress.js';
 import './styles.css';
 
 const EXAMPLES = [
@@ -187,7 +188,7 @@ export default function App({ onCanvasMode }) {
         }
       },
       onExecutionError(data) {
-        updateActive((old) => old ? { ...old, state: 'error', stage: '生成失败', error: data.exception_message || 'ComfyUI 执行出错' } : old);
+        updateActive((old) => old ? { ...old, state: 'error', ...comfyErrorPresentation(data, 'ComfyUI 执行出错') } : old);
       },
       onInterrupted() {
         updateActive((old) => old ? { ...old, state: 'cancelled', stage: '已取消生成' } : old);
