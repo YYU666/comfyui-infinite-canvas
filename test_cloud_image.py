@@ -22,7 +22,7 @@ from PIL import Image, PngImagePlugin
 
 from canvas_page_bridge import CanvasPageBridge
 from cloud_api import CloudAPI
-from cloud_provider_secrets import CloudError, CloudSecrets, parse_base, request_json, resolve_target
+from cloud_provider_secrets import CloudError, CloudSecrets, parse_base, redact, request_json, resolve_target
 from native_cloud_image import CloudImage
 from project_api import ProjectAPI
 from project_store import ProjectStore, StoreError
@@ -534,6 +534,71 @@ class CloudTest(unittest.TestCase):
         for file in project.rglob("*"):
             if file.is_file():
                 self.assertNotIn(self.key.encode(), file.read_bytes())
+
+    def test_project_identifiers_survive_validation_export_and_redaction(self):
+        node_ids = [
+            "mask-editor-workspace-v2",
+            "task-74a21f9825be-pipeline",
+            "dusk-lighting-cinematic-shot",
+            "desk-lamp-photorealistic",
+        ]
+        edge_id = "edge-cloud-result-1-xyzsk-references-1796614080000"
+        current = self.store.get(self.project)
+        canvas = current["canvas"]
+        canvas["nodes"] = [
+            {"id": identifier, "type": "note", "position": {"x": 0, "y": index}, "data": {"title": identifier}}
+            for index, identifier in enumerate(node_ids)
+        ]
+        canvas["edges"] = [{"id": edge_id, "source": node_ids[0], "target": node_ids[1]}]
+
+        self.assertEqual(self.store.save(self.project, current, current["revision"])["canvas"], canvas)
+        self.assertEqual(self.store.get(self.project)["canvas"], canvas)
+        with zipfile.ZipFile(self.store.export(self.project)) as archive:
+            self.assertEqual(json.loads(archive.read("project.json"))["canvas"], canvas)
+        for identifier in [*node_ids, edge_id]:
+            self.assertEqual(redact(identifier, self.secrets.keys()), identifier)
+
+    def test_bare_keys_are_rejected_and_redacted_at_real_boundaries(self):
+        self.prepare("openai")
+        current = self.store.get(self.project)
+        node = current["canvas"]["nodes"][0]["data"]
+        keys = {"sk-": "sk-" + "a" * 24, "sk-proj-": "sk-proj-" + "b" * 24, "AIza": "AIza" + "c" * 32}
+        delimiters = ("", " ", '"', "'", ":", "中文")
+        for kind, key in keys.items():
+            for delimiter in delimiters:
+                with self.subTest(kind=kind, delimiter=delimiter):
+                    node["prompt"] = delimiter + key
+                    self.assertEqual(redact(node["prompt"], self.secrets.keys()), delimiter + "[已隐藏]")
+                    with self.assertRaises(StoreError) as blocked:
+                        self.store.save(self.project, current, current["revision"])
+                    self.assertEqual(blocked.exception.code, "CLOUD_CREDENTIAL_IN_PROJECT")
+
+        # Simulate a project persisted before credential validation was enabled.
+        node["prompt"] = " ".join(keys.values())
+        with patch.object(self.store, "validate_document", None):
+            self.store.save(self.project, current, current["revision"])
+        with self.assertRaises(StoreError) as blocked:
+            self.store.export(self.project)
+        self.assertEqual(blocked.exception.code, "CLOUD_CREDENTIAL_IN_PROJECT")
+
+    def test_known_saved_and_environment_keys_are_redacted_inside_identifiers(self):
+        saved_key = "sk-" + "s" * 24
+        env_key = "sk-" + "e" * 24
+        for source, key in (("saved", saved_key), ("env", env_key)):
+            with self.subTest(source=source):
+                identifier = f"reference_{key}-preview"
+                self.assertEqual(redact(identifier, set()), identifier)
+                self.prepare("openai", prompt=identifier)
+                current = self.store.get(self.project)
+                with patch.dict(os.environ, {"OPENAI_API_KEY": env_key if source == "env" else ""}):
+                    if source == "saved":
+                        self.secrets.update("openai", key=saved_key)
+                    self.assertEqual(redact(identifier, self.secrets.keys()), "reference_[已隐藏]-preview")
+                    for write in (lambda: self.store.save(self.project, current, current["revision"]),
+                                  lambda: self.store.export(self.project)):
+                        with self.assertRaises(StoreError) as blocked:
+                            write()
+                        self.assertEqual(blocked.exception.code, "CLOUD_CREDENTIAL_IN_PROJECT")
 
     def test_official_alias_mapping_without_external_request(self):
         self.secrets.update("openai", key=self.key)

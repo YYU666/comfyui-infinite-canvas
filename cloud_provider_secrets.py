@@ -26,7 +26,7 @@ KEY = re.compile(r"[!-~]{8,1024}")
 LOOPBACK = {"localhost", "127.0.0.1"}
 NUMERIC_HOST = re.compile(r"(?:[0-9]+|0x[0-9a-f]*)(?:\.(?:[0-9]+|0x[0-9a-f]*))*")
 NAT64 = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"))
-SECRET_PATTERN = re.compile(r"sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{30,}")
+SECRET_PATTERN = re.compile(r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{30,})")
 MAX_RESPONSE = 112 * 1024 * 1024
 
 
