@@ -19,8 +19,8 @@
 
 ## 验收命令与结果
 
-- `C:/ComfyUI_windows_portable/python_embeded/python.exe test_agent_protocol.py`：3 项通过，覆盖预算、短句柄、增量、冲突、四操作幂等和无浏览器语义全链路。
-- `C:/ComfyUI_windows_portable/python_embeded/python.exe test_agent_api.py`：2 项通过，HTTP 全链路、CLI、MCP initialize/tools/resources/call 均通过，全程未打开浏览器。
+- `python test_agent_protocol.py`：3 项通过，覆盖预算、短句柄、增量、冲突、四操作幂等和无浏览器语义全链路。
+- `python test_agent_api.py`：2 项通过，HTTP 全链路、CLI、MCP initialize/tools/resources/call 均通过，全程未打开浏览器。
 - `scripts/agent_benchmark.py`：200 节点/20 镜头/5 角色/50 Take fixture 全部达标：
   - digest 15/100 tokens；query 64/150；写回执 22/30。
   - 四操作 apply 48/200；wait 25/50；工具 schema 336/600。

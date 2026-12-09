@@ -9,7 +9,7 @@ python_embeded\python.exe -B video-workbench\install.py --comfy-root "."
 python_embeded\python.exe -B video-workbench\agent_cli.py start --timeout 120
 ```
 
-安装器使用锁定依赖和节点提交构建 `dist/`，保留已有节点，不自动下载模型。就绪以退出码 0、`ok:true`、`workbenchReady:true`、`comfyReady:true` 和返回的 `url` 为准。使用实际地址复用用户已有侧面页。失败时报告未就绪的服务和日志。有运行或排队任务时，保留正在使用的实例及显存。
+安装器使用锁定依赖和节点提交构建 `dist/`，保留已有节点，不自动下载模型。就绪以退出码 0、`ok:true`、`workbenchReady:true`、`comfyReady:true` 和返回的 `url` 为准。使用实际地址复用用户已有画布页。失败时报告未就绪的服务和日志。有运行或排队任务时，保留正在使用的实例及显存。
 
 按 [模型目录](MODEL_CATALOG.md) 给出所需套装、缺失文件、字节和 GiB、可复用项、已知显存要求及许可来源。用户确认具名套装后，再按根目录规程安装与校验。路径和版本查 `models/manifest.json`，来源查 `models/SOURCES.md`。有 SHA256 的核对哈希，其余只做大小检查并标为待核实。核心七项 `core-h3` 为 71.163 GiB，33 项 `full` 仅在用户明确选择时安装。Muse V3.0 FP8 暂无匹配公开文件，realism engine 只按来源表找单文件，不能用相似权重顶替。许可查 [模型许可](../models/LICENSES.md) 和作者条款。
 

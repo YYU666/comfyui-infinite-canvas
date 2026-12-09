@@ -1,4 +1,9 @@
-# Refmuse 本地工作台 v1.2.3
+# Refmuse 本地工作台 v1.2.4
+
+- 以 ComfyUI v0.47.5 和 2026-12-09 固定主线快照为参考。节点库支持 Nano Banana 3 合作云图片与 SVG 工作流，诊断显示已注册的合作节点和可选 Steppe 节点。
+- ComfyUI 中断与失败分开显示。多工作流并发及前端下载进度改进的适用版本见 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)。
+
+## v1.2.3 · ComfyUI 兼容
 
 - 支持 ComfyUI v0.47.4 注册的 HappyWan 合作云视频节点，包括文生/多参考、首尾帧、视频编辑和延长。工作区预算和上游限流显示相应的消息。
 - 节点库可导入 ComfyUI 1.0 与 0.4 界面工作流 JSON。BiRefNet-v2 和 YuE2 38 层支持取决于后台版本。 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)

@@ -1,4 +1,39 @@
-# Refmuse 1.2.3 与 ComfyUI 的兼容范围
+# Refmuse 1.2.4 与 ComfyUI 的兼容范围
+
+## 2026-12-09 固定参考与探测
+
+| ComfyUI | 固定提交 | 配套版本 | 这条线的能力 |
+| --- | --- | --- | --- |
+| v0.47.5 发布线 | `fb5f03bf629f7e359afcaa609d041de790beb2c1` | 前端 `1.59.15`、模板 `0.11.128`、`comfy-aimdo==0.6.0` | Nano Banana 3 合作 API、BFL 节点迁移到 Comfy Router。 [发布标签](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.47.5) · [requirements](https://github.com/Comfy-Org/ComfyUI/blob/fb5f03bf629f7e359afcaa609d041de790beb2c1/requirements.txt) · [BFL #18276](https://github.com/Comfy-Org/ComfyUI/pull/18276) |
+| `master` 固定参考 | `58273d2439ecefee61d35f13da213f08113678e8` | 前端 `1.61.13`、模板 `0.11.128`、`comfy-aimdo==0.6.2` | 包含 Nano Banana 3、多工作流 Part 1 和结束态 `workflow_id` 修复。 [固定提交](https://github.com/Comfy-Org/ComfyUI/commit/58273d2439ecefee61d35f13da213f08113678e8) · [requirements](https://github.com/Comfy-Org/ComfyUI/blob/58273d2439ecefee61d35f13da213f08113678e8/requirements.txt) |
+
+### Nano Banana 3 合作云图片
+
+ComfyUI `partner/image/Gemini` 从主线 `401c62fded62` 起注册以下两个合作 API 节点，v0.47.5 也已包含。连接诊断按当前实例的 `/object_info` 分别报告两个节点。它们需要 Comfy 登录与积分，图像生成在合作云服务运行，无需下载本地模型或使用 3090 Ti 推理。Refmuse 通过原有 ComfyUI 工作流入口执行。使用从 Comfy 账号获取的 `H3_COMFY_ORG_API_KEY` 环境变量时，服务端仅对由指定合作节点和受支持的加载、保存、预览节点组成的图向回环 ComfyUI 转交密钥。 [节点 PR #18295](https://github.com/Comfy-Org/ComfyUI/pull/18295) · [固定节点接口](https://github.com/Comfy-Org/ComfyUI/blob/fb5f03bf629f7e359afcaa609d041de790beb2c1/comfy_api_nodes/nodes_gemini.py) · [Comfy Partner Nodes](https://docs.comfy.org/tutorials/partner-nodes/overview)
+
+| 注册类 | 官方接口 |
+| --- | --- |
+| `GeminiNanoBanana3` | 文生图或接入最多 14 张参考图。`1K`、`2K`、`4K`、`8K` 预设提供 `1:4`、`4:1`、`1:8`、`8:1` 等比例。`custom` 接受宽高，单边 512–5632 像素、步长 32，总像素不超过 2048 × 2048、比例最大 8:1。`background` 为 `auto`、`opaque` 或 `transparent`，`thinking_level` 为 `MINIMAL`、`MEDIUM` 或 `HIGH`。 |
+| `GeminiNanoBanana3SVG` | 支持最多 14 张参考图，使用 `SVG_LAYERING` 生成可编辑分层 SVG，分辨率 `1K` 或 `2K`，并输出栅格预览。将输出 0 接到 ComfyUI 的 `SaveSVGNode` 保存 SVG，输出 1 接 `SaveImage` 或 `PreviewImage` 供 Refmuse 画布显示。 |
+
+从节点库导入 ComfyUI `.json`。界面图可在 ComfyUI 里先设好尺寸分支及参考图端口，Refmuse 按当前节点定义解析分支参数和素材连接。官方模板索引和 PyPI 已发布的 `comfyui-workflow-templates==0.11.128` 对应下列文件。图层分解模板使用 `GeminiNanoBanana3` 生成图像，并通过 `SaveText` 保存文本。要生成可编辑 SVG，另建带 `GeminiNanoBanana3SVG` 和 `SaveSVGNode` 的图。图生图模板里的滑块比较留在 ComfyUI，画布交付保存的图像。 [PyPI 0.11.128](https://pypi.org/project/comfyui-workflow-templates/0.11.128/) · [模板索引](https://github.com/Comfy-Org/workflow_templates/blob/v0.11.128/templates/index.json) · [模板 PR #1556](https://github.com/Comfy-Org/workflow_templates/pull/1556)
+
+| 索引标题 | 工作流 JSON |
+| --- | --- |
+| Nano Banana Pro 3: Text to Image | [`api_nano_banana_pro_3_t2i.json`](https://github.com/Comfy-Org/workflow_templates/blob/v0.11.128/templates/api_nano_banana_pro_3_t2i.json) |
+| Nano Banana Pro 3: Image Edit | [`api_nano_banana_pro_3_image_edit.json`](https://github.com/Comfy-Org/workflow_templates/blob/v0.11.128/templates/api_nano_banana_pro_3_image_edit.json) |
+| Layer Decomposition: Nano Banana Pro 3 | [`api_nano_banana_pro_3_layer_split.json`](https://github.com/Comfy-Org/workflow_templates/blob/v0.11.128/templates/api_nano_banana_pro_3_layer_split.json) |
+
+### 并发、取消与模型下载进度
+
+- 上游在 [#17488](https://github.com/Comfy-Org/ComfyUI/pull/17488) 引入 `--max-concurrent-workflows`，默认 `1`。本次两条参考线中，仅 `master` 固定快照 `58273d2439ec` 含该参数及 [#18290](https://github.com/Comfy-Org/ComfyUI/pull/18290) 的结束态 `workflow_id` 修复。建议仅把多工作流用于合作云节点的异步等待交错。24 GB 单卡应保持本地模型串行采样，禁止并发采样多个模型。
+- ComfyUI 前端独立发布的 `v1.61.17` 区分 `Cancelled` 和 `Failed`，保留总下载字节和精确进度。固定主线随附 `1.61.13`。Refmuse 根据 ComfyUI 历史状态中的 `execution_interrupted` 区分取消与失败。Refmuse 自己的依赖检查已显示可下载模型的合计 GiB，并以 `totalBytes` 计算进度。 [前端 v1.61.17](https://github.com/Comfy-Org/ComfyUI_frontend/releases/tag/v1.61.17) · [下载进度 #25122](https://github.com/Comfy-Org/ComfyUI_frontend/pull/25122) · [取消状态 #25127](https://github.com/Comfy-Org/ComfyUI_frontend/pull/25127)
+
+### 可选 Steppe-H3-Video
+
+外部 MIT 自定义节点 `tensorforger/ComfyUI-Steppe` 的 `42e290d3c7` 快照为 1.4.1。连接诊断识别 `SteppeLoadUpscaler`（Load Steppe Upscaler）和 `SteppeUpscaleLatent`（Steppe Upscale Latent）。接 MiniMax H3 视频 VAE 的 24 通道 latent，可选空间 2×、时间 2×或同时放大，并用同一 VAE 解码。24 GB 单卡应与 H3 DiT 串行并先卸载 DiT，显存紧张时选 `tiled`。Refmuse 仅诊断注册。外部加载器可能在首次使用时自行下载权重。权重受 MiniMax H3 Community License Agreement 约束，社区许可适用地域排除欧盟、英国、韩国和美国，使用前自行确认授权。 [Steppe 固定文档](https://github.com/tensorforger/ComfyUI-Steppe/blob/42e290d3c7/README.md#minimax-h3-video-in-140) · [Steppe 权重许可](https://huggingface.co/TensorForger/Steppe-H3-Video/blob/main/LICENSE) · [MiniMax 原文](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE)
+
+## v1.2.3 兼容记录
 
 ## 2026-12-08 固定参考与探测
 

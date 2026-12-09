@@ -308,7 +308,7 @@ export default function App({ onCanvasMode }) {
         <section className="preview-column">
           <div className="preview-card">
             <div className="preview-toolbar"><div><span className="preview-dot" />{selected ? '作品预览' : active ? '生成预览' : '预览窗口'}</div><div>
-              {selected && <><IconButton label="下载视频" onClick={() => window.open(selected.url, '_blank')}><ArrowDownToLine size={17} /></IconButton><IconButton label="打开文件夹位置说明" onClick={() => setNotice({ type: 'success', text: '视频保存在 D:\\ComfyUI_Output\\video 目录。' })}><FolderOpen size={17} /></IconButton></>}
+              {selected && <><IconButton label="下载视频" onClick={() => window.open(selected.url, '_blank')}><ArrowDownToLine size={17} /></IconButton><IconButton label="打开文件夹位置说明" onClick={() => setNotice({ type: 'success', text: '视频保存在当前 ComfyUI 实例的输出目录。' })}><FolderOpen size={17} /></IconButton></>}
               <IconButton label="更多作品" onClick={() => setPage('history')}><MoreHorizontal size={18} /></IconButton>
             </div></div>
             <div className="preview-stage">
@@ -341,7 +341,7 @@ export default function App({ onCanvasMode }) {
       {page === 'models' && <section className="page-content models-page">
         <div className="model-hero"><div className="model-logo">H3</div><div><span className="eyebrow">LOCAL VIDEO MODEL</span><h2>MiniMax H3</h2><p>文字、首尾帧图片生成视频，并同步生成声音。</p></div><span className={`model-status ${status.state}`}><i />{status.state === 'online' ? '模型服务正常' : '等待本地服务'}</span></div>
         <div className="model-metrics"><div><Gauge size={19} /><span>默认精度</span><strong>Int8 ConvRot</strong></div><div><Zap size={19} /><span>加速方案</span><strong>8 步 Turbo</strong></div><div><Monitor size={19} /><span>视频规格</span><strong>24 FPS · MP4</strong></div><div><Cpu size={19} /><span>运行设备</span><strong>{gpuMemory}</strong></div></div>
-        <div className="model-details"><div className="section-title"><label>已配置模型</label><span>文件保存在 D:\\H3-Models</span></div>
+        <div className="model-details"><div className="section-title"><label>已配置模型</label><span>模型目录由当前 ComfyUI 实例配置</span></div>
           {[['视频生成模型','minimax_h3_fl2va_pruned_int8_convrot.safetensors'],['文本编码器','qwen3vl_32b_minimax_h3_int8_convrot.safetensors'],['视频 / 音频 VAE','Int8 Video VAE + FP32 Audio VAE'],['Turbo LoRA','minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors']].map(([name,file]) => <div className="model-file" key={name}><div><strong>{name}</strong><code>{file}</code></div><span><Check size={13} />已配置</span></div>)}
         </div>
         <div className="settings-note"><Info size={18} /><div><strong>需要更多控制？</strong><p>点击右上角“高级节点”可打开原始 ComfyUI。模型、输出目录和原工作流均保持不变。</p></div></div>

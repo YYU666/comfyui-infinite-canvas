@@ -14,6 +14,12 @@ export function comfyErrorPresentation(data, fallback = '生成执行失败') {
   return { error: message || fallback, stage: '生成失败' };
 }
 
+export function comfyHistoryInterrupted(status) {
+  return Array.isArray(status?.messages) && status.messages.findLast(
+    item => Array.isArray(item) && item[1] && ['execution_interrupted', 'execution_error'].includes(item[0]),
+  )?.[0] === 'execution_interrupted';
+}
+
 export function decodeComfyText(frame) {
   if (!(frame instanceof ArrayBuffer) || frame.byteLength < 9) return null;
   const header = new DataView(frame);

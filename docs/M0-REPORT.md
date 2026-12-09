@@ -6,7 +6,7 @@
 
 ## 关键变更
 
-- 旧部署 `C:\ComfyUI_windows_portable\video_workbench` 整体移至忽略的 `_archive/video_workbench-20261029/`；`run_video_workbench.bat` 已指向唯一源码的 `启动.vbs`。
+- 旧部署目录整体移至忽略的 `_archive/video_workbench-20261029/`；`run_video_workbench.bat` 已指向唯一源码的 `启动.vbs`。
 - `deepseek.key` 已备份到 `%USERPROFILE%\.h3\deepseek.key`，SHA-256 比对一致后移除旧部署及归档内密钥；密钥未读取、未入库。
 - 冻结 `schema/project.schema.json`、最小示例、校验脚本及负例；覆盖项目、画布、角色、服装、场景、镜头、条和资产索引。
 - 新增 `启动.vbs`、`启动.bat`、`停止.bat`、`stop.py`；支持 8790–8799 动态端口、启动互斥、`instance.json`、随机令牌、健康检查、后台日志和优雅停止。

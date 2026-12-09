@@ -305,7 +305,7 @@ export default function ProjectLauncher({ onOpen }) {
           <p className="modal-help">自定义位置必须位于默认项目根目录中；同名文件夹不会被覆盖。</p>
         </>}
         {dialog.type === 'rename' && <label>项目名称<input autoFocus name="name" required maxLength={80} defaultValue={dialog.project.name} /></label>}
-        {dialog.type === 'open-path' && <><label>项目文件夹路径<input autoFocus name="path" required placeholder="例如：D:\\Projects\\我的项目" /></label><p className="modal-help">文件夹中必须包含有效的 project.json；已有项目不会被覆盖。</p></>}
+        {dialog.type === 'open-path' && <><label>项目文件夹路径<input autoFocus name="path" required placeholder="粘贴项目文件夹的完整路径" /></label><p className="modal-help">文件夹中必须包含有效的 project.json；已有项目不会被覆盖。</p></>}
         {dialog.type === 'delete' && <p className="delete-confirmation">确定将“{dialog.project.name}”移入回收站吗？项目文件和素材仍保留，可以从回收站恢复。</p>}
         <div className="modal-actions"><button type="button" onClick={() => setDialog(null)}>取消</button><button className={dialog.type === 'delete' ? 'danger' : 'primary'} disabled={!!busy} type="submit">{busy ? <LoaderCircle className="spin" size={15} /> : dialog.type === 'delete' ? <Trash2 size={15} /> : <Check size={15} />}{dialog.type === 'delete' ? '移入回收站' : '确定'}</button></div>
       </form>

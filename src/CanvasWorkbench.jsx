@@ -67,7 +67,7 @@ import { shareSource, suggestShareMetadata, resolvedLegacyShareError } from './w
 import { customInput, declaredHistory, extensionMedia, extensionText, extensionNodeData, getExtension, prepareExtension, importCatalogExtension, extensionDependencies } from './workflow-extensions';
 import { backgroundOutputs, buildBackgroundRemovalWorkflow, H3_WINDOW_MODES, readWorkflowDefinitions } from './comfy-native-workflows';
 import { HAPPYWAN, buildHappyWanWorkflow, happyWanAccepts, happyWanAvailable, happyWanDurations, happyWanHandles, happyWanMissing, happyWanModels, happyWanModes, happyWanOutputs, happyWanRatios, happyWanResolutions, probeHappyWan } from './happywan.js';
-import { comfyErrorPresentation } from './comfy-progress.js';
+import { comfyErrorPresentation, comfyHistoryInterrupted } from './comfy-progress.js';
 import { flushSync } from 'react-dom';
 import { inspectionQuery, canInspectNode } from './workflow-inspector';
 import CanvasProjectMenu from './CanvasProjectMenu';
@@ -1442,7 +1442,12 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           if (!current || current.data.promptId !== node.data.promptId || !shouldReconcileCompletion(current)) continue;
           const entry = history?.[node.data.promptId];
           if (entry?.status?.completed) await completeGeneration(node.id, node.data.promptId, entry);
-          else if (entry?.status?.status_str === 'error') updateNode(node.id, { status: 'error', stage: '生成失败', error: 'ComfyUI 任务执行失败，请查看生成记录。' });
+          else if (entry?.status?.status_str === 'error') {
+            const patch = comfyHistoryInterrupted(entry.status)
+              ? { status: 'cancelled', stage: '已取消', progress: 0, error: null }
+              : { status: 'error', stage: '生成失败', error: 'ComfyUI 任务执行失败，请查看生成记录。' };
+            updateNode(node.id, patch);
+          }
         }
       } catch { /* Keep the existing socket flow when the history endpoint is unavailable. */ }
       finally { checking = false; }

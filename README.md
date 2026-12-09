@@ -4,6 +4,10 @@
 
 把本地 ComfyUI 包装为无限画布：素材引用、全能参考、首尾帧、角色替换、Krea2／MOSS／H3-Image 生图、Qwen 2.1／H3-Image 多图编辑、局部写实修复、无抠图换装、四视图、图片／视频高清和显存清理。用户要在画布上看到的图片或视频，在可见节点上创建、连接、提交并等待终态；标准步骤见 [`docs/AGENT_MANUAL.md`](docs/AGENT_MANUAL.md)。
 
+## v1.2.4 · ComfyUI 兼容
+
+节点库可导入 ComfyUI 的 Nano Banana 3 合作云图片工作流，支持连接实例注册的图片和 SVG 节点。ComfyUI 后台中断的任务显示「已取消」。[兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)
+
 ## v1.2.3 · ComfyUI 兼容
 
 新增 HappyWan 合作云视频、ComfyUI 界面工作流 JSON 导入和云 API 错误提示。BiRefNet-v2 智能抠图和 H3 窗口采样根据所连接的 ComfyUI 接口启用。 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)
@@ -260,10 +264,12 @@ MiniMax H3、Qwen 2.1、SAM3、SeedVR2 和循环节点由新版 ComfyUI 本体�
 
 不同 Agent 可接力同一项目：`state(view=context)` 返回持久化的目标、验收标准、已验证结论、下一步和活动任务，`handoff.update` 用于接手与交接。画布顶栏“接力”提供相同记录；暂停只作协调提示，不取消任务，写入仍受 revision 冲突保护。
 
+在便携版根目录下安装本仓库时，从仓库目录调用同级的便携版 Python。
+
 ```bat
-C:\ComfyUI_windows_portable\python_embeded\python.exe agent_cli.py state --project prj_xxx
-C:\ComfyUI_windows_portable\python_embeded\python.exe agent_mcp.py
-C:\ComfyUI_windows_portable\python_embeded\python.exe scripts\agent_benchmark.py
+..\python_embeded\python.exe agent_cli.py state --project prj_xxx
+..\python_embeded\python.exe agent_mcp.py
+..\python_embeded\python.exe scripts\agent_benchmark.py
 ```
 
 ## 常用开发检查

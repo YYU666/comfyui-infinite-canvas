@@ -1,12 +1,17 @@
 param(
-    [string]$PythonPath = 'C:\ComfyUI_windows_portable\python_embeded\python.exe'
+    [string]$PythonPath
 )
 
 $ErrorActionPreference = 'Stop'
 $developmentRoot = Split-Path -Parent $PSScriptRoot
+if (-not $PythonPath) {
+    $portableRoot = Split-Path -Parent $developmentRoot
+    $PythonPath = Join-Path $portableRoot 'python_embeded\python.exe'
+}
 if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
     throw "找不到项目 Python，请通过 -PythonPath 指定已安装工作台依赖的 Python。"
 }
+$PythonPath = (Resolve-Path -LiteralPath $PythonPath).ProviderPath
 $developmentUiRoot = Join-Path $developmentRoot '.cache\feature-dev\ui'
 if (-not (Test-Path -LiteralPath (Join-Path $developmentUiRoot 'index.html'))) {
     throw '请先配置本机工具清单，再运行 npm run build:canvas-dev。'

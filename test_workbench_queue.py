@@ -358,7 +358,8 @@ class QueueTests(unittest.TestCase):
                 adapter.cancel("target")
                 self.assertEqual(calls[0], ("/queue", None))
                 self.assertEqual(calls[1], ("/queue", {"delete": ["target"]}))
-                self.assertEqual(any(path == "/interrupt" for path, _ in calls), expected_interrupt)
+                interrupts = [body for path, body in calls if path == "/interrupt"]
+                self.assertEqual(interrupts, [{"prompt_id": "target"}] if expected_interrupt else [])
 
     def test_comfy_empty_success_response_is_accepted(self):
         class EmptyResponse:

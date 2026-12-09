@@ -3,13 +3,21 @@ import { test } from 'node:test';
 import { comfyCapabilityGeneration, observeComfyFeatures, refreshComfyInstance } from './src/comfy-capabilities.js';
 import { clearImageModelInstallCache, readImageModelInstall } from './src/image-model-install.js';
 import { buildBackgroundRemovalWorkflow, acceptsNativeMask } from './src/comfy-native-workflows.js';
-import { comfyErrorPresentation, createComfyProgress, decodeComfyText } from './src/comfy-progress.js';
+import { comfyErrorPresentation, comfyHistoryInterrupted, createComfyProgress, decodeComfyText } from './src/comfy-progress.js';
 import { buildHappyWanWorkflow, happyWanAvailable, happyWanModes } from './src/happywan.js';
 import { buildHdRefineWorkflow, buildReferenceWorkflow, buildWorkflow } from './src/workbench-api.js';
 import { extensionText } from './src/workflow-extensions.js';
 import { BIREfNET, comfyMockDefinitions, comfyTextFrame } from './test-fixtures/comfy-compat-mock.mjs';
 
 const buffer = (value) => value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+
+test('Comfy error history identifies interrupted prompts separately from execution errors', () => {
+  const interrupted = ['execution_interrupted', { prompt_id: 'prompt', workflow_id: 'workflow' }];
+  const failed = ['execution_error', { prompt_id: 'prompt', exception_message: 'fixture failure' }];
+  assert.equal(comfyHistoryInterrupted({ status_str: 'error', completed: false, messages: [interrupted] }), true);
+  assert.equal(comfyHistoryInterrupted({ status_str: 'error', completed: false, messages: [interrupted, failed] }), false);
+  assert.equal(comfyHistoryInterrupted({ status_str: 'error' }), false);
+});
 
 test('HappyWan uses the real per-mode V3 socket names, enum values and two outputs', () => {
   const info = comfyMockDefinitions('tag');

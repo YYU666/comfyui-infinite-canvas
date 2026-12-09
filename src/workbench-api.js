@@ -1385,7 +1385,7 @@ export function openQueueEvents(handlers = {}) {
 }
 
 export async function cancelPrompt(promptId) {
-  await comfyFetch('/interrupt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  await comfyFetch('/interrupt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(promptId ? { prompt_id: promptId } : {}) });
   if (promptId) {
     await comfyFetch('/queue', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

@@ -161,38 +161,46 @@ def validate_ui_workflow(document):
 
 def _input_widgets(node, definition, linked_slots):
     widgets = node.get("widgets_values", [])
-    fields = definition.get("input", {})
-    widget_specs = {}
-    for section in ("required", "optional"):
-        values = fields.get(section, {})
-        for field in definition.get("input_order", {}).get(section, list(values)):
-            spec = values.get(field, [])
-            config = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
-            if spec and not config.get("forceInput") and (isinstance(spec[0], list) or spec[0] in {"COMBO", "INT", "FLOAT", "BOOLEAN", "STRING", "COLOR", "COMFY_DYNAMICCOMBO_V3"}):
-                widget_specs[field] = config
+
+    def widget_specs(fields, order):
+        for section in ("required", "optional"):
+            specs = fields.get(section, {})
+            for field in order.get(section, specs):
+                spec = specs.get(field, [])
+                config = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+                if spec and not config.get("forceInput") and (isinstance(spec[0], list) or spec[0] in {"COMBO", "INT", "FLOAT", "BOOLEAN", "STRING", "COLOR", "COMFY_DYNAMICCOMBO_V3"}):
+                    yield field, config, spec[0]
+
+    specs = list(widget_specs(definition.get("input", {}), definition.get("input_order", {})))
     if isinstance(widgets, dict) and type(widgets.get("length")) is not int:
-        return {field: value for field, value in widgets.items() if field in widget_specs or field.startswith(tuple(name + "." for name in widget_specs))}
+        names = {field for field, _, _ in specs}
+        prefixes = tuple(name + "." for name in names)
+        return {field: value for field, value in widgets.items() if field in names or field.startswith(prefixes)}
     if isinstance(widgets, dict):
         require(0 <= widgets["length"] <= 10000, "ComfyUI widget 值数量无效。", "WORKFLOW_UI_INVALID")
         widgets = [widgets.get(str(index)) for index in range(widgets["length"])]
     values = {}
     index = 0
-    for field, config in widget_specs.items():
-        if index >= len(widgets):
-            break
-        values[field] = widgets[index]
-        index += 1
-        if config.get("control_after_generate") and index < len(widgets) and widgets[index] in ("fixed", "increment", "decrement", "randomize"):
+    def read_widgets(specs, prefix=""):
+        nonlocal index
+        for field, config, kind in specs:
+            if index >= len(widgets):
+                return
+            name = prefix + field
+            value = values[name] = widgets[index]
             index += 1
-        if (field not in linked_slots and node["type"] in {"LoadImage", "LoadAudio", "LoadVideo"}
-                and index < len(widgets) and widgets[index] in ("image", "audio", "video", "choose file to upload")):
-            index += 1
-        if "options" in config and any(isinstance(option, dict) for option in config["options"]):
-            selected = next((option for option in config["options"] if option.get("key") == values[field]), None)
-            if selected:
-                nested = _input_widgets({**node, "widgets_values": widgets[index:]}, {"input": selected["inputs"]}, set())
-                values.update({f"{field}.{name}": value for name, value in nested.items()})
-                break
+            if config.get("control_after_generate") and index < len(widgets) and widgets[index] in ("fixed", "increment", "decrement", "randomize"):
+                index += 1
+            if (not prefix and name not in linked_slots and node["type"] in {"LoadImage", "LoadAudio", "LoadVideo"}
+                    and index < len(widgets) and widgets[index] in ("image", "audio", "video", "choose file to upload")):
+                index += 1
+            if kind == "COMFY_DYNAMICCOMBO_V3":
+                branch = next((option.get("inputs") for option in config.get("options", [])
+                               if isinstance(option, dict) and option.get("key") == value), None)
+                if isinstance(branch, dict):
+                    read_widgets(widget_specs(branch, {}), name + ".")
+
+    read_widgets(specs)
     return values
 
 
@@ -273,6 +281,10 @@ def convert_ui_workflow(document, definitions, object_info):
                 continue
             if cls in definitions:
                 source(node_id, 0)
+                continue
+            if (cls == "ImageCompare" and not node.get("outputs")
+                    and any(item["type"] == "GeminiNanoBanana3" for item in nodes.values())):
+                # The Nano Banana 3 edit template compares the saved image in a ComfyUI-only widget.
                 continue
             require(len(workflow) < 2000, "展开后的 ComfyUI 工作流节点过多。", "WORKFLOW_UI_INVALID")
             require(cls in object_info, f"ComfyUI 缺少节点：{cls}", "COMFY_NODES_MISSING")

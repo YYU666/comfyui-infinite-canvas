@@ -26,6 +26,7 @@ FORBIDDEN = {"__proto__", "prototype", "constructor"}
 MEDIA_LOADERS = {"LoadImage": ("image", "image", "input.png"), "LoadVideo": ("video", "file", "input.mp4"),
                  "LoadAudio": ("audio", "audio", "input.wav")}
 MEDIA_SAVERS = {"SaveImage", "SaveGLB", "SaveVideo"}
+PREFIXED_OUTPUTS = MEDIA_SAVERS | {"SaveText", "SaveSVGNode"}
 
 
 class ExtensionError(ValueError):
@@ -170,7 +171,7 @@ def validate_definition(definition, workflow, expected_id):
     require(all((node_id, loaders[node["class_type"]][1]) in targets | internal for node_id, node in workflow.items() if node["class_type"] in loaders), "所有素材加载器必须绑定画布端口。")
     output_ids = set()
     require(definition["outputs"], "节点必须声明图片、GLB 或文本输出。")
-    exporters = {"image": {"SaveImage", "PreviewImage"}, "model": {"SaveGLB"}, "text": {"PreviewAny"}, "video": {"SaveVideo"}}
+    exporters = {"image": {"SaveImage", "PreviewImage"}, "model": {"SaveGLB"}, "text": {"PreviewAny", "SaveText"}, "video": {"SaveVideo"}}
     for output in definition["outputs"]:
         require(isinstance(output, dict) and identifier(output.get("id")) and output["id"] not in output_ids, "输出身份无效或重复。")
         display_fields(output)
@@ -178,7 +179,7 @@ def validate_definition(definition, workflow, expected_id):
         require(isinstance(output_type, str) and output.get("list", False) is False and
                 isinstance(node_id, str) and node_id in workflow and
                 workflow[node_id]["class_type"] in exporters.get(output_type, ()),
-                "输出节点需使用 SaveImage、PreviewImage、SaveVideo、SaveGLB 或 PreviewAny。", "EXTENSION_UNSUPPORTED")
+                "输出节点需使用 SaveImage、PreviewImage、SaveVideo、SaveGLB、PreviewAny 或 SaveText。", "EXTENSION_UNSUPPORTED")
         require(output_type == "image" or "execution" not in definition,
                 "阶段式工作流仅支持图片输出。", "EXTENSION_UNSUPPORTED")
         output_ids.add(output["id"])
@@ -265,14 +266,14 @@ def convert_api_json(data, filename="workflow.json", *, object_info=None):
             definition["outputs"].append({"id": f"image_{node_id}", "type": "image", "nodeId": node_id})
         elif node["class_type"] == "SaveGLB":
             definition["outputs"].append({"id": f"model_{node_id}", "type": "model", "nodeId": node_id})
-        elif node["class_type"] == "PreviewAny":
+        elif node["class_type"] in {"PreviewAny", "SaveText"}:
             definition["outputs"].append({"id": f"text_{node_id}", "type": "text", "nodeId": node_id})
         elif node["class_type"] == "SaveVideo":
             definition["outputs"].insert(0, {"id": f"video_{node_id}", "type": "video", "nodeId": node_id})
         for field, value in node["inputs"].items():
             if isinstance(value, list) or (loader and field == loader[1]):
                 continue
-            if node["class_type"] in MEDIA_SAVERS and field == "filename_prefix":
+            if node["class_type"] in PREFIXED_OUTPUTS and field == "filename_prefix":
                 node["inputs"][field] = "H3/extensions/workflow"
                 continue
             key = f"node_{node_id}__{field}"
@@ -403,7 +404,7 @@ class ExtensionStore:
                     output["nodeId"] = output["nodeId"][len("stitch__"):]
             return {"plan": plan, "outputs": outputs, "digest": digest}
         for node_id, node in workflow.items():
-            if node["class_type"] in MEDIA_SAVERS:
+            if node["class_type"] in PREFIXED_OUTPUTS:
                 node["inputs"]["filename_prefix"] = f"H3/extensions/{digest[:16]}/{node_id}"
         validate_comfy(workflow, object_info)
         return {"workflow": workflow, "outputs": [{k: output[k] for k in ("id", "type", "nodeId")} for output in definition["outputs"]], "digest": digest}

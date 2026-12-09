@@ -15,9 +15,9 @@
 
 ## 验收命令与结果
 
-- `'C:\ComfyUI_windows_portable\python_embeded\python.exe' test_project_store.py`：20 项 OK，含并发、锁、备份、外部项目往返。
-- `'C:\ComfyUI_windows_portable\python_embeded\python.exe' scripts/smoke_project_api.py`：CRUD、409、Range、200 MB 视频 seek、导入导出、回收站、CLI 全通过。
-- `'C:\ComfyUI_windows_portable\python_embeded\python.exe' scripts/smoke_project_crash.py`：连续 3 次通过，JSON 可读，死亡写入进程临时文件已清理。
+- `python test_project_store.py`：20 项 OK，含并发、锁、备份、外部项目往返。
+- `python scripts/smoke_project_api.py`：CRUD、409、Range、200 MB 视频 seek、导入导出、回收站、CLI 全通过。
+- `python scripts/smoke_project_crash.py`：连续 3 次通过，JSON 可读，死亡写入进程临时文件已清理。
 - `node test-launcher-ui.mjs`：隔离修复后连续 3 次通过新建重开、素材恢复/Range、删除恢复、3 个合成迁移、100 项目、关闭标签页服务仍运行。
 - `node test-canvas-projects.mjs`：旧 IndexedDB 格式 20 项及并发检查通过。
 - `node test-canvas-layout.mjs`、`node test-canvas-clipboard.mjs`、`node test-api.mjs`：通过。

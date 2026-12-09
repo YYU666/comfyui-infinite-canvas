@@ -1,6 +1,11 @@
 import { chromium } from './test-browser.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { basename } from 'node:path';
+
+const videoFixture = process.env.H3_SWAP_TEST_VIDEO;
+const imageFixture = process.env.H3_SWAP_TEST_IMAGE;
+assert.ok(videoFixture && imageFixture, 'Set H3_SWAP_TEST_VIDEO and H3_SWAP_TEST_IMAGE to local test fixtures');
 
 const browser = await chromium.launch({
   headless: true,
@@ -49,8 +54,8 @@ const imageId = await addFromMenu(/^图片素材/);
 const videoNode = page.locator(`.react-flow__node[data-id="${videoId}"]`);
 const imageNode = page.locator(`.react-flow__node[data-id="${imageId}"]`);
 const swapNode = page.locator(`.react-flow__node[data-id="${swapId}"]`);
-await videoNode.locator('input[type=file]').setInputFiles('D:/H3_Workbench/references/workbench/web_20261025_1fda623ee994.mp4');
-await imageNode.locator('input[type=file]').setInputFiles('D:/H3_Workbench/references/workbench/reference-character-sheet.png');
+await videoNode.locator('input[type=file]').setInputFiles(videoFixture);
+await imageNode.locator('input[type=file]').setInputFiles(imageFixture);
 await page.waitForTimeout(800);
 
 await page.getByTitle('适应画布', { exact: true }).click();
@@ -98,8 +103,8 @@ assert.equal(graph.source_audio.class_type, 'TrimAudioDuration');
 assert.equal(graph.subject.inputs.text, 'white mannequin');
 assert.equal(graph.select.inputs.selection, 'rightmost');
 assert.ok(graph.reference_conditioning.inputs.prompt.includes('complete reference character'));
-assert.equal(graph.reference.inputs.image, 'workbench/reference-character-sheet.png');
-assert.equal(graph.source.inputs.file, 'workbench/web_20261025_1fda623ee994.mp4');
+assert.equal(graph.reference.inputs.image, 'workbench/' + basename(imageFixture));
+assert.equal(graph.source.inputs.file, 'workbench/' + basename(videoFixture));
 assert.equal(graph.refine_sample_2, undefined);
 assert.equal(graph.save_pre, undefined);
 

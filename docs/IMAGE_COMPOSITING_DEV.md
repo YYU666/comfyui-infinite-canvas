@@ -45,7 +45,7 @@ TGA 使用未压缩真彩色 BGRA、左上原点及 8 位 Alpha，从处理后�
 
 ## 开发与验证
 
-隔离开发可使用 `scripts/start-image-compositing-dev.ps1 -PythonPath <已安装工作台依赖的Python>`，运行时、项目和数据隔离在 `.cache/feature-dev/`。其中 projects 是保存的项目库，不能作为普通缓存清理。开发实例不连接生产 ComfyUI；多端口服务使用独立会话 Cookie。
+在 ComfyUI 便携版根目录下检出本仓库时，`scripts/start-image-compositing-dev.ps1` 默认使用与仓库同级的 `python_embeded/python.exe`。其他布局使用 `-PythonPath` 指定已安装工作台依赖的解释器，允许相对于调用目录的路径。运行时、项目和数据隔离在 `.cache/feature-dev/`。其中 projects 是保存的项目库，不能作为普通缓存清理。开发实例不连接生产 ComfyUI；多端口服务使用独立会话 Cookie。
 
 此开发实例从 `.cache/feature-dev/ui/` 加载前端。配置被 Git 忽略的本机工具清单后运行 `npm run build:canvas-dev`，再启动实例；后续本机更新也使用该命令。公开构建和下面的公开测试仍使用 `dist/`，不会替换开发实例的工具入口。
 

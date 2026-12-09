@@ -22,6 +22,8 @@ TERMINAL_EVENTS = {"job.done", "job.error", "job.cancelled"}
 COMPLETION_BUFFER = 200
 HAPPYWAN_NODES = frozenset({"HappyWanReferenceToVideoApi", "HappyWanImageToVideoApi", "HappyWanVideoEditApi", "HappyWanVideoExtendApi"})
 HAPPYWAN_AUXILIARY_NODES = {"SaveVideo", "SaveImage", "LoadImage", "LoadVideo", "LoadAudio"}
+NANO_BANANA_3_NODES = frozenset({"GeminiNanoBanana3", "GeminiNanoBanana3SVG"})
+NANO_BANANA_3_AUXILIARY_NODES = {"LoadImage", "SaveImage", "PreviewImage", "PreviewAny", "SaveText", "SaveSVGNode"}
 
 
 def _error(code, message, suggestion=None):
@@ -44,6 +46,10 @@ def _partner_error(status, body, message=None, exception_type=None):
 
 def _happywan_workflow(workflow):
     return any(node.get("class_type") in HAPPYWAN_NODES for node in workflow.values() if isinstance(node, dict))
+
+
+def _nano_banana_3_workflow(workflow):
+    return any(node.get("class_type") in NANO_BANANA_3_NODES for node in workflow.values() if isinstance(node, dict))
 
 
 def _public(job):
@@ -104,12 +110,12 @@ class ComfyQueueAdapter:
 
     def submit(self, workflow, client_id):
         payload = {"prompt": workflow, "client_id": client_id}
-        if _happywan_workflow(workflow):
-            classes = {node.get("class_type") for node in workflow.values() if isinstance(node, dict)}
-            local = urllib.parse.urlsplit(self.origin).hostname in {"127.0.0.1", "localhost", "::1"}
-            if local and classes <= HAPPYWAN_NODES | HAPPYWAN_AUXILIARY_NODES:
-                if key := os.environ.get("H3_COMFY_ORG_API_KEY", "").strip():
-                    payload["extra_data"] = {"api_key_comfy_org": key}
+        classes = {node.get("class_type") for node in workflow.values() if isinstance(node, dict)}
+        local = urllib.parse.urlsplit(self.origin).hostname in {"127.0.0.1", "localhost", "::1"}
+        happywan = classes & HAPPYWAN_NODES and classes <= HAPPYWAN_NODES | HAPPYWAN_AUXILIARY_NODES
+        gemini = classes & NANO_BANANA_3_NODES and classes <= NANO_BANANA_3_NODES | NANO_BANANA_3_AUXILIARY_NODES
+        if local and (happywan or gemini) and (key := os.environ.get("H3_COMFY_ORG_API_KEY", "").strip()):
+            payload["extra_data"] = {"api_key_comfy_org": key}
         return self._request("/prompt", payload)["prompt_id"]
 
     def preflight(self, workflow):
@@ -148,7 +154,7 @@ class ComfyQueueAdapter:
 
         self._request("/queue", {"delete": [prompt_id]})
         if str(prompt_id) in prompt_ids("queue_running"):
-            self._request("/interrupt", {})
+            self._request("/interrupt", {"prompt_id": prompt_id})
 
     def poll(self, prompt_id):
         history = self._request(f"/history/{prompt_id}")
@@ -158,8 +164,11 @@ class ComfyQueueAdapter:
         status = entry.get("status") or {}
         if status.get("status_str") == "error":
             messages = status.get("messages") or []
-            event = next((item[1] for item in reversed(messages) if isinstance(item, (list, tuple))
-                          and len(item) == 2 and item[0] == "execution_error" and isinstance(item[1], dict)), {})
+            kind, event = next(((item[0], item[1]) for item in reversed(messages) if isinstance(item, (list, tuple))
+                                and len(item) == 2 and item[0] in ("execution_error", "execution_interrupted")
+                                and isinstance(item[1], dict)), (None, {}))
+            if kind == "execution_interrupted":
+                return {"status": "cancelled", "progress": 0, "history": entry, "error": None}
             message = event.get("exception_message")
             if isinstance(message, str):
                 message = message.rstrip("\r\n")
@@ -596,7 +605,12 @@ class QueueManager:
                         if same_attempt and job.get("plan"):
                             job["planState"]["promptIds"].append(prompt_id)
                         elif same_attempt and not needs_cancel:
-                            job["stage"] = "HappyWan 云端生成中" if _happywan_workflow(workflow) else "本地 GPU 生成中"
+                            if _happywan_workflow(workflow):
+                                job["stage"] = "HappyWan 云端生成中"
+                            elif _nano_banana_3_workflow(workflow):
+                                job["stage"] = "Nano Banana 3 云端生成中"
+                            else:
+                                job["stage"] = "本地 GPU 生成中"
                         self._changed_locked("job.submitted", job)
                     if needs_cancel:
                         try:
@@ -663,7 +677,7 @@ class QueueManager:
                             job["status"] = status
                         if status in TERMINAL:
                             job["finishedAt"] = utc_now()
-                            job["stage"] = "生成完成" if status == "done" else "生成失败"
+                            job["stage"] = {"done": "生成完成", "error": "生成失败", "cancelled": "已取消"}[status]
                             if status == "done":
                                 job["progress"] = 100
                         self._changed_locked(f"job.{status or 'progress'}", job)

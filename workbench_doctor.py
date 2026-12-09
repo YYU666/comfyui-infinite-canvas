@@ -16,7 +16,9 @@ from pathlib import Path, PurePosixPath
 
 from workbench_lifecycle import APP_VERSION, runtime_dir, utc_now
 from workbench_settings import read_deepseek_key
-from workbench_queue import HAPPYWAN_NODES
+from workbench_queue import HAPPYWAN_NODES, NANO_BANANA_3_NODES
+
+STEPPE_NODES = {"SteppeLoadUpscaler", "SteppeUpscaleLatent"}
 
 NODE_DIRS = [
     "h3_workbench_refine",
@@ -198,8 +200,13 @@ class WorkbenchDoctor:
             online_error = type(exc).__name__
             definitions = {}
         registered = set(definitions)
-        happywan = sorted(name for name in HAPPYWAN_NODES if (definitions.get(name) or {}).get("api_node"))
-        optional = ("可选能力未探测。" if online_error else f"HappyWan 云 API 已注册 {len(happywan)}/4，使用 Comfy 登录与积分。")
+        api_nodes = {name for name, info in definitions.items() if isinstance(info, dict) and info.get("api_node") is True}
+        happywan = sorted(HAPPYWAN_NODES & api_nodes)
+        gemini = sorted(NANO_BANANA_3_NODES & api_nodes)
+        steppe = sorted(STEPPE_NODES & registered)
+        optional = ("可选能力未探测。" if online_error else
+                    f"HappyWan 云 API 已注册 {len(happywan)}/4，Nano Banana 3 云 API 已注册 {len(gemini)}/2，均使用 Comfy 登录与积分。"
+                    f" Steppe 可选节点已注册 {len(steppe)}/2。")
         optional += " BiRefNet-v2 需支持工作台所用的 resolution 字段和权重识别。YuE2 38 层需包含 cc0fe986ca，节点枚举无法确认检查点层数。"
         missing_registered = sorted(required - registered) if not online_error else []
         problems = []
@@ -214,7 +221,8 @@ class WorkbenchDoctor:
         return _check("nodes", "节点目录与注册", status, detail + " " + optional,
                       requiredCount=len(required), registeredCount=len(required & registered),
                       missingDirectories=missing_directories, missingRegistered=missing_registered,
-                      onlineError=online_error, happyWanRegistered=happywan)
+                      onlineError=online_error, happyWanRegistered=happywan,
+                      nanoBanana3Registered=gemini, steppeRegistered=steppe)
 
     def _models_check(self):
         manifest_path = self.workbench_root / "models" / "manifest.json"
