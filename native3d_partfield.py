@@ -149,9 +149,10 @@ def _check_gpu_idle():
                     raise ValueError('PartField blocked: another GPU compute process is present; not an ambiguous WDDM C+G/N/A record')
             if not external<=observed:raise ValueError('Cannot reconcile NVIDIA compute identities with WDDM report')
             def number(path,unit):
-                text=gpu.findtext(path,'').strip();match=re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*'+re.escape(unit),text)
-                if not match:raise ValueError('Cannot parse WDDM resource metric '+path)
-                value=float(match.group(1))
+                text=gpu.findtext(path,'').strip()
+                metric=re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)\s*'+re.escape(unit),text)
+                if not metric:raise ValueError('Cannot parse WDDM resource metric '+path)
+                value=float(metric.group(1))
                 if not np.isfinite(value):raise ValueError('Cannot verify finite WDDM resource metric')
                 return value
             used=number('fb_memory_usage/used','MiB');free=number('fb_memory_usage/free','MiB');util=number('utilization/gpu_util','%')

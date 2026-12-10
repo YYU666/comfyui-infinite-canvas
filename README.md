@@ -4,6 +4,10 @@
 
 把本地 ComfyUI 包装为无限画布：素材引用、全能参考、首尾帧、角色替换、Krea2／MOSS／H3-Image 生图、Qwen 2.1／H3-Image 多图编辑、局部写实修复、无抠图换装、四视图、图片／视频高清和显存清理。用户要在画布上看到的图片或视频，在可见节点上创建、连接、提交并等待终态；标准步骤见 [`docs/AGENT_MANUAL.md`](docs/AGENT_MANUAL.md)。
 
+## v1.2.5 · ComfyUI v0.48.0
+
+「已安装的节点工具」新增 Direct3D-V3 粗模细化、Ideogram 4.6 文生图与编辑，以及 ByteDance Seed TTS 3.0。MiniMax-H3 视频卡片可在支持的后端开启 Spark-Attn。Ideogram 4.6 仅限非商业研究，权重由用户自备，工作台不会自动下载或分发。 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)
+
 ## v1.2.4 · ComfyUI 兼容
 
 节点库可导入 ComfyUI 的 Nano Banana 3 合作云图片工作流，支持连接实例注册的图片和 SVG 节点。ComfyUI 后台中断的任务显示「已取消」。[兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)

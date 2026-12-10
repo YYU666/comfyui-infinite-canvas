@@ -88,6 +88,11 @@ class ExtensionAPI:
             elif path == "/api/extensions/catalog-import":
                 payload = read_json(self._read(handler, 4096), "catalog import")
                 result = catalog_import(self.store, payload)
+            elif path.startswith("/api/extensions/starters/"):
+                from comfy_workflow_starters import import_starter
+                if read_json(self._read(handler, 4096), "starter"):
+                    raise ExtensionError("内置工作流导入不接受额外字段。", "BAD_REQUEST")
+                result = import_starter(self.store, path.removeprefix("/api/extensions/starters/"), self.object_info)
             else:
                 parts = path.removeprefix("/api/extensions/").split("/")
                 if len(parts) == 2 and parts[1] == "dependencies":

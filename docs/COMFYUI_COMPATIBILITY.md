@@ -1,4 +1,51 @@
-# Refmuse 1.2.4 与 ComfyUI 的兼容范围
+# Refmuse 1.2.5 与 ComfyUI 的兼容范围
+
+## ComfyUI v0.48.0
+
+正式标签固定在 `96489a738aa2b10cf8505d63348543d5d9e0595a`。上游依赖固定为 `comfy-kitchen==0.2.43`、`comfy-aimdo==0.6.2`、前端 `1.61.13`、工作流模板 `0.11.130`，随 ComfyUI 单独安装。Refmuse 通过连接实例的 `/object_info` 判断节点和字段是否可用。 [正式发布说明](https://github.com/Comfy-Org/ComfyUI/releases/tag/v0.48.0) · [标签依赖表](https://github.com/Comfy-Org/ComfyUI/blob/v0.48.0/requirements.txt)
+
+| 官方模板版本 | 上游来源及增量 |
+| --- | --- |
+| `0.11.130`，v0.48.0 随附版 | `3e8383770ee8e4e7fb0665a7184e149f78fb7a5c`。从 0.11.129 加入 Ideogram 4.6 文生图和编辑、FastPAN2 World Model、BiRefNet-v2 抠图，并更新 MoGe 与模型来源提示。 [标签差异](https://github.com/Comfy-Org/workflow_templates/compare/v0.11.129...v0.11.130) · [ComfyUI #18326](https://github.com/Comfy-Org/ComfyUI/pull/18326) |
+| `0.11.131`，可兼容的独立模板版 | `122c445307a8af3e48d1e62e95e75b7bfa521ece`。只更新多语言索引和清单中 Ideogram 4.6 两项在 Image 分类的位置。两份 Ideogram 图与 FastPAN2 图在两个标签中逐字节相同。 [标签差异](https://github.com/Comfy-Org/workflow_templates/compare/v0.11.130...v0.11.131) · [模板 #1563](https://github.com/Comfy-Org/workflow_templates/pull/1563) |
+
+在画布右键打开「已安装的节点工具」，展开「ComfyUI v0.48.0 工作流」选择预设，再确认添加。画布将在生成时检查本机节点、模型和连接。也可从同一窗口导入官方 ComfyUI 界面 JSON。官方 Ideogram 两图展开为可运行 API 图，`SaveImage` 交付图片，`PreviewAny` 交付标题或编辑指令文本。编辑模板的前端比较控件由 ComfyUI 界面提供。FastPAN2 图的 `BlockSparseAttention.selection` 使用 `vsa`，视频由 `SaveVideo` 交付。两个模板版本的索引都未列出 Direct3D-V3 与 Seed TTS 3.0，画布为两项提供各自的预设。 [官方文生图](https://github.com/Comfy-Org/workflow_templates/blob/v0.11.130/templates/image_ideogram_4_6_text_to_image.json) · [官方编辑](https://github.com/Comfy-Org/workflow_templates/blob/v0.11.130/templates/image_ideogram_4_6_image_edit.json) · [FastPAN2](https://github.com/Comfy-Org/workflow_templates/blob/v0.11.130/templates/video_fastpan2.json) · [模板索引](https://github.com/Comfy-Org/workflow_templates/blob/v0.11.130/templates/index.json)
+
+### Direct3D-V3
+
+连接「GLB 素材」粗模与对齐的正面图。预设用 `Load3DAdvanced`、`Get3DComponents` 将 GLB 变成 `MESH`，配合 DINOv3 ViT-H/16+ 视觉编码器及对应的 512、1024、1536 阶段权重。每阶段用 `KSampler` 的 LCM、15 步、Simple 调度及 `CFGOverride` 的 0.1–0.9 区间。最后把解码的 `MESH` 交给 `SaveGLB`，画布显示可下载的 GLB。原生接口支持在 ComfyUI 编辑并扩展多视角图。 [Direct3D-V3 #18144 及示例](https://github.com/Comfy-Org/ComfyUI/pull/18144) · [标签节点源码](https://github.com/Comfy-Org/ComfyUI/blob/v0.48.0/comfy_extras/nodes_direct3d_v3.py)
+
+| 注册类 | v0.48.0 输入和输出 |
+| --- | --- |
+| `Direct3DV3Conditioning` | `clip_vision` 为 `CLIP_VISION`，`mesh` 为 `MESH`，`front_image` 为 `IMAGE`。可独立连接 `front_mask` 及 `left_image`、`back_image`、`right_image` 和各自的 `MASK`。`resolution` 是字符串枚举 `512`、`1024`、`1536`。输出依次为正、负 `CONDITIONING` 与 `LATENT`。 |
+| `Direct3DV3UpsampleStage` | `positive` 接前一阶段正条件，`samples` 接采样后的 `LATENT`，`resolution` 选 `1024` 或 `1536`。输出正条件、负条件、下一阶段 `LATENT`。 |
+| `Direct3DV3Decode` | `samples` 接最后一阶段采样的 `LATENT`，输出 `MESH`。 |
+
+### Ideogram 4.6
+
+仅限非商业研究。由用户自行取得获授权的扩散模型、Qwen3-VL 8B 文本编码器、Magic Prompt LoRA 与 FLUX.2 VAE。画布显示依赖状态，工作台不会自动下载或分发权重。 [模型卡与权重许可](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL) · [Ideogram 支持 #18322 与固定接口](https://github.com/Comfy-Org/ComfyUI/pull/18322) · [标签节点源码](https://github.com/Comfy-Org/ComfyUI/blob/v0.48.0/comfy_extras/nodes_ideogram4.py)
+
+| 注册类 | v0.48.0 输入和连接 |
+| --- | --- |
+| `Ideogram4Scheduler` | `steps=12`、`mu=1.25`、`std=2.25`、`alpha=0.25` 是 4.6 配方。宽高随目标 latent，输出 `SIGMAS` 到 `SamplerCustomAdvanced`，采样器为 Euler。 |
+| `Ideogram46MagicPrompt` | 接带 Magic Prompt LoRA 的 `CLIP`、`prompt`、`seed`、`max_length`、`temperature`、`top_k`、`top_p`。文生图可连整数 `width`、`height`。编辑的参考图通过 `images.image1` 起的动态图像端口传入。输出 JSON caption 字符串给使用原始 CLIP 的 `CLIPTextEncode`。 |
+| `Ideogram46Snapback` | 编辑结果接 `image`，原始首张参考接 `reference`，可连 `mask` 标记始终保留编辑的区域。`change_threshold=15`、`blur=8`、`feather=60`、`shade_match=true`。输出恢复未改动区域的 `IMAGE`。 |
+
+编辑预设分别把原图供给 Magic Prompt 和 Snapback，把缩至 32 像素网格的原图供给 `ReferenceMultiLatent.images.image0`。该节点连接 VAE 并将参考编码写入正条件，输出 2 提供初始 latent。
+
+### MiniMax-H3
+
+- 文生视频、首尾帧、全能参考和高清二采的「稀疏注意力」可选择 Spark-Attn。Refmuse 将 `BlockSparseAttention` 插入 `MODEL` 链，再接可选窗口采样、调度和采样器。接口使用 `selection=spark-attn` 和 `selection.keep_percent`，默认保留 20% 的 key blocks。v0.47.5 已注册 `BlockSparseAttention`，它的枚举没有 Spark-Attn 或 `text_and_audio`。选择关闭可沿用原采样图。 [v0.47.5 节点](https://github.com/Comfy-Org/ComfyUI/blob/v0.47.5/comfy_extras/nodes_sparse_attention.py) · [Spark-Attn #17988](https://github.com/Comfy-Org/ComfyUI/pull/17988) · [AMD 支持 #18308](https://github.com/Comfy-Org/ComfyUI/pull/18308)
+- `text_and_audio` 是 H3 的稀疏注意力 `sink_conditioning` 策略。文本、目标音频、条件音频和参考音频保留精确注意力，参考图像、参考视频、引导帧与目标视频使用稀疏路径。生成输入仍由原视频卡片提供。实际是否走稀疏内核由 ComfyUI 按设备、序列长度、形状和采样区间决定。 [上游 #18317](https://github.com/Comfy-Org/ComfyUI/pull/18317) · [标签节点源码](https://github.com/Comfy-Org/ComfyUI/blob/v0.48.0/comfy_extras/nodes_sparse_attention.py)
+- H3 DiT 的 MLP 分块由上游模型执行。归一化后的 token 行数超过 8192 时，`DiTBlock.forward` 将 MLP 输入分两半计算，降低中间缓冲区峰值。8192 行及以下保持单次执行。此行为随 ComfyUI 实现生效。 [MLP 分块 #18298](https://github.com/Comfy-Org/ComfyUI/pull/18298) · [标签模型源码](https://github.com/Comfy-Org/ComfyUI/blob/v0.48.0/comfy/ldm/minimax/model.py)
+
+### Seed TTS 3.0
+
+`ByteDanceSeedTTS3` 注册在 Comfy Partner Nodes 的 ByteDance 音频类别。ComfyUI 界面使用 Comfy 登录。工作台运行此节点需在启动时配置 `H3_COMFY_ORG_API_KEY`，并消耗账户积分。工作台仅在图由 Seed TTS 及允许的音频和文本输出节点构成时，将配置密钥交给回环 ComfyUI。预设提供上游音色与语言选项，并传递 `text`、`voice`、`language`、`speed`、`volume`、`pitch`、`markdown_filter`、`seed`。输出 0 的 `AUDIO` 经 `SaveAudioAdvanced` 保存 FLAC 并在画布播放，输出 1 的 `STRING` 经 `PreviewAny` 显示 SRT。字幕可用性取决于语言和上游时序响应。 [Seed TTS 3.0 #18292](https://github.com/Comfy-Org/ComfyUI/pull/18292) · [标签节点源码](https://github.com/Comfy-Org/ComfyUI/blob/v0.48.0/comfy_api_nodes/nodes_bytedance.py)
+
+本次验收覆盖纯 CPU 注册、工作流参数与连接类型、旧后端能力识别，以及模拟的音频和字幕响应。GPU 推理、稀疏内核加速和真实云端计费待各自运行环境验证。
+
+## v1.2.4 兼容记录
 
 ## 2026-12-09 固定参考与探测
 

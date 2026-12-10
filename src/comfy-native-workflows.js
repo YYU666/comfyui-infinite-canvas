@@ -9,10 +9,22 @@ const BACKGROUND_MODELS = [
 const BACKGROUND_CLASSES = ['LoadImage', 'LoadBackgroundRemovalModel', 'RemoveBackground', 'InvertMask', 'JoinImageWithAlpha', 'MaskToImage', 'SaveImage', 'ImageBlur', 'ImageSharpen', 'ImageToMask'];
 export const backgroundOutputs = [{ id: 'foreground', type: 'image', nodeId: 'save_foreground' }, { id: 'mask', type: 'image', nodeId: 'save_mask' }];
 export const H3_WINDOW_MODES = ['text', 'frames', 'reference', 'upscale'];
+export const H3_SPARSE_SETTINGS = ['off', 'exact_kv_and_rows', 'text_and_audio'];
+
+export function h3SparseChoices(definition) {
+  const selection = comfyInput(definition, 'selection');
+  const keep = selection?.[1]?.options?.find(option => option.key === 'spark-attn')?.inputs?.required?.keep_percent;
+  if (selection?.[0] !== 'COMFY_DYNAMICCOMBO_V3' || keep?.[0] !== 'FLOAT'
+      || !Number.isFinite(keep[1]?.default) || definition.output?.[0] !== 'MODEL'
+      || comfyInput(definition, 'model')?.[0] !== 'MODEL') return [];
+  const sinks = comfyOptions(comfyInput(definition, 'sink_conditioning')) || [];
+  return H3_SPARSE_SETTINGS.slice(1).filter(sink => sinks.includes(sink));
+}
 
 export async function readWorkflowDefinitions(mode, settings) {
   const names = mode === 'backgroundRemoval' ? BACKGROUND_CLASSES : H3_WINDOW_MODES.includes(mode)
-    ? ['SaveVideo', ...(settings.h3ContextWindows ? ['MiniMaxH3ContextWindows'] : [])] : [];
+    ? ['SaveVideo', ...(settings.h3ContextWindows ? ['MiniMaxH3ContextWindows'] : []),
+      ...(settings.h3SparseAttention && settings.h3SparseAttention !== 'off' ? ['BlockSparseAttention'] : [])] : [];
   return names.length ? readComfyDefinitions(names) : {};
 }
 
@@ -85,6 +97,21 @@ export function configureH3VideoWorkflow(graph, options, modelLinks, videoOutput
   } else if (format && Object.hasOwn(save, 'format.codec')) {
     save.codec = save['format.codec'];
     for (const key of Object.keys(save)) if (key.startsWith('format.')) delete save[key];
+  }
+  const sink = options.h3SparseAttention;
+  if (sink && sink !== 'off') {
+    const sparse = definitions?.BlockSparseAttention;
+    if (!h3SparseChoices(sparse).includes(sink)) {
+      throw new Error('当前 ComfyUI 未提供所选 H3 Spark-Attn 设置。请选择关闭，或连接支持该设置的 ComfyUI。');
+    }
+    const keep = comfyInput(sparse, 'selection')[1].options.find(option => option.key === 'spark-attn');
+    const inputs = { model: graph[modelLinks[0]].inputs.model, selection: 'spark-attn',
+      'selection.keep_percent': keep.inputs.required.keep_percent[1].default, sink_conditioning: sink };
+    for (const [field, spec] of Object.entries(sparse.input.required)) {
+      if (!Object.hasOwn(inputs, field) && spec[1]?.default !== undefined) inputs[field] = spec[1].default;
+    }
+    graph.sparse_attention = { class_type: 'BlockSparseAttention', inputs };
+    for (const id of modelLinks) graph[id].inputs.model = ['sparse_attention', 0];
   }
   const context = definitions?.MiniMaxH3ContextWindows;
   if (!options.h3ContextWindows || !context || context.output?.[0] !== 'MODEL') return graph;

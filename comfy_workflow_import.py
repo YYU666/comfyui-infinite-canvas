@@ -282,9 +282,8 @@ def convert_ui_workflow(document, definitions, object_info):
             if cls in definitions:
                 source(node_id, 0)
                 continue
-            if (cls == "ImageCompare" and not node.get("outputs")
-                    and any(item["type"] == "GeminiNanoBanana3" for item in nodes.values())):
-                # The Nano Banana 3 edit template compares the saved image in a ComfyUI-only widget.
+            if cls == "ImageCompare" and not node.get("outputs"):
+                # A frontend compare widget has no output sockets to preserve in the API graph.
                 continue
             require(len(workflow) < 2000, "展开后的 ComfyUI 工作流节点过多。", "WORKFLOW_UI_INVALID")
             require(cls in object_info, f"ComfyUI 缺少节点：{cls}", "COMFY_NODES_MISSING")

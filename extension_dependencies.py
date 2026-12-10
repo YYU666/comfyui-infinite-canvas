@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from workflow_extensions import ExtensionError, ExtensionStore, MAX_ARCHIVE, comfy_input_fields, inspect_package, require, scalar
+from workflow_extensions import ExtensionError, ExtensionStore, IDEOGRAM_LOCAL_NODES, MAX_ARCHIVE, comfy_input_fields, inspect_package, require, scalar
 from comfy_workflow_import import is_model_widget, model_widget_value
 
 WEIGHT_SUFFIXES = (".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".gguf")
@@ -49,6 +49,8 @@ def _choices(info, field):
 
 
 def _category(class_type, field, name):
+    if class_type == "CLIPVisionLoader" and field == "clip_name":
+        return "clip_vision"
     if field in MODEL_FIELDS:
         return MODEL_FIELDS[field]
     if field.startswith("lora_name_"):
@@ -81,6 +83,8 @@ def dependency_report(bundle, payload, object_info, sources=None):
             bindings[target] = binding["sourceId"]
             workflow[target[0]]["inputs"][target[1]] = values[binding["sourceId"]]
     sources = canonical_sources() if sources is None else sources
+    if any(node["class_type"] in IDEOGRAM_LOCAL_NODES for node in workflow.values()):
+        sources = {}
     models = []
     for node_id, node in workflow.items():
         node_info = object_info.get(node["class_type"], {})

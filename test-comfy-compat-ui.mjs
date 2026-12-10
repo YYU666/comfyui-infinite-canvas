@@ -290,6 +290,62 @@ try {
   assert.equal(await page.getByRole('button', { name: /HappyWan 视频编辑/ }).count(), 0);
   assert.equal(await happyCard.getByLabel('运行 HappyWan').isDisabled(), true);
 
+  await page.keyboard.press('Escape');
+  await call('canvas_focus_node', { nodeId: h3 });
+  await page.locator(`[data-id="${h3}"] .neo-node-title`).click({ position: { x: 8, y: 8 }, timeout: 5000 });
+  const sparse = page.getByLabel('H3 稀疏注意力', { exact: true });
+  const sparseOption = sparse.locator('option[value="text_and_audio"]');
+  assert.equal(await sparseOption.evaluate(option => option.disabled), true);
+  const probe048 = mock.counts.get('/object_info/BlockSparseAttention') || 0;
+  mock.change('main', { version048: true });
+  await until('Spark-Attn registered', async () => (mock.counts.get('/object_info/BlockSparseAttention') || 0) > probe048
+    && !(await sparseOption.evaluate(option => option.disabled)));
+  await sparse.selectOption('text_and_audio');
+  const configured = (await call('canvas_get_state')).nodes.find(node => node.id === h3);
+  assert.equal(configured.h3SparseAttention, 'text_and_audio');
+  assert.equal(await sparse.inputValue(), 'text_and_audio');
+  const sparkTask = await submit(h3);
+  assert.equal(sparkTask.prompt.sparse_attention.inputs['selection.keep_percent'], 20);
+  assert.equal(sparkTask.prompt.sparse_attention.inputs.sink_conditioning, 'text_and_audio');
+  assert.deepEqual(sparkTask.prompt.context_windows.inputs.model, ['sparse_attention', 0]);
+  mock.finish(sparkTask, { 16: { images: [file('H3_Workbench_main.mp4')], animated: [true] } });
+  await waitForNode(h3);
+
+  if (!(await page.getByRole('button', { name: /已安装的节点工具/ }).count())) await page.locator('.dock-add').click();
+  await page.getByRole('button', { name: /已安装的节点工具/ }).click();
+  const library = page.getByRole('dialog', { name: '本地工作流节点' });
+  await library.getByText('ComfyUI v0.48.0 工作流', { exact: true }).click();
+  assert.equal(await library.getByText(/仅限非商业研究/).count(), 2);
+  await library.getByRole('button', { name: 'ByteDance Seed TTS 3.0', exact: true }).click();
+  await library.getByRole('button', { name: '确认添加到当前画布' }).click();
+  const speech = page.locator('.react-flow__node').filter({ has: page.getByLabel('speech · text', { exact: true }) });
+  await speech.getByLabel('speech · text', { exact: true }).fill('CPU fixture\nSecond line');
+  await speech.getByLabel('speech · voice', { exact: true }).selectOption('Fixture voice');
+  const speechId = await speech.getAttribute('data-id');
+  const speechTask = await submit(speechId);
+  assert.equal(speechTask.prompt.speech.inputs.text, 'CPU fixture\nSecond line');
+  assert.equal(speechTask.prompt.speech.inputs.voice, 'Fixture voice');
+  assert.deepEqual(speechTask.prompt.audio.inputs.audio, ['speech', 0]);
+  assert.deepEqual(speechTask.prompt.subtitles.inputs.source, ['speech', 1]);
+  assert.equal(speechTask.extra_data, undefined);
+  const captions = '1\n00:00:00,000 --> 00:00:00,500\nCPU fixture';
+  const audioFixture = path.join(temporary, 'speech.flac');
+  const createAudio = spawnSync(python, ['-c', [
+    'import subprocess, sys, imageio_ffmpeg',
+    'subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=220:sample_rate=24000:duration=0.5", sys.argv[1]], check=True)',
+  ].join('\n'), audioFixture], { env, encoding: 'utf8' });
+  assert.equal(createAudio.status, 0, createAudio.stderr);
+  mock.views.set('speech.flac', { mime: 'audio/flac', bytes: await readFile(audioFixture) });
+  mock.finish(speechTask, { audio: { audio: [file('speech.flac')] }, subtitles: { text: [captions] } });
+  await waitForNode(speechId);
+  assert.equal(await speech.getByLabel('ComfyUI 最终文本').textContent(), captions);
+  assert.equal(await speech.locator('audio').count(), 1);
+  const audioOutput = (await call('canvas_get_state')).nodes.find(node => node.name === 'speech.flac');
+  assert.equal(audioOutput?.kind, 'audio');
+  assert.ok(audioOutput?.media.url);
+  await until('FLAC playback metadata', () => speech.locator('audio').evaluate(audio => audio.duration === 0.5));
+  console.log('COMFY_048_UI_OK H3 schema transition, retained choice, sparse + context graph, two Ideogram notices, Seed TTS three-node graph and two visible outputs');
+
   const saved = await request(`/api/projects/${project.id}`);
   assert.ok(saved.canvas.nodes.some(node => node.id === mask.id && node.data.url));
   assert.equal(saved.canvas.nodes.find(node => node.id === text).data.resultText, '最终正文');

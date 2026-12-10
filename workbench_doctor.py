@@ -17,6 +17,8 @@ from pathlib import Path, PurePosixPath
 from workbench_lifecycle import APP_VERSION, runtime_dir, utc_now
 from workbench_settings import read_deepseek_key
 from workbench_queue import HAPPYWAN_NODES, NANO_BANANA_3_NODES
+from comfy_workflow_starters import DIRECT3D_NODES
+from workflow_extensions import IDEOGRAM_LOCAL_NODES, SEED_TTS_NODE
 
 STEPPE_NODES = {"SteppeLoadUpscaler", "SteppeUpscaleLatent"}
 
@@ -204,9 +206,23 @@ class WorkbenchDoctor:
         happywan = sorted(HAPPYWAN_NODES & api_nodes)
         gemini = sorted(NANO_BANANA_3_NODES & api_nodes)
         steppe = sorted(STEPPE_NODES & registered)
+        direct3d = sorted(DIRECT3D_NODES & registered)
+        ideogram = sorted(IDEOGRAM_LOCAL_NODES & registered)
+        sparse_inputs = definitions.get("BlockSparseAttention", {}).get("input", {}).get("required", {})
+        selection = sparse_inputs.get("selection", [])
+        sink = sparse_inputs.get("sink_conditioning", [])
+        spark = (selection[:1] == ["COMFY_DYNAMICCOMBO_V3"] and len(selection) > 1
+                 and any(option.get("key") == "spark-attn"
+                         for option in selection[1].get("options", [])))
+        sink_options = sink[1].get("options", []) if sink[:1] == ["COMBO"] and len(sink) > 1 else (sink[0] if sink else [])
+        text_and_audio = bool(spark and isinstance(sink_options, list) and "text_and_audio" in sink_options)
+        seed_tts = SEED_TTS_NODE in api_nodes
         optional = ("可选能力未探测。" if online_error else
                     f"HappyWan 云 API 已注册 {len(happywan)}/4，Nano Banana 3 云 API 已注册 {len(gemini)}/2，均使用 Comfy 登录与积分。"
-                    f" Steppe 可选节点已注册 {len(steppe)}/2。")
+                    f" Steppe 可选节点已注册 {len(steppe)}/2。"
+                    f" Direct3D-V3 已注册 {len(direct3d)}/3，Ideogram 4.6 已注册 {len(ideogram)}/3。"
+                    f" Spark-Attn {('可用' if spark else '未注册')}，text_and_audio {('可用' if text_and_audio else '未注册')}，"
+                    f"Seed TTS 3.0 {('已注册' if seed_tts else '未注册')}。")
         optional += " BiRefNet-v2 需支持工作台所用的 resolution 字段和权重识别。YuE2 38 层需包含 cc0fe986ca，节点枚举无法确认检查点层数。"
         missing_registered = sorted(required - registered) if not online_error else []
         problems = []
@@ -222,7 +238,9 @@ class WorkbenchDoctor:
                       requiredCount=len(required), registeredCount=len(required & registered),
                       missingDirectories=missing_directories, missingRegistered=missing_registered,
                       onlineError=online_error, happyWanRegistered=happywan,
-                      nanoBanana3Registered=gemini, steppeRegistered=steppe)
+                      nanoBanana3Registered=gemini, steppeRegistered=steppe, direct3dV3Registered=direct3d,
+                      ideogram46Registered=ideogram, sparkAttention=bool(spark), h3TextAndAudio=text_and_audio,
+                      seedTts3Registered=seed_tts)
 
     def _models_check(self):
         manifest_path = self.workbench_root / "models" / "manifest.json"

@@ -29,7 +29,7 @@ import { publicDownloadError, validatePublicVideoUrl, videoDownloadState } from 
 import {validPlanPreviews} from './native3d-runtime.js';
 import {nativeOutputNode} from './native3d-output.js';
 import { CLOUD_IMAGE_PRESET, CLOUD_SETTING_KEYS, CLOUD_PROVIDERS, cloudRequest, validateCloudImageSettings } from './cloud-image.js';
-import { H3_WINDOW_MODES } from './comfy-native-workflows.js';
+import { H3_SPARSE_SETTINGS, H3_WINDOW_MODES } from './comfy-native-workflows.js';
 
 export const NODE_PRESETS = {
   ...NATIVE3D_PRESETS,
@@ -89,7 +89,7 @@ const EDITABLE_SETTINGS = new Set([
   ...CHARACTER_SHEET_SETTING_KEYS,
   'poseInput', 'poseResolution', 'poseSteps', 'poseCfg', 'poseLoraStrength',
   'videoUpscaleModel', 'videoUpscaleScale', 'rtxQuality', 'rtxStrength',
-  'h3ContextWindows', 'h3SequentialSteps', 'maskBlurRadius', 'maskSharpenRadius',
+  'h3ContextWindows', 'h3SequentialSteps', 'h3SparseAttention', 'maskBlurRadius', 'maskSharpenRadius',
   ...PLATE_FIELDS, ...REPAIR_FIELDS, ...CHROMA_FIELDS, 'speed', 'rhythmAudio', 'remapKeyframes', 'editDocument',
   'spriteInputPath', 'spriteOptions',
   'packChannels', 'packPreview',
@@ -117,6 +117,7 @@ export function describeNodeModels(data = {}) {
 
 export function validateModelSettings(settings, mode) {
   if ('h3ContextWindows' in settings && (!H3_WINDOW_MODES.includes(mode) || typeof settings.h3ContextWindows !== 'boolean')) throw new Error('H3 窗口采样只接受视频节点的布尔开关。');
+  if ('h3SparseAttention' in settings && (!H3_WINDOW_MODES.includes(mode) || !H3_SPARSE_SETTINGS.includes(settings.h3SparseAttention))) throw new Error('H3 视频节点的稀疏注意力只接受 off、exact_kv_and_rows 或 text_and_audio。');
   for (const [key, maximum, modes] of [['h3SequentialSteps', 19, H3_WINDOW_MODES], ['maskBlurRadius', 31, ['backgroundRemoval']], ['maskSharpenRadius', 31, ['backgroundRemoval']]]) {
     if (key in settings && (!modes.includes(mode) || !Number.isInteger(settings[key]) || settings[key] < 0 || settings[key] > maximum)) throw new Error(`${key} 必须是对应节点的 0–${maximum} 整数。`);
   }
@@ -314,6 +315,7 @@ export function nodeSummary(node, includeContent = true, graph = {}) {
     ...(isImageProcess(node) ? { processingSettings: imageProcessSettings(node.data), processedAssetPath: node.data.processedAssetPath, processedTgaAssetPath: node.data.processedTgaAssetPath, processedResultId: node.data.processedResultId } : {}),
     ...(node.data.mode === 'customWorkflow' ? { extensionDigest: node.data.extensionDigest, nodeDefinitionId: node.data.nodeDefinitionId, workflowDefinition: node.data.workflowDefinition, workflowParameters: node.data.workflowParameters } : {}),
     ...(node.data.mode === 'videoSuperResolution' ? { videoUpscaleModel: node.data.videoUpscaleModel || 'rtx', videoUpscaleScale: node.data.videoUpscaleScale ?? 2, rtxQuality: node.data.rtxQuality || 'ULTRA', rtxStrength: node.data.rtxStrength ?? 1 } : {}),
+    ...(H3_WINDOW_MODES.includes(node.data.mode) ? { h3SparseAttention: node.data.h3SparseAttention || 'off' } : {}),
     status: node.data.status,
     stage: node.data.stage,
     ...(videoDownloadState(node.data) || {}),

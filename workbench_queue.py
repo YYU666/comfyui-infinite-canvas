@@ -24,6 +24,8 @@ HAPPYWAN_NODES = frozenset({"HappyWanReferenceToVideoApi", "HappyWanImageToVideo
 HAPPYWAN_AUXILIARY_NODES = {"SaveVideo", "SaveImage", "LoadImage", "LoadVideo", "LoadAudio"}
 NANO_BANANA_3_NODES = frozenset({"GeminiNanoBanana3", "GeminiNanoBanana3SVG"})
 NANO_BANANA_3_AUXILIARY_NODES = {"LoadImage", "SaveImage", "PreviewImage", "PreviewAny", "SaveText", "SaveSVGNode"}
+SEED_TTS_NODES = frozenset({"ByteDanceSeedTTS3"})
+SEED_TTS_AUXILIARY_NODES = {"SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioAdvanced", "PreviewAny", "SaveText"}
 
 
 def _error(code, message, suggestion=None):
@@ -114,7 +116,8 @@ class ComfyQueueAdapter:
         local = urllib.parse.urlsplit(self.origin).hostname in {"127.0.0.1", "localhost", "::1"}
         happywan = classes & HAPPYWAN_NODES and classes <= HAPPYWAN_NODES | HAPPYWAN_AUXILIARY_NODES
         gemini = classes & NANO_BANANA_3_NODES and classes <= NANO_BANANA_3_NODES | NANO_BANANA_3_AUXILIARY_NODES
-        if local and (happywan or gemini) and (key := os.environ.get("H3_COMFY_ORG_API_KEY", "").strip()):
+        seed_tts = classes & SEED_TTS_NODES and classes <= SEED_TTS_NODES | SEED_TTS_AUXILIARY_NODES
+        if local and (happywan or gemini or seed_tts) and (key := os.environ.get("H3_COMFY_ORG_API_KEY", "").strip()):
             payload["extra_data"] = {"api_key_comfy_org": key}
         return self._request("/prompt", payload)["prompt_id"]
 
@@ -609,6 +612,8 @@ class QueueManager:
                                 job["stage"] = "HappyWan 云端生成中"
                             elif _nano_banana_3_workflow(workflow):
                                 job["stage"] = "Nano Banana 3 云端生成中"
+                            elif any(node.get("class_type") in SEED_TTS_NODES for node in workflow.values()):
+                                job["stage"] = "Seed TTS 3.0 云端合成中"
                             else:
                                 job["stage"] = "本地 GPU 生成中"
                         self._changed_locked("job.submitted", job)

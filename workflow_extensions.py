@@ -24,9 +24,14 @@ IDENTIFIER = re.compile(r"^[A-Za-z0-9_.-]+$")
 NODE_ID = re.compile(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$")
 FORBIDDEN = {"__proto__", "prototype", "constructor"}
 MEDIA_LOADERS = {"LoadImage": ("image", "image", "input.png"), "LoadVideo": ("video", "file", "input.mp4"),
-                 "LoadAudio": ("audio", "audio", "input.wav")}
-MEDIA_SAVERS = {"SaveImage", "SaveGLB", "SaveVideo"}
+                 "LoadAudio": ("audio", "audio", "input.wav"),
+                 "Load3DAdvanced": ("model", "model_file", "3d/input.glb")}
+AUDIO_SAVERS = {"SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioAdvanced"}
+MEDIA_SAVERS = {"SaveImage", "SaveGLB", "SaveVideo", *AUDIO_SAVERS}
 PREFIXED_OUTPUTS = MEDIA_SAVERS | {"SaveText", "SaveSVGNode"}
+IDEOGRAM_LOCAL_NODES = {"Ideogram4Scheduler", "Ideogram46MagicPrompt", "Ideogram46Snapback"}
+IDEOGRAM_LOCAL_NOTICE = "Ideogram 4.6 仅限非商业研究。请自行准备获授权的权重，工作台不会自动下载或分发。"
+SEED_TTS_NODE = "ByteDanceSeedTTS3"
 
 
 class ExtensionError(ValueError):
@@ -170,8 +175,9 @@ def validate_definition(definition, workflow, expected_id):
     require(all(("input", k) in sources for k in inputs) and all(("parameter", k) in sources for k in properties), "存在未绑定的输入或参数。")
     require(all((node_id, loaders[node["class_type"]][1]) in targets | internal for node_id, node in workflow.items() if node["class_type"] in loaders), "所有素材加载器必须绑定画布端口。")
     output_ids = set()
-    require(definition["outputs"], "节点必须声明图片、GLB 或文本输出。")
-    exporters = {"image": {"SaveImage", "PreviewImage"}, "model": {"SaveGLB"}, "text": {"PreviewAny", "SaveText"}, "video": {"SaveVideo"}}
+    require(definition["outputs"], "节点必须声明图片、GLB、视频、音频或文本输出。")
+    exporters = {"image": {"SaveImage", "PreviewImage"}, "model": {"SaveGLB"}, "text": {"PreviewAny", "SaveText"},
+                 "video": {"SaveVideo"}, "audio": AUDIO_SAVERS}
     for output in definition["outputs"]:
         require(isinstance(output, dict) and identifier(output.get("id")) and output["id"] not in output_ids, "输出身份无效或重复。")
         display_fields(output)
@@ -179,7 +185,7 @@ def validate_definition(definition, workflow, expected_id):
         require(isinstance(output_type, str) and output.get("list", False) is False and
                 isinstance(node_id, str) and node_id in workflow and
                 workflow[node_id]["class_type"] in exporters.get(output_type, ()),
-                "输出节点需使用 SaveImage、PreviewImage、SaveVideo、SaveGLB、PreviewAny 或 SaveText。", "EXTENSION_UNSUPPORTED")
+                "工作流输出节点与声明的媒体或文本类型不匹配。", "EXTENSION_UNSUPPORTED")
         require(output_type == "image" or "execution" not in definition,
                 "阶段式工作流仅支持图片输出。", "EXTENSION_UNSUPPORTED")
         output_ids.add(output["id"])
@@ -244,7 +250,7 @@ def inspect_package(data):
     return {"digest": hashlib.sha256(data).hexdigest(), "manifest": manifest, "nodes": nodes}
 
 
-def convert_api_json(data, filename="workflow.json", *, object_info=None):
+def convert_api_json(data, filename="workflow.json", *, object_info=None, parameter_info=None):
     workflow = read_json(data, "ComfyUI API JSON")
     from comfy_workflow_import import convert_ui_workflow, is_ui_workflow, validate_ui_workflow
     if is_ui_workflow(workflow):
@@ -253,6 +259,10 @@ def convert_api_json(data, filename="workflow.json", *, object_info=None):
         workflow = convert_ui_workflow(workflow, subgraphs, info)
     validate_workflow(workflow)
     definition = {"nodeDefinitionSchemaVersion": "0.1", "nodeDefinitionId": "workflow", "name": Path(filename).stem[:120] or "ComfyUI 工作流", "inputs": [], "outputs": [], "bindings": [], "parameters": {"type": "object", "additionalProperties": False, "properties": {}}}
+    if any(node["class_type"] in IDEOGRAM_LOCAL_NODES for node in workflow.values()):
+        definition["description"] = IDEOGRAM_LOCAL_NOTICE
+    if any(node["class_type"] == SEED_TTS_NODE for node in workflow.values()):
+        definition["description"] = "Seed TTS 3.0 使用 Comfy 合作云与账户积分。输出音频与可用的 SRT 字幕。"
     for node_id, node in workflow.items():
         title = node.get("_meta", {}).get("title", node_id) if isinstance(node.get("_meta"), dict) else node_id
         loader = MEDIA_LOADERS.get(node["class_type"])
@@ -270,16 +280,32 @@ def convert_api_json(data, filename="workflow.json", *, object_info=None):
             definition["outputs"].append({"id": f"text_{node_id}", "type": "text", "nodeId": node_id})
         elif node["class_type"] == "SaveVideo":
             definition["outputs"].insert(0, {"id": f"video_{node_id}", "type": "video", "nodeId": node_id})
+        elif node["class_type"] in AUDIO_SAVERS:
+            definition["outputs"].insert(0, {"id": f"audio_{node_id}", "type": "audio", "nodeId": node_id})
+        required, optional = comfy_input_fields((parameter_info or {}).get(node["class_type"], {}), node["inputs"])
         for field, value in node["inputs"].items():
             if isinstance(value, list) or (loader and field == loader[1]):
                 continue
             if node["class_type"] in PREFIXED_OUTPUTS and field == "filename_prefix":
                 node["inputs"][field] = "H3/extensions/workflow"
                 continue
+            if node["class_type"] == "Load3DAdvanced" and field == "viewport_state" and value == "":
+                continue
             key = f"node_{node_id}__{field}"
             require(key not in definition["parameters"]["properties"], "参数自动命名冲突，请使用 .h3pack 定义。")
             kind = {str: "string", bool: "boolean", int: "integer", float: "number"}[type(value)]
-            definition["parameters"]["properties"][key] = {"type": kind, "default": value, "title": f"{title} · {field}"}
+            parameter = {"type": kind, "default": value, "title": f"{title} · {field}"}
+            spec = required.get(field, optional.get(field))
+            if spec:
+                config = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
+                if kind in {"integer", "number"}:
+                    for source, target in (("min", "minimum"), ("max", "maximum")):
+                        bound = config.get(source)
+                        if type(bound) in (int, float) and abs(bound) <= 9007199254740991:
+                            parameter[target] = bound
+                if node["class_type"] == SEED_TTS_NODE and field in {"voice", "language"} and isinstance(spec[0], list) and value in spec[0]:
+                    parameter["enum"] = list(spec[0])
+            definition["parameters"]["properties"][key] = parameter
             definition["bindings"].append({"sourceKind": "parameter", "sourceId": key, "nodeId": node_id, "input": field})
     short_hash = hashlib.sha256(data).hexdigest()[:16]
     manifest = {"manifestSchemaVersion": "0.1", "packageId": f"local/workflow-{short_hash}", "version": "0.1.0", "type": "workflow", "publisherId": "local", "name": definition["name"], "summary": "本地导入的 ComfyUI API 工作流", "description": "由工作台转换；发布前请核实工作流与依赖授权。", "source": {"kind": "direct-upload"}, "compatibility": {"extensionApiVersion": "0.1"}, "dependencies": {"comfyNodes": [], "models": [], "python": []}, "permissions": {"network": [], "externalServices": [], "fileAccess": [], "background": False}, "licenses": {"workflow": "UNSPECIFIED"}, "verification": {"environments": [], "examples": []}, "nodes": [{"nodeDefinitionId": "workflow", "definition": "nodes/workflow.json", "workflow": "workflows/workflow.json"}]}
@@ -313,9 +339,9 @@ class ExtensionStore:
                 continue
             require(not stat.S_ISLNK(info.st_mode) and not getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400), "扩展存储不允许符号链接或重解析目录。", "PACKAGE_UNSAFE")
 
-    def import_bytes(self, data, filename="workflow.json", *, object_info=None):
+    def import_bytes(self, data, filename="workflow.json", *, object_info=None, parameter_info=None):
         require(0 < len(data) <= MAX_ARCHIVE, "导入文件为空或超过 64 MiB。", "PACKAGE_UNSAFE")
-        package = data if data.startswith(b"PK") else convert_api_json(data, filename, object_info=object_info)
+        package = data if data.startswith(b"PK") else convert_api_json(data, filename, object_info=object_info, parameter_info=parameter_info)
         result = inspect_package(package)
         with self._lock:
             self._regular_path(self.root)
@@ -375,9 +401,13 @@ class ExtensionStore:
             if 'image_body' in declared_inputs and 'image_body' not in inputs:
                 inputs['image_body'] = inputs['image_identity']
         else:
-            require(set(inputs) == {p["id"] for p in definition["inputs"]}, "图像输入缺失或包含未知端口。")
+            require(set(inputs) == {p["id"] for p in definition["inputs"]}, "素材输入缺失或包含未知端口。")
         for value in inputs.values():
             require(isinstance(value, str) and value and len(value) < 1024 and not any(c in value for c in "\\:\x00\r\n") and not value.startswith("/") and all(p not in {"", ".", ".."} for p in value.split("/")), "ComfyUI 图像文件名不安全。")
+        for port in definition["inputs"]:
+            if port["type"] == "model":
+                value = inputs[port["id"]]
+                require(value.startswith("3d/") and value.lower().endswith(".glb"), "粗模须为上传到 ComfyUI 的 GLB 文件。")
         properties = definition["parameters"]["properties"]
         require(set(parameters) <= set(properties), "包含未知参数。")
         values = {}
@@ -530,6 +560,9 @@ def validate_comfy(workflow, object_info):
                 if not (loader and field == loader[1]):
                     require(value in expected, f"节点 {node_id}/{field} 的模型或选项未安装：{str(value)[:160]}", "COMFY_VALUE_MISSING")
             else:
+                if node["class_type"] == "Load3DAdvanced" and field == "viewport_state" and expected == "LOAD_3D" and value == "":
+                    # Load3DAdvanced treats a non-dict viewport as empty when only loading the file.
+                    continue
                 if expected == "*" and type(value) in (str, bool, int, float):
                     continue
                 if expected == "COLOR":

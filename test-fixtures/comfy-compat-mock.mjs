@@ -32,7 +32,7 @@ export const BIREfNET = 'birefnet_v2_dis5k_bf16.safetensors';
 export const KREA = { unet: 'Krea2-MuseByStable_v30Turbo_fp8.safetensors', clip: 'qwen3vl_4b_fp8_scaled.safetensors', vae: 'qwen_image_vae.safetensors' };
 
 // Minimal externally visible data. No upstream implementation, models or GPU.
-export function comfyMockDefinitions(profile, { models = true, maskMatch = profile === 'main' } = {}) {
+export function comfyMockDefinitions(profile, { models = true, maskMatch = profile === 'main', version048 = false } = {}) {
   const current = profile === 'main';
   const legacy = profile === 'legacy';
   const videoSaver = legacy ? { format: [['auto', 'mp4']], codec: [['auto', 'h264']] }
@@ -68,6 +68,22 @@ export function comfyMockDefinitions(profile, { models = true, maskMatch = profi
   definitions.LoadVideo = node({ file: combo(['reference.mp4']) }, ['VIDEO']);
   definitions.LoadAudio = node({ audio: combo(['reference.wav']) }, ['AUDIO']);
   if (!legacy) Object.assign(definitions, partnerDefinitions());
+  if (version048) {
+    definitions.BlockSparseAttention = node({
+      model: input('MODEL'), selection: dynamic([['spark-attn', { keep_percent: input('FLOAT', 20) }]]),
+      start_percent: input('FLOAT', 0), end_percent: input('FLOAT', 1), min_tokens: input('INT', 12288),
+      sink_conditioning: combo(['exact_kv', 'exact_kv_and_rows', 'text_and_audio', 'off']),
+    }, ['MODEL']);
+    definitions.ByteDanceSeedTTS3 = {
+      ...node({ text: input('STRING', ''), voice: combo(['Ryan (Male, English, American)', 'Fixture voice']),
+        language: combo(['auto', 'English']), speed: ['FLOAT', { min: 0.5, max: 2 }],
+        volume: ['FLOAT', { min: 0.5, max: 2 }], pitch: ['INT', { min: -12, max: 12 }],
+        markdown_filter: input('BOOLEAN', true), seed: input('INT', 0) }, ['AUDIO', 'STRING']),
+      api_node: true,
+    };
+    definitions.SaveAudioAdvanced = node({ audio: input('AUDIO'), filename_prefix: input('STRING'),
+      format: dynamic([['flac']]) }, ['AUDIO']);
+  }
   return definitions;
 }
 

@@ -1,4 +1,9 @@
-# Refmuse 本地工作台 v1.2.4
+# Refmuse 本地工作台 v1.2.5
+
+- 兼容 ComfyUI v0.48.0。Direct3D-V3 输出 GLB，Ideogram 4.6 提供本地文生图与编辑，Seed TTS 3.0 通过 Comfy 合作云输出音频与可用的 SRT。Ideogram 4.6 权重由用户自备，仅限非商业研究，工作台不会自动下载或分发。
+- MiniMax-H3 视频支持按后台实际注册接口选择 Spark-Attn 和精确文本、音频设置。ComfyUI 自带模板 0.11.130，兼容的 0.11.131 调整了 Ideogram 模板的排序。 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)
+
+## v1.2.4 · ComfyUI 兼容
 
 - 以 ComfyUI v0.47.5 和 2026-12-09 固定主线快照为参考。节点库支持 Nano Banana 3 合作云图片与 SVG 工作流，诊断显示已注册的合作节点和可选 Steppe 节点。
 - ComfyUI 中断与失败分开显示。多工作流并发及前端下载进度改进的适用版本见 [兼容范围与使用方法](docs/COMFYUI_COMPATIBILITY.md)。

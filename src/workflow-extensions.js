@@ -30,6 +30,7 @@ export function extensionNodeData(bundle, nodeDefinitionId) {
 }
 
 const post = (path, body) => request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+export const importStarterWorkflow = (id) => post(`/starters/${encodeURIComponent(id)}`, {});
 export const importCatalogExtension = ({ packageId, packageVersion, digest }) => post('/catalog-import', { packageId, version: packageVersion, digest });
 export const extensionDependencies = (digest, nodeDefinitionId, parameters = {}) => post(`${extensionPath(digest)}/dependencies`, { nodeDefinitionId, parameters });
 export const downloadExtensionModels = (digest, nodeDefinitionId, parameters, modelIds) => post(`${extensionPath(digest)}/models/download`, { nodeDefinitionId, parameters, modelIds });
@@ -44,7 +45,7 @@ export async function extensionArchive(digest) {
 }
 
 export function customInput(data, portId) {
-  return data?.mode === 'customWorkflow' && data.workflowDefinition?.inputs?.find((port) => port.id === portId && ['image', 'video', 'audio'].includes(port.type) && !port.list);
+  return data?.mode === 'customWorkflow' && data.workflowDefinition?.inputs?.find((port) => port.id === portId && ['image', 'video', 'audio', 'model'].includes(port.type) && !port.list);
 }
 
 export function validateWorkflowParameters(data, values) {
@@ -69,10 +70,11 @@ export function extensionMedia(entry, outputs) {
   for (const output of outputs || []) {
     if (output.type === 'text') continue;
     const isModel = output.type === 'model';
-    const matcher = isModel ? /\.glb$/i : output.type === 'video' ? /\.(mp4|webm|mov|mkv)$/i : /\.(png|jpe?g|webp)$/i;
+    const isAudio = output.type === 'audio';
+    const matcher = isModel ? /\.glb$/i : isAudio ? /\.(flac|mp3|opus|wav)$/i : output.type === 'video' ? /\.(mp4|webm|mov|mkv)$/i : /\.(png|jpe?g|webp)$/i;
     const nodeOutputs = entry?.outputs?.[output.nodeId] || {};
     const declaredFiles = [];
-    for (const value of isModel ? [nodeOutputs['3d']] : Object.values(nodeOutputs)) {
+    for (const value of isModel ? [nodeOutputs['3d']] : isAudio ? [nodeOutputs.audio] : Object.values(nodeOutputs)) {
       if (!Array.isArray(value)) continue;
       for (const file of value) if (file?.filename && typeof file.subfolder === 'string' && file.type && matcher.test(file.filename) && (!isModel || file.type === 'output')) {
         const url = `/api/comfy/view?${new URLSearchParams({ filename: file.filename, subfolder: file.subfolder, type: file.type })}`;

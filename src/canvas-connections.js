@@ -59,11 +59,11 @@ export function resolveConnectionSource(source, handle, nodes, edges) {
     return frame ? { source: frame, resolvedFrom: source.id } : fail('当前 HappyWan 任务尚未输出尾帧。');
   }
   const outputs = nodes.filter((node) => node.type === 'media' && node.data.output && !isMaskNode(node)
-    && ['image', 'video'].includes(node.data.kind)
+    && ['image', 'video', ...(source.data.mode === 'customWorkflow' ? ['model', 'audio'] : [])].includes(node.data.kind)
     && (!handle || handle === 'ref' || node.data.kind === handle)
     && (node.data.sourceGeneratorId === source.id || edges.some((edge) => edge.source === source.id && edge.target === node.id && edge.targetHandle === 'preview'))
     && node.data.url === source.data.resultUrl);
-  if (outputs.length !== 1) return fail('找不到唯一的当前成品，请直接从要使用的成品图片或视频节点连线。');
+  if (outputs.length !== 1) return fail('找不到唯一的当前成品，请直接从要使用的成品节点连线。');
   return { source: outputs[0], resolvedFrom: source.id };
 }
 
@@ -123,7 +123,7 @@ export function planCanvasConnection(connection, nodes, edges, { readOnly = fals
     return plan.error ? plan : { ...plan, resolvedFrom: resolved.resolvedFrom };
   }
   let targetHandle = connection.targetHandle;
-  let sourceHandle = isMaskNode(source) ? 'mask' : source.type === 'prompt' ? 'prompt' : 'ref';
+  const sourceHandle = isMaskNode(source) ? 'mask' : source.type === 'prompt' ? 'prompt' : source.data.kind === 'model' ? 'model' : 'ref';
   let multiple = false;
   const mode = target.data?.mode || 'reference';
   if (source.type === 'prompt') {

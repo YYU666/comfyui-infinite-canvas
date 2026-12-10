@@ -19,6 +19,7 @@ const suites = {
     'test-sprite-atlas.mjs',
     'test-comfy-connectivity.mjs',
     'test-comfy-compat.mjs',
+    'test-comfy-048.mjs',
     'test-pureref-import.mjs',
     'test-art-director.mjs',
     'test-canvas-migration.mjs',

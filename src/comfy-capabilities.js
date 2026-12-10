@@ -3,16 +3,29 @@ export const COMFY_ORIGIN = '/api/comfy';
 let bootId = null;
 let generation = 0;
 let observation = 0;
+const listeners = new Set();
 
 export const comfyCapabilityGeneration = () => generation;
 export const beginComfyObservation = () => ++observation;
+
+export function subscribeComfyCapabilities(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function advanceGeneration() {
+  generation++;
+  for (const listener of listeners) listener();
+}
 
 export function observeComfyFeatures(flags, request = observation) {
   const next = flags?.server_boot_id;
   if (request !== observation || typeof next !== 'string' || !next) return;
   observation++;
-  if (next !== bootId) generation++;
-  bootId = next;
+  if (next !== bootId) {
+    bootId = next;
+    advanceGeneration();
+  }
 }
 
 export async function refreshComfyInstance() {
@@ -25,14 +38,14 @@ export async function refreshComfyInstance() {
     if (flags?.server_boot_id) observeComfyFeatures(flags);
     else if (bootId !== null) {
       bootId = null;
-      generation++;
+      advanceGeneration();
     }
   } catch { /* A failed probe does not identify a different instance. */ }
 }
 
 export function invalidateComfyCapabilities() {
   observation++;
-  generation++;
+  advanceGeneration();
 }
 
 export function comfyInput(node, field) {

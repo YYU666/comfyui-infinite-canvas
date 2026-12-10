@@ -9,7 +9,7 @@ import {createProjectAccessRecovery, retryCurrentProjectSave} from './project-sa
 import {moveSpecifiedNodes} from './canvas-move.js';
 import { nativeDeliveryError } from './native3d-delivery.js';
 import { recoverNative3DFragment } from './native3d-recovery.js';
-import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ReactFlow, ReactFlowProvider, Background, BackgroundVariant, MiniMap, NodeToolbar,
   Handle, Position, BaseEdge, EdgeLabelRenderer, getBezierPath, ConnectionLineType, SelectionMode, addEdge, useNodesState, useEdgesState, useReactFlow, useUpdateNodeInternals, useStoreApi,
@@ -65,7 +65,8 @@ import WorkflowDependencies from './WorkflowDependencies';
 import WorkflowShare from './WorkflowShare';
 import { shareSource, suggestShareMetadata, resolvedLegacyShareError } from './workflow-sharing';
 import { customInput, declaredHistory, extensionMedia, extensionText, extensionNodeData, getExtension, prepareExtension, importCatalogExtension, extensionDependencies } from './workflow-extensions';
-import { backgroundOutputs, buildBackgroundRemovalWorkflow, H3_WINDOW_MODES, readWorkflowDefinitions } from './comfy-native-workflows';
+import { backgroundOutputs, buildBackgroundRemovalWorkflow, h3SparseChoices, H3_WINDOW_MODES, readWorkflowDefinitions } from './comfy-native-workflows';
+import { comfyCapabilityGeneration, readComfyDefinitions, subscribeComfyCapabilities } from './comfy-capabilities';
 import { HAPPYWAN, buildHappyWanWorkflow, happyWanAccepts, happyWanAvailable, happyWanDurations, happyWanHandles, happyWanMissing, happyWanModels, happyWanModes, happyWanOutputs, happyWanRatios, happyWanResolutions, probeHappyWan } from './happywan.js';
 import { comfyErrorPresentation, comfyHistoryInterrupted } from './comfy-progress.js';
 import { flushSync } from 'react-dom';
@@ -123,7 +124,7 @@ import { localConnectionPresentation } from './local-connection';
 import { downloadDoctorLogs } from './doctor-client';
 import { Native3DNode, Native3DContext, Native3DViewer } from './Native3D.jsx';
 import { useNative3D } from './native3d-runtime';
-import { NATIVE3D_PRESETS, isGeneratedGLB, nativeRequest } from './native3d.js';
+import { NATIVE3D_PRESETS, nativeRequest } from './native3d.js';
 import { nativeStageEdgeLabel } from './native3d-stage.js';
 import { linkNativeDiagnostic, linkNativeProcess } from './native3d-diagnostic.js';
 const SNAP_KEY = 'h3-canvas-snap-v1';
@@ -307,15 +308,20 @@ function MediaNode({ id, data, selected }) {
   const openMaskEditor = () => { if (maskGuide && !readOnly) setMaskEditorOpen(true); };
   const chooseFile = async (file) => {
     setMediaError('');
+    if (kind === 'model' && !/\.glb$/i.test(file.name)) throw new Error('请选择 GLB 模型。');
     if (maskNode && !maskGuide) throw new Error('请先连接遮罩底图。');
     const result = await chooseMedia(id, file, null, maskNode ? { maskSourceId: maskGuide.id, maskSourceKey: maskSourceKey(maskGuide) } : {});
     if (!result?.ok) throw new Error(result?.error?.message || '素材保存失败，请重试。');
   };
   if (kind === 'model') return <div className={`media-shell media-model ${selected ? 'selected' : ''}`}>
     <NodeTitle id={id} data={data} kind="media" /><NodeActions id={id} data={data} selected={selected} />
-    <div className="media-empty"><ArrowDownToLine size={24} /><strong>{data.name || 'GLB 模型'}</strong>{data.url && <a className="nodrag" href={data.url} download={data.name}>下载 GLB</a>}</div>
-    <Handle type="target" position={Position.Left} id="preview" className="neo-handle target" />
-    {isGeneratedGLB({type:'media',data}) && <Handle type="source" position={Position.Right} id="model" className="neo-handle source" title="连接到 3D LOD" />}
+    <div className="media-empty"><ArrowDownToLine size={24} /><strong>{data.name || 'GLB 模型'}</strong>{data.url && <a className="nodrag" href={data.url} download={data.name}>下载 GLB</a>}
+      {!data.output && <button className="nodrag" disabled={readOnly} onClick={() => input.current?.click()}>{data.url ? '替换 GLB' : '导入 GLB'}</button>}
+    </div>
+    <input ref={input} hidden aria-label="选择 GLB 模型" type="file" accept=".glb" onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; if (file) void chooseFile(file).catch(error => setMediaError(error.message)); }} />
+    {mediaError && <div className="generator-error">{mediaError}</div>}
+    {data.output && <Handle type="target" position={Position.Left} id="preview" className="neo-handle target" />}
+    {data.url && <Handle type="source" position={Position.Right} id="model" className="neo-handle source" title="GLB 模型输出" />}
   </div>;
   return <div className={`media-shell media-${kind} ${kind === 'image' ? 'image-node' : ''} ${selected ? 'selected' : ''} ${data.pinned ? 'pinned' : ''}`}>
     <NodeTitle id={id} data={data} kind="media" /><NodeActions id={id} data={data} selected={selected} />
@@ -355,21 +361,24 @@ function CustomWorkflowNode({ id, data, selected }) {
   const presentation = useResultPresentation(data, data.resultUrl);
   const updateNodeInternals = useUpdateNodeInternals();
   useEffect(() => { updateNodeInternals(id); }, [id, data.workflowDefinition, data.resultUrl, presentation.compact, updateNodeInternals]);
-  const { updateNode, generateNode, cancelNode, serverOnline, getReferences, openNodeShare, checkNodeDependencies } = useContext(NodeContext);
+  const { updateNode, generateNode, cancelNode, serverOnline, getReferences, openNodeShare, checkNodeDependencies, readOnly } = useContext(NodeContext);
   const textPreview = useContext(ComfyTextContext);
   const running = ['uploading', 'queued', 'running', 'finishing'].includes(data.status);
   const text = running && textPreview?.promptId === data.promptId ? textPreview.text : data.resultText;
   const refs = getReferences(id);
+  const resultType = data.workflowDefinition?.outputs?.find(output => output.type !== 'text')?.type;
   return <div className={`generator-shell h3-node custom-workflow-node ${presentation.compact ? 'result-compact' : ''} ${selected ? 'selected' : ''}`}>
     <NodeTitle id={id} data={data} kind="generator" /><NodeActions id={id} data={data} selected={selected} generator />
     <ResultSettingsToggle presentation={presentation} />
     <div className="custom-workflow-identity" title={data.extensionDigest}>{data.extensionPackageId} · {data.extensionVersion} · {data.extensionDigest?.slice(0, 12)}</div>
     {text != null && <pre className="comfy-text-output nodrag nowheel" aria-label={running ? 'ComfyUI 文本预览' : 'ComfyUI 最终文本'}>{text}</pre>}
-    {data.resultUrl && <div className="generator-preview">{data.workflowDefinition?.outputs?.[0]?.type === 'model' ? <a className="nodrag" href={data.resultUrl} download>下载 GLB</a> : data.workflowDefinition?.outputs?.[0]?.type === 'video' ? <CanvasVideo className="nodrag" src={data.resultUrl} controls /> : <CanvasImage source={data.resultUrl} alt={data.title} />}</div>}
+    {data.workflowDefinition?.description && <p className="custom-workflow-notice">{data.workflowDefinition.description}</p>}
+    {data.resultUrl && <div className="generator-preview">{resultType === 'model' ? <a className="nodrag" href={data.resultUrl} download>下载 GLB</a> : resultType === 'video' ? <CanvasVideo className="nodrag" src={data.resultUrl} controls /> : resultType === 'audio' ? <audio className="nodrag" src={data.resultUrl} controls preload="metadata" /> : <CanvasImage source={data.resultUrl} alt={data.title} />}</div>}
     {(data.workflowDefinition?.inputs || []).map((port, index, ports) => <div className="custom-workflow-port" key={port.id} style={{ "--compact-port-top": `${20 + index * 60 / Math.max(1, ports.length - 1)}%` }}><Handle type="target" position={Position.Left} id={port.id} title={port.label || port.name || port.id} className="neo-handle target" /><strong>{port.label || port.name || port.id}</strong> · {port.required ? '必填' : '可选'}{KIND_LABEL[port.type] || port.type}<span> · {refs.find((ref) => ref.data.slot === port.id)?.data.title || '未连接'}</span></div>)}
     <div className="custom-workflow-params nodrag nowheel">{Object.entries(data.workflowDefinition?.parameters?.properties || {}).map(([key, field]) => {
       const value = data.workflowParameters?.[key] ?? field.default ?? (field.type === 'boolean' ? false : '');
       const change = (next) => updateNode(id, { workflowParameters: { ...data.workflowParameters, [key]: next }, error: null });
+      if (field.type === 'string' && !field.enum && /__(prompt|text)$/.test(key)) return <label key={key}>{field.title || key}<textarea aria-label={field.title || key} disabled={running || readOnly} value={value} onChange={event => change(event.target.value)} /></label>;
       return <label key={key} title={field.description}>{field.title || key}{field.enum ? <select aria-label={field.title || key} disabled={running} value={String(value)} onChange={(event) => change(field.enum.find((option) => String(option) === event.target.value))}>{field.enum.map((option) => <option key={String(option)} value={String(option)}>{String(option)}</option>)}</select> : field.type === 'boolean' ? <input aria-label={field.title || key} type="checkbox" checked={Boolean(value)} disabled={running} onChange={(event) => change(event.target.checked)} /> : <input aria-label={field.title || key} type={['integer', 'number'].includes(field.type) ? 'number' : 'text'} value={value} min={field.minimum} max={field.maximum} step={field.type === 'integer' ? 1 : 'any'} disabled={running} onChange={(event) => change(['integer', 'number'].includes(field.type) && event.target.value !== '' ? Number(event.target.value) : event.target.value)} />}</label>;
     })}</div>
     {data.error && <p className="custom-workflow-error" role="alert">{data.error}</p>}
@@ -378,6 +387,7 @@ function CustomWorkflowNode({ id, data, selected }) {
     <div className="custom-workflow-footer"><span>{data.stage || '固定版本 · 本地工作流'}{running ? ` ${data.progress || 0}%` : ''}</span><button className="node-share-button nodrag" disabled={running} onClick={() => checkNodeDependencies(id)}>检查依赖</button><button className="node-share-button nodrag" disabled={running} aria-label="上传此节点" title="上传此节点到节点库" onClick={() => openNodeShare(id)}><Upload size={14} /></button><button className="send-button nodrag" aria-label={running ? '取消工作流' : '运行工作流'} disabled={!running && !serverOnline} onClick={() => running ? cancelNode(id) : generateNode(id)}>{running ? <Square size={16} /> : <ArrowUp size={16} />}</button></div>
     <Handle type="source" position={Position.Right} id="image" className="neo-handle source" /><Handle type="source" position={Position.Right} id="video" style={{ top: '65%' }} className="neo-handle source" />
     {data.workflowDefinition?.outputs?.some((output) => output.type === 'model') && <Handle type="source" position={Position.Right} id="model" style={{ top: '80%' }} className="neo-handle source" />}
+    {data.workflowDefinition?.outputs?.some((output) => output.type === 'audio') && <Handle type="source" position={Position.Right} id="audio" style={{ top: '80%' }} className="neo-handle source" title="音频输出" />}
   </div>;
 }
 
@@ -444,7 +454,7 @@ function BuiltinGeneratorNode({ id, data, selected }) {
   const [sheetAdvanced, setSheetAdvanced] = useState(false);
   const {
     updateNode, generateNode, cancelNode, reviewImageNode, serverOnline, getReferences,
-    getMentionItems, attachFilesToGenerator, openImagePreview, viewTier, openNodeShare, changeQwenReferences, addQwenMask, getQwenMask, readOnly,
+    getMentionItems, attachFilesToGenerator, openImagePreview, viewTier, openNodeShare, changeQwenReferences, addQwenMask, getQwenMask, readOnly, h3SparseSupport,
   } = useContext(NodeContext);
   const promptEditorRef = useRef(null);
   const uploadRef = useRef(null);
@@ -605,6 +615,7 @@ function BuiltinGeneratorNode({ id, data, selected }) {
           {mode === 'reference' && <button className={`param-pill ${data.refImageSize === 'max' ? 'active' : ''}`} onClick={() => updateNode(id, { refImageSize: data.refImageSize === 'max' ? 'match' : 'max' })} title="高保真参考更慢，但保留更多主体细节"><Layers3 size={12} />{data.refImageSize === 'max' ? '高保真' : '均衡'}</button>}
           {H3_WINDOW_MODES.includes(mode) && <label className="param-pill"><input type="checkbox" checked={Boolean(data.h3ContextWindows)} disabled={running || readOnly} onChange={event => updateNode(id, { h3ContextWindows: event.target.checked })} /> H3 窗口采样</label>}
           {H3_WINDOW_MODES.includes(mode) && data.h3ContextWindows && <label className="param-pill">顺序步数 <input aria-label="H3 顺序窗口步数" type="number" min="0" max="19" value={data.h3SequentialSteps || 0} disabled={running || readOnly} onChange={event => updateNode(id, { h3SequentialSteps: Math.max(0, Math.min(19, Math.trunc(Number(event.target.value)))) })} /></label>}
+          {H3_WINDOW_MODES.includes(mode) && <label className="param-pill" title={h3SparseSupport.includes('text_and_audio') ? '保留文本和音频的精确注意力，让视觉参考使用稀疏注意力。' : '当前实例尚未公布 text_and_audio。'}>稀疏注意力 <select aria-label="H3 稀疏注意力" disabled={running || readOnly} value={data.h3SparseAttention || 'off'} onChange={event => updateNode(id, { h3SparseAttention: event.target.value })}><option value="off">关闭</option><option value="exact_kv_and_rows" disabled={!h3SparseSupport.includes('exact_kv_and_rows')}>Spark-Attn · 精确条件</option><option value="text_and_audio" disabled={!h3SparseSupport.includes('text_and_audio')}>Spark-Attn · 精确文本和音频</option></select></label>}
           {mode === 'swap' && <span className="param-pill active" title="SAM3.1 遮罩直接作用于源视频 latent，而非生成后回填"><Crosshair size={12} />潜空间保护</span>}
         </div>
         <button className="node-share-button nodrag" disabled={running} aria-label="上传此节点" title="上传此节点到节点库" onClick={() => openNodeShare(id)}><Upload size={14} /></button>
@@ -727,6 +738,16 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
   const [snapEnabled, setSnapEnabled] = useState(() => localStorage.getItem(SNAP_KEY) !== 'false');
   const [addMenu, setAddMenu] = useState(null);
   const [happyWanSupport, setHappyWanSupport] = useState(null);
+  const [h3SparseSupport, setH3SparseSupport] = useState([]);
+  const comfyGeneration = useSyncExternalStore(subscribeComfyCapabilities, comfyCapabilityGeneration);
+  useEffect(() => {
+    let active = true;
+    setH3SparseSupport([]);
+    if (server.online) readComfyDefinitions(['BlockSparseAttention']).then(definitions => {
+      if (active) setH3SparseSupport(h3SparseChoices(definitions.BlockSparseAttention));
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [server.online, comfyGeneration]);
   const addMenuOpen = Boolean(addMenu);
   useEffect(() => {
     let active = true;
@@ -1854,7 +1875,9 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
       const upload = async (mediaNode) => {
         assertCurrent();
         const rootUpload = (isHappyWan || node.data.mode === 'customWorkflow') && ['video', 'audio'].includes(mediaNode.data.kind);
-        if (mediaNode.data.remoteName && (!rootUpload || !/[\\/]/.test(mediaNode.data.remoteName))) return mediaNode.data.remoteName;
+        const modelUpload = node.data.mode === 'customWorkflow' && mediaNode.data.kind === 'model';
+        if (mediaNode.data.remoteName && (!rootUpload || !/[\\/]/.test(mediaNode.data.remoteName))
+            && (!modelUpload || mediaNode.data.remoteName.startsWith('3d/'))) return mediaNode.data.remoteName;
         let file = filesRef.current[mediaNode.id];
         assertMediaCacheIdentity(mediaNode, file, fileIdentitiesRef.current[mediaNode.id]);
         if (!file && mediaNode.data.url) {
@@ -1867,9 +1890,9 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           fileIdentitiesRef.current[mediaNode.id] = mediaCacheIdentity(mediaNode.data);
         }
         if (!file) throw new Error(`“${mediaNode.data.title}”需要重新上传${KIND_LABEL[mediaNode.data.kind]}。`);
-        const remoteName = await uploadMedia(file, mediaNode.data.kind, rootUpload ? { subfolder: '' } : undefined);
+        const remoteName = await uploadMedia(file, mediaNode.data.kind, modelUpload ? { subfolder: '3d' } : rootUpload ? { subfolder: '' } : undefined);
         assertCurrent();
-        updateNode(mediaNode.id, { remoteName, url: remoteMediaUrl(remoteName) });
+        updateNode(mediaNode.id, { remoteName, ...((modelUpload || mediaNode.data.kind === 'audio') && mediaNode.data.output ? {} : { url: remoteMediaUrl(remoteName) }) });
         return remoteName;
       };
       const references = [];
@@ -2708,7 +2731,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
     await persistPaintProject();
     return id;
   }, [addNode, persistPaintProject, saveCanvasAsset]);
-  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, happyWanSupport, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server.online, happyWanSupport, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
+  const context = useMemo(() => ({ ...spriteAtlas, ...artDirector, openPaintEditor: (id) => { setPaintLan(false); setPaintEditorId(id); }, openPaintLan: (id) => { setPaintEditorId(id); setPaintLan(true); }, savePaintDocument, extractPaintLayer, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, serverOnline: server.online, happyWanSupport, h3SparseSupport, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openImagePreview: setImagePreview, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, runImageProcess, isImageProcessBusy, getImageProcessState, getVideoRhythmState, resumeVideoRhythm: id => videoRhythmRunnerRef.current.resume(id), cancelVideoRhythm: id => { if (!projectRef.current.readOnly) videoRhythmRunnerRef.current.cancel(id); }, getVideoChromaState, previewVideoChroma: (id, options) => videoChromaRunnerRef.current.preview(id, options), resumeVideoChroma: id => videoChromaRunnerRef.current.resume(id), cancelVideoChroma: id => { if (!projectRef.current.readOnly) videoChromaRunnerRef.current.cancel(id); }, getVideoRepairState, previewVideoRepair: (id, options) => videoRepairRunnerRef.current.preview(id, options), resumeVideoRepair: id => videoRepairRunnerRef.current.resume(id), cancelVideoRepair: id => { if (!projectRef.current.readOnly) videoRepairRunnerRef.current.cancel(id); }, getVideoPlateState, resumeVideoPlate: id => videoPlateRunnerRef.current.resume(id), cancelVideoPlate: id => { if (!projectRef.current.readOnly) videoPlateRunnerRef.current.cancel(id); }, getVideoEditState, openMotion, resumeVideoEdit: id => videoEditRunnerRef.current.resume(id), cancelVideoEdit: id => { if (!projectRef.current.readOnly) videoEditRunnerRef.current.cancel(id); }, prepareVideoEdit: id => videoEditRunnerRef.current.prepare(id), projectId: project.id, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, readOnly: project.readOnly }), [openMotion, getVideoChromaState, getVideoRhythmState, getVideoRepairState, getVideoPlateState, getVideoEditState, project.id, spriteAtlas, artDirector, updateNode, removeNode, reviewImageNode, chooseMedia, togglePin, generateNode, cancelNode, server.online, happyWanSupport, h3SparseSupport, getReferences, getMaskGuide, getMentionItems, getPromptTarget, optimizePromptNode, attachFilesToGenerator, importVideoReference, openNodeShare, checkNodeDependencies, changeQwenReferences, addQwenMask, getQwenMask, disconnectEdge, viewTier, edges, nodes, runImageProcess, isImageProcessBusy, localImageJobsVersion, getImageProcessState, getImageProcessMask, attachImageProcessInput, disconnectImageProcessInput, attachImageProcessMask, disconnectImageProcessMask, project.readOnly, savePaintDocument, extractPaintLayer]);
   const inspectNode = useCallback((nodeId, stage) => new Promise((resolve, reject) => {
     const node = nodesRef.current.find((item) => item.id === nodeId);
     if (!node) { reject(new Error('找不到要查看的节点。')); return; }
@@ -2994,6 +3017,7 @@ function CanvasInner({ onSimpleMode, onLauncher, project, onProjectChange, onRel
           <button onClick={() => addNode(...NODE_PRESETS.video_download, addMenu.flow)}><i><ArrowDownToLine size={17} /></i><span>视频链接下载<small>粘贴分享链接 · 下载到画布</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('video', {}, addMenu.flow)}><i><Video size={17} /></i><span>视频素材<small>动作、运镜或内容参考</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('audio', {}, addMenu.flow)}><i><Music2 size={17} /></i><span>音频素材<small>音色、配乐或声音参考</small></span><Plus size={13} /></button>
+          <button onClick={() => addNode('model', {}, addMenu.flow)}><i><Layers3 size={17} /></i><span>GLB 素材<small>连接 Direct3D-V3 粗模输入</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('note', {}, addMenu.flow)}><i><Type size={17} /></i><span>文本备注<small>分镜与创作设定</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('videoSpeed', { title: '恒定速度' }, addMenu.flow)}><i><Film size={17} /></i><span>恒定速度<small>0.5× 升格慢放 · 2× 快放</small></span><Plus size={13} /></button>
           <button onClick={() => addNode('videoTimeRemap', { title: '时间重映射' }, addMenu.flow)}><i><Film size={17} /></i><span>时间重映射<small>关键帧曲线 · 走平为定格 · 缓入缓出</small></span><Plus size={13} /></button>
